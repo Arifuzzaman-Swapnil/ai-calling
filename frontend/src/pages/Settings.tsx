@@ -1,0 +1,340 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  Bot,
+  BookOpen,
+  Check,
+  Link2,
+  Mic,
+  Phone,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+
+import { api, type AgentSettings, type TelephonyInput } from "../api/client";
+import Spinner from "../components/Spinner";
+import { useToast } from "../components/Toast";
+
+export default function Settings() {
+  return (
+    <div className="mx-auto max-w-3xl space-y-6">
+      <AgentCard />
+      <KnowledgeCard />
+      <TelephonyCard />
+    </div>
+  );
+}
+
+/* ── Knowledge base: website URLs + PDF/DOCX uploads ── */
+function KnowledgeCard() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const { data, isLoading } = useQuery({ queryKey: ["knowledge"], queryFn: api.getKnowledge });
+  const [url, setUrl] = useState("");
+  const fileRef = useRef<HTMLInputElement>(null);
+  const refresh = () => qc.invalidateQueries({ queryKey: ["knowledge"] });
+
+  const addUrl = useMutation({
+    mutationFn: () => api.addKnowledgeUrl(url),
+    onSuccess: () => { setUrl(""); refresh(); toast.success("Source added"); },
+    onError: () => toast.error("Couldn’t add URL"),
+  });
+  const addFile = useMutation({
+    mutationFn: (f: File) => api.addKnowledgeFile(f),
+    onSuccess: () => { refresh(); toast.success("File uploaded"); },
+    onError: () => toast.error("Couldn’t upload file"),
+  });
+  const del = useMutation({
+    mutationFn: (id: number) => api.deleteKnowledge(id),
+    onSuccess: () => { refresh(); toast.success("Source removed"); },
+    onError: () => toast.error("Couldn’t remove source"),
+  });
+  const rebuild = useMutation({
+    mutationFn: () => api.rebuildKnowledge(),
+    // The rebuild response IS the fresh payload — write it straight into the cache so the
+    // chunk count + source statuses update immediately (don't wait on a background refetch).
+    onSuccess: (data) => {
+      qc.setQueryData(["knowledge"], {
+        sources: data.sources,
+        chunk_count: data.chunk_count,
+        last_ingested: data.last_ingested,
+      });
+      toast.success(`Built ${data.created} chunks`);
+    },
+    onError: (error) => {
+      const msg = (error as { response?: { data?: { error?: string } } })?.response?.data?.error ?? "Rebuild failed";
+      toast.error(msg);
+    },
+  });
+
+  if (isLoading || !data) return <Card title="Knowledge base" icon={<BookOpen className="h-5 w-5" />}><Spinner /></Card>;
+
+  return (
+    <Card
+      title="Knowledge base"
+      subtitle="Your agent answers only from these sources (website + PDF/DOCX)."
+      icon={<BookOpen className="h-5 w-5" />}
+    >
+      <div className="flex flex-wrap items-center gap-3 text-sm">
+        <span className="chip">{data.chunk_count} chunks indexed</span>
+        {data.last_ingested && (
+          <span className="text-faint">last built {new Date(data.last_ingested).toLocaleString()}</span>
+        )}
+      </div>
+
+      <div className="flex gap-2">
+        <div className="relative flex-1">
+          <Link2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
+          <input className="input pl-9" placeholder="https://yoursite.com" value={url}
+            onChange={(e) => setUrl(e.target.value)} />
+        </div>
+        <button className="btn-outline shrink-0" disabled={!url || addUrl.isPending} onClick={() => addUrl.mutate()}>
+          <Plus className="h-4 w-4" /> Add URL
+        </button>
+      </div>
+      <div>
+        <input ref={fileRef} type="file" accept=".pdf,.docx,.md,.txt" className="hidden"
+          onChange={(e) => { const f = e.target.files?.[0]; if (f) addFile.mutate(f); e.target.value = ""; }} />
+        <button className="btn-outline" disabled={addFile.isPending} onClick={() => fileRef.current?.click()}>
+          <Upload className="h-4 w-4" /> {addFile.isPending ? "Uploading…" : "Upload PDF / DOCX"}
+        </button>
+      </div>
+
+      {data.sources.length > 0 && (
+        <ul className="divide-y divide-line rounded-lg border border-line">
+          {data.sources.map((s) => (
+            <li key={s.id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+              <div className="min-w-0">
+                <p className="truncate font-medium text-ink">{s.title || s.url}</p>
+                <p className="text-xs text-faint">
+                  {s.kind} · {s.status}{s.chunks ? ` · ${s.chunks} chunks` : ""}
+                </p>
+              </div>
+              <button className="btn-ghost btn-sm text-danger hover:text-danger" onClick={() => del.mutate(s.id)}>
+                <Trash2 className="h-3.5 w-3.5" /> Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <div className="flex items-center gap-3 pt-1">
+        <button className="btn-primary" disabled={rebuild.isPending} onClick={() => rebuild.mutate()}>
+          <RefreshCw className={`h-4 w-4 ${rebuild.isPending ? "animate-spin" : ""}`} />
+          {rebuild.isPending ? "Building…" : "Rebuild knowledge base"}
+        </button>
+      </div>
+    </Card>
+  );
+}
+
+/* ── Agent: prompt, name, greeting, voice ── */
+function AgentCard() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const { data, isLoading } = useQuery({ queryKey: ["agent-settings"], queryFn: api.getAgentSettings });
+  const { data: voices } = useQuery({ queryKey: ["voices"], queryFn: api.getVoices });
+  const [form, setForm] = useState<AgentSettings | null>(null);
+
+  useEffect(() => {
+    if (data) setForm(data);
+  }, [data]);
+
+  const mut = useMutation({
+    mutationFn: (p: Partial<AgentSettings>) => api.saveAgentSettings(p),
+    onSuccess: (saved) => {
+      setForm(saved);
+      qc.invalidateQueries({ queryKey: ["agent-settings"] });
+      toast.success("Agent settings saved");
+    },
+    onError: () => toast.error("Couldn’t save agent settings"),
+  });
+
+  if (isLoading || !form) return <Card title="Agent" icon={<Bot className="h-5 w-5" />}><Spinner /></Card>;
+  const upd = (p: Partial<AgentSettings>) => setForm((f) => ({ ...(f as AgentSettings), ...p }));
+
+  return (
+    <Card title="Agent" subtitle="How your AI voice agent introduces itself and answers." icon={<Bot className="h-5 w-5" />}>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Labeled label="Agent name">
+          <input className="input" value={form.agent_name} onChange={(e) => upd({ agent_name: e.target.value })} />
+        </Labeled>
+        <Labeled label="Business name">
+          <input className="input" value={form.business_name} onChange={(e) => upd({ business_name: e.target.value })} />
+        </Labeled>
+      </div>
+      <Labeled label="Voice">
+        <div className="relative">
+          <Mic className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
+          <select className="select pl-9" value={form.tts_voice} onChange={(e) => upd({ tts_voice: e.target.value })}>
+            {(voices ?? []).map((v) => (
+              <option key={v.id} value={v.id}>{v.label}</option>
+            ))}
+          </select>
+        </div>
+      </Labeled>
+      <Labeled label="Welcome greeting" hint="Spoken first. Use {name} to insert the caller's name.">
+        <input className="input" value={form.welcome_greeting} onChange={(e) => upd({ welcome_greeting: e.target.value })} />
+      </Labeled>
+      <Labeled label="Agent prompt" hint="The full instructions that drive the conversation.">
+        <textarea
+          className="textarea min-h-[220px] font-mono text-xs"
+          value={form.agent_prompt}
+          onChange={(e) => upd({ agent_prompt: e.target.value })}
+        />
+      </Labeled>
+      <SaveRow
+        pending={mut.isPending}
+        onSave={() => mut.mutate(form)}
+      />
+    </Card>
+  );
+}
+
+/* ── Telephony: provider summary + per-tenant Twilio (secrets write-only) ── */
+function TelephonyCard() {
+  const toast = useToast();
+  const { data, isLoading, refetch } = useQuery({
+    queryKey: ["telephony"],
+    queryFn: () => api.getTelephony(false),
+  });
+  const [input, setInput] = useState<TelephonyInput>({});
+  const mut = useMutation({
+    mutationFn: (p: TelephonyInput) => api.saveTelephony(p),
+    onSuccess: () => {
+      setInput({});
+      refetch();
+      toast.success("Telephony saved");
+    },
+    onError: () => toast.error("Couldn’t save telephony settings"),
+  });
+
+  if (isLoading || !data) return <Card title="Telephony" icon={<Phone className="h-5 w-5" />}><Spinner /></Card>;
+
+  const providerLabel: Record<string, string> = {
+    twilio: "Twilio",
+    telnyx: "Telnyx",
+    retell: "Retell",
+  };
+  const activeProvider = providerLabel[data.provider] ?? data.provider;
+
+  return (
+    <Card
+      title="Telephony"
+      subtitle="Calls are placed from your own voice provider account."
+      icon={<Phone className="h-5 w-5" />}
+    >
+      {/* Voice provider summary */}
+      <div className="space-y-3 rounded-lg border border-line bg-raised/40 p-4">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-sm font-medium text-ink">Voice provider</span>
+          <span className="badge bg-accent/15 text-accent">
+            <span className="dot bg-accent" />
+            Active: {activeProvider}
+          </span>
+        </div>
+
+        {/* Twilio readiness */}
+        <div className="flex items-center gap-2 text-sm">
+          <StatusDot ok={data.configured} valid={data.valid} />
+          <span className="text-muted">
+            Twilio —{" "}
+            {data.configured
+              ? `from ${data.from_number || "(no number)"} · SID ${data.account_sid_masked}`
+              : "not configured"}
+            {data.valid === true && " · credentials valid"}
+            {data.valid === false && " · credentials invalid"}
+          </span>
+        </div>
+
+        {/* Telnyx readiness */}
+        <div className="flex items-center gap-2 text-sm">
+          <span className={`dot ${data.telnyx_configured ? "bg-success" : "bg-faint"}`} />
+          <span className="text-muted">
+            Telnyx —{" "}
+            {data.telnyx_configured
+              ? `from ${data.telnyx_from_number || "(no number)"}`
+              : "not configured"}
+          </span>
+        </div>
+
+        {!data.public_base_configured && (
+          <span className="chip border-warning/30 bg-warning/10 text-warning">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            VOICE_PUBLIC_BASE not set — calls can’t connect
+          </span>
+        )}
+      </div>
+
+      <h3 className="section-title pt-1">Twilio credentials</h3>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Labeled label="Account SID">
+          <input className="input" placeholder="AC…" value={input.twilio_account_sid ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, twilio_account_sid: e.target.value }))} />
+        </Labeled>
+        <Labeled label="Auth token" hint="Stored encrypted; never shown again.">
+          <input className="input" type="password" placeholder="••••••••" value={input.twilio_auth_token ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, twilio_auth_token: e.target.value }))} />
+        </Labeled>
+        <Labeled label="From number">
+          <input className="input" placeholder="+1…" value={input.twilio_from_number ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, twilio_from_number: e.target.value }))} />
+        </Labeled>
+        <Labeled label="Transfer number (optional)">
+          <input className="input" placeholder="+1…" value={input.transfer_number ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, transfer_number: e.target.value }))} />
+        </Labeled>
+      </div>
+      <SaveRow pending={mut.isPending} onSave={() => mut.mutate(input)} label="Save & validate" />
+    </Card>
+  );
+}
+
+/* ── small UI helpers ── */
+function Card({ title, subtitle, icon, children }: { title: string; subtitle?: string; icon?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <div className="card p-6">
+      <div className="flex items-center gap-3">
+        {icon && (
+          <span className="grid h-9 w-9 place-items-center rounded-lg border border-line bg-raised text-accent">
+            {icon}
+          </span>
+        )}
+        <div>
+          <h2 className="text-lg font-semibold text-ink">{title}</h2>
+          {subtitle && <p className="mt-0.5 text-sm text-muted">{subtitle}</p>}
+        </div>
+      </div>
+      <div className="mt-5 space-y-4">{children}</div>
+    </div>
+  );
+}
+
+function Labeled({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+  return (
+    <div>
+      <label className="label">{label}</label>
+      {children}
+      {hint && <p className="field-hint">{hint}</p>}
+    </div>
+  );
+}
+
+function SaveRow({ pending, onSave, label = "Save changes" }: { pending: boolean; onSave: () => void; label?: string }) {
+  return (
+    <div className="flex items-center gap-3 pt-2">
+      <button className="btn-primary" disabled={pending} onClick={onSave}>
+        {pending ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+        {pending ? "Saving…" : label}
+      </button>
+    </div>
+  );
+}
+
+function StatusDot({ ok, valid }: { ok: boolean; valid: boolean | null }) {
+  const color = !ok ? "bg-faint" : valid === false ? "bg-danger" : "bg-success";
+  return <span className={`dot ${color}`} />;
+}

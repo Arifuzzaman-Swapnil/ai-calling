@@ -1,0 +1,23 @@
+# Environment / secrets
+.env
+*.env
+!.env.example
+
+# Python / Django
+venv/
+__pycache__/
+*.py[cod]
+db.sqlite3
+*.log
+media/
+
+# Node / frontend
+node_modules/
+dist/
+*.tsbuildinfo
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

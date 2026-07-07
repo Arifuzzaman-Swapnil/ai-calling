@@ -1,0 +1,1292 @@
+"""
+DRF endpoints bridging Retell AI ↔ our CRM (spec §14).
+
+  POST /api/leads/intake               new lead → (optional) trigger call
+  POST /api/calls/start                place an outbound call for an existing lead
+  POST /api/webhooks/retell            Retell post-call event → score + update + messaging
+  POST /api/functions/check-availability   Cal.com slots (called mid-call by the agent)
+  POST /api/functions/book-appointment     Cal.com booking
+  POST /api/functions/log-callback         store a requested callback
+  POST /api/functions/mark-dnc             suppress / do-not-contact
+  POST /api/messages/send                  send an SMS (confirmation/reminder/follow-up)
+  GET  /api/health                         liveness probe
+"""
+import logging
+from datetime import datetime, timedelta
+
+from django.db.models import Q
+from django.utils import timezone
+from rest_framework import generics, status
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.throttling import SimpleRateThrottle
+
+from api.auth import (
+    verify_function_token,
+    verify_retell_webhook,
+    verify_telnyx_webhook,
+    verify_twilio_webhook,
+)
+from tenants.utils import require_tenant, tenant_by_slug
+from crm.models import (
+    Appointment,
+    CallLog,
+    Disposition,
+    GoogleAccount,
+    GoogleCalendarEvent,
+    Lead,
+    Message,
+    Task,
+    TimeOff,
+)
+from crm.serializers import (
+    AppointmentSerializer,
+    GoogleEventSerializer,
+    IntakeSerializer,
+    LeadDetailSerializer,
+    LeadListSerializer,
+    LeadSummarySerializer,
+    TaskSerializer,
+    TimeOffSerializer,
+)
+from crm.services import booking, google_calendar, scheduling
+from crm.services.lead_score import score_lead
+from crm.services.retell import trigger_outbound_call
+from crm.utils.consent import revoke_all
+from crm.utils.dedupe import find_recent_duplicate
+from crm.utils.validate import infer_timezone, normalize_email, normalize_phone
+from templates_sms.messages import render as render_sms
+
+logger = logging.getLogger(__name__)
+
+
+class IntakeTenantThrottle(SimpleRateThrottle):
+    """20 requests/min per tenant slug on the public intake endpoint."""
+
+    scope = "public_write"
+
+    def get_cache_key(self, request, view):
+        slug = (request.data.get("tenant") or request.query_params.get("tenant") or "")
+        ident = slug or self.get_ident(request)
+        return self.cache_format % {"scope": self.scope, "ident": ident}
+
+
+def _resolve_intake_tenant(request):
+    """Resolve the tenant for a public intake/form POST (Part P).
+
+    Resolution order: `tenant` slug param → authenticated user's tenant.
+    The single-tenant dev fallback has been intentionally removed to prevent
+    misconfigured multi-tenant deployments from silently routing all traffic
+    to the only existing tenant.
+    """
+    from tenants.utils import tenant_for_user
+
+    slug = request.data.get("tenant") or request.query_params.get("tenant")
+    if slug:
+        return tenant_by_slug(slug)
+    if getattr(request, "user", None) and request.user.is_authenticated:
+        t = tenant_for_user(request.user)
+        if t:
+            return t
+    return None
+
+
+# ───────────────────────── health ─────────────────────────
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def health(request):
+    return Response({"status": "ok"})
+
+
+# ───────────────────────── intake ─────────────────────────
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([IntakeTenantThrottle])
+def leads_intake(request):
+    """Receive a lead, normalize, dedupe, persist, and optionally start a call.
+
+    Tenant resolution (public endpoint): `tenant` slug in the body, else the
+    authenticated user's tenant, else the only tenant if exactly one exists (dev).
+    """
+    tenant = _resolve_intake_tenant(request)
+    if tenant is None:
+        return Response({"error": "unknown tenant"}, status=status.HTTP_400_BAD_REQUEST)
+
+    serializer = IntakeSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+
+    phone = normalize_phone(data["phone"])
+    if not phone:
+        return Response({"error": "invalid phone number"}, status=status.HTTP_400_BAD_REQUEST)
+
+    # Duplicate guard (spec §3): reuse a very recent lead instead of re-creating.
+    existing = find_recent_duplicate(phone, within_hours=24, tenant=tenant)
+    if existing:
+        return Response(
+            {"lead": LeadSummarySerializer(existing).data, "deduped": True},
+            status=status.HTTP_200_OK,
+        )
+
+    lead = Lead.objects.create(
+        tenant=tenant,
+        first_name=data["first_name"],
+        last_name=data["last_name"],
+        phone=phone,
+        email=normalize_email(data["email"]),
+        service_interest=data["service_interest"],
+        message=data["message"],
+        lead_source=data["lead_source"] or "website_form",
+        source_page=data["source_page"],
+        property_id=data["property_id"],
+        listing_url=data["listing_url"],
+        utm_source=data["utm_source"],
+        utm_campaign=data["utm_campaign"],
+        voice_consent=data["voice_consent"],
+        sms_consent=data["sms_consent"],
+        email_consent=data["email_consent"],
+        timezone=infer_timezone(phone) or "",
+    )
+
+    call_result = {"started": False, "reason": "call_now disabled"}
+    if data["call_now"]:
+        call_result = trigger_outbound_call(lead, call_type="qualify")
+
+    return Response(
+        {"lead": LeadSummarySerializer(lead).data, "call": call_result},
+        status=status.HTTP_201_CREATED,
+    )
+
+
+# ───────────────────────── calls/start ─────────────────────────
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def calls_start(request):
+    """Manually start an outbound call for an existing lead (spec §3 manual trigger)."""
+    tenant = require_tenant(request)
+    lead_id = request.data.get("lead_id")
+    call_type = request.data.get("call_type", "qualify")
+    lead = Lead.objects.filter(id=lead_id, tenant=tenant).first()
+    if not lead:
+        return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
+    result = trigger_outbound_call(lead, call_type=call_type)
+    code = status.HTTP_200_OK if result["started"] else status.HTTP_409_CONFLICT
+    return Response(result, status=code)
+
+
+# ───────────────────────── retell post-call webhook ─────────────────────────
+
+@api_view(["POST"])
+def retell_webhook(request):
+    """
+    Handle Retell call lifecycle events. We act on `call_analyzed` (post-call):
+    extract structured fields, score, update lead + call log, and fire confirmations.
+    """
+    if not verify_retell_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+
+    payload = request.data or {}
+    event = payload.get("event")
+    call = payload.get("call", {})
+    if event != "call_analyzed":
+        # Acknowledge call_started / call_ended without processing.
+        return Response({"received": event}, status=status.HTTP_200_OK)
+
+    call_id = call.get("call_id", "")
+    lead_id = (call.get("metadata") or {}).get("lead_id")
+    lead = Lead.objects.filter(id=lead_id).first()
+    if not lead:
+        logger.warning("Retell webhook for unknown lead_id=%s call=%s", lead_id, call_id)
+        return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
+
+    analysis = call.get("call_analysis", {}) or {}
+    collected = analysis.get("custom_analysis_data", {}) or {}
+    disposition = (collected.get("disposition") or _infer_disposition(analysis)).strip()
+
+    # Persist the call log.
+    call_log, _ = CallLog.objects.update_or_create(
+        retell_call_id=call_id,
+        defaults={
+            "tenant": lead.tenant,
+            "lead": lead,
+            "provider": "retell",
+            "status": call.get("call_status", "ended"),
+            "disposition": disposition if disposition in dict(Disposition.choices) else "",
+            "transcript": call.get("transcript", "") or "",
+            "summary": analysis.get("call_summary", "") or "",
+            "recording_url": call.get("recording_url", "") or "",
+            "collected_fields": collected,
+            "sentiment": analysis.get("user_sentiment", "") or "",
+            "duration_seconds": call.get("duration_ms", 0) // 1000 if call.get("duration_ms") else None,
+        },
+    )
+
+    # Map structured fields back onto the lead where present.
+    _apply_collected_to_lead(lead, collected)
+
+    # Score + status (spec §12).
+    scored = score_lead(disposition=disposition, collected=collected)
+    lead.urgency_score = scored["urgency_score"]
+    lead.status = scored["status"]
+    lead.next_action = scored["next_action"]
+    if disposition in dict(Disposition.choices):
+        lead.disposition = disposition
+    lead.save()
+
+    # Messaging side effects (spec §10).
+    _post_call_messaging(lead, disposition)
+
+    return Response(
+        {"ok": True, "lead_id": lead.id, "score": scored["urgency_score"], "disposition": disposition},
+        status=status.HTTP_200_OK,
+    )
+
+
+# ───────────────────────── telnyx call-events webhook ─────────────────────────
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def telnyx_webhook(request):
+    """Telnyx call lifecycle events (call.initiated / call.answered / call.hangup).
+
+    The transcript + scoring are written by the relay server when the call ends
+    (voice/postcall.save_call), exactly like the Twilio path — so here we only verify
+    the signature, keep CallLog.status in sync on hangup, and acknowledge.
+    """
+    if not verify_telnyx_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+
+    data = (request.data or {}).get("data", {}) or {}
+    event = data.get("event_type", "")
+    payload = data.get("payload", {}) or {}
+    call_id = payload.get("call_sid") or payload.get("call_control_id") or ""
+    if event == "call.hangup" and call_id:
+        (CallLog.objects
+         .filter(retell_call_id=f"telnyx:{call_id}")
+         .exclude(status="ended")
+         .update(status="ended"))
+    return Response({"received": event}, status=status.HTTP_200_OK)
+
+
+def _infer_disposition(analysis: dict) -> str:
+    """Fallback disposition if the agent didn't set one explicitly."""
+    if analysis.get("call_successful") is False:
+        return Disposition.NO_ANSWER
+    return Disposition.QUALIFIED_MANUAL
+
+
+def _apply_collected_to_lead(lead, collected: dict):
+    field_map = {
+        "target_locations": "target_locations",
+        "property_type": "property_type",
+        "timeline": "timeline",
+        "financing_status": "financing_status",
+    }
+    for src, dst in field_map.items():
+        val = collected.get(src)
+        if val:
+            setattr(lead, dst, str(val)[:255])
+    for src, dst in (("budget_min", "budget_min"), ("budget_max", "budget_max")):
+        raw = collected.get(src)
+        if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.isdigit()):
+            setattr(lead, dst, int(raw))
+
+
+def _post_call_messaging(lead, disposition: str):
+    """Fire confirmation / follow-up messaging based on the outcome (consent-gated downstream)."""
+    from crm.tasks import notify_booking, schedule_retry, send_sms_task
+
+    base = settings_booking_url()
+    if disposition == Disposition.BOOKED:
+        appt = lead.appointments.order_by("-created_at").first()
+        if appt:
+            notify_booking(appt, kind="confirmation")  # SMS + email
+    elif disposition == Disposition.NO_ANSWER:
+        # Kick off the retry sequence (spec §3.1) with an escalating backoff.
+        schedule_retry(lead.id, (lead.call_attempts or 1) + 1)
+    elif disposition in (Disposition.QUALIFIED_MANUAL, Disposition.NOT_READY, Disposition.CALLBACK):
+        ctx = {"first_name": lead.first_name, "next_step": lead.next_action, "booking_url": base}
+        send_sms_task(lead.id, Message.Kind.FOLLOWUP, ctx)
+
+
+def settings_booking_url() -> str:
+    from django.conf import settings
+    return f"{settings.PUBLIC_BASE_URL}/book"
+
+
+# ───────────────────────── custom-function endpoints (called mid-call) ─────────────────────────
+
+@api_view(["POST"])
+def fn_check_availability(request):
+    """
+    `check_availability_cal(phone, date, time)` — verify the requested slot; if it's taken
+    or outside hours, offer the nearest free times. Never assumes a time is free.
+    """
+    if not verify_function_token(request):
+        return Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+
+    args = _function_args(request)
+    lead = _resolve_lead(args)
+    tenant = getattr(lead, "tenant", None)
+    tz = (lead.timezone if lead else "") or "America/New_York"
+    event_type = args.get("event_type") or _event_type_for_lead(lead)
+    date = (args.get("date") or "").strip()
+    hm = _norm_time(args.get("time", ""))
+    now = timezone.now()
+
+    try:
+        # Case A — a specific date AND time requested → check that exact slot.
+        if date and hm:
+            requested = f"{date}T{hm}:00"
+            if scheduling.is_free(event_type, requested, tz, tenant=tenant):
+                when = datetime.fromisoformat(requested).strftime("%A %b %d at %I:%M %p")
+                return Response(
+                    {"available": True, "response": f"Yes, {when} is available. Shall I book it?",
+                     "slots": [requested]},
+                    status=status.HTTP_200_OK,
+                )
+            # Taken / out-of-hours → offer that same day's other openings first.
+            day = _day_slots(event_type, tz, date, tenant=tenant)
+            if day:
+                return _slots_response(
+                    day, available=False,
+                    prefix=f"That time isn't open, but on {_pretty_date(date)} these times are",
+                )
+            # Whole day full → fall back to the next available days.
+            nxt = scheduling.get_slots(event_type, tz, now, now + timedelta(days=10), limit=4,
+                                       tenant=tenant)
+            return _slots_response(nxt, available=False,
+                                   prefix="That day is full. The nearest open times are")
+
+        # Case B — only a date (no time) → list ALL of that day's openings.
+        if date:
+            day = _day_slots(event_type, tz, date, tenant=tenant)
+            if day:
+                return _slots_response(day, available=False,
+                                       prefix=f"On {_pretty_date(date)} these times are open")
+            nxt = scheduling.get_slots(event_type, tz, now, now + timedelta(days=10), limit=4,
+                                       tenant=tenant)
+            return _slots_response(nxt, available=False,
+                                   prefix=f"Nothing is open on {_pretty_date(date)}. The nearest are")
+
+        # Case C — nothing specific → next available slots.
+        nxt = scheduling.get_slots(event_type, tz, now, now + timedelta(days=10), limit=3,
+                                   tenant=tenant)
+        return _slots_response(nxt, available=False, prefix="Here are a few open times")
+    except Exception:
+        logger.exception("scheduling availability failed")
+        return Response({"response": "I'm having trouble checking the calendar right now. "
+                                     "Let me have the team follow up with available times."},
+                        status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+def fn_book_appointment(request):
+    """
+    `book_appointment_cal(name, email, phone, summary, date, time)` — resolve/create the
+    lead by phone, then book on the native calendar. Confirmed name/email are saved here.
+    """
+    if not verify_function_token(request):
+        return Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+
+    args = _function_args(request)
+
+    # Graceful recovery — ask for missing essentials instead of giving up / transferring.
+    lead = _resolve_lead(args, create=True)
+    if not lead:
+        return Response(
+            {"response": "Before I book this, could you confirm the best phone number to reach you?"},
+            status=status.HTTP_200_OK,
+        )
+    start_iso = _compose_start_iso(args)
+    if not start_iso:
+        return Response(
+            {"response": "Sure — what date and time would you like me to book?"},
+            status=status.HTTP_200_OK,
+        )
+
+    first = last = None
+    if args.get("name"):
+        first, last = _split_name(args["name"])
+    event_type = args.get("event_type") or _event_type_for_lead(lead)
+    tz = lead.timezone or "America/New_York"
+    try:
+        # Shared booking helper (same path as the live-voice tool) — persists the confirmed
+        # name/email/summary, conflict-checks, books, and marks the lead booked.
+        appt = booking.book_for_lead(
+            lead=lead, start=start_iso, event_type=event_type, tz=tz,
+            first_name=first, last_name=last,
+            email=(normalize_email(args["email"]) if args.get("email") else None),
+            summary=(args.get("summary") or None),
+        )
+    except scheduling.BookingError as exc:
+        logger.info("Booking rejected for lead %s: %s", lead.id, exc)
+        return Response({"response": "That time isn't available anymore. Could we try another slot?"},
+                        status=status.HTTP_200_OK)
+    except Exception:
+        logger.exception("Native booking failed")
+        return Response({"response": "That time didn't go through. Could we try another slot?"},
+                        status=status.HTTP_200_OK)
+
+    label = appt.get_event_type_display() if hasattr(appt, "get_event_type_display") else event_type
+    return Response(
+        {"response": f"You're booked for {label}. You'll get a confirmation by text and email.",
+         "appointment_id": appt.id},
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+def fn_log_callback(request):
+    """Retell `log_callback` function → store a requested callback time/reason."""
+    if not verify_function_token(request):
+        return Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+    args = _function_args(request)
+    lead = Lead.objects.filter(id=args.get("lead_id")).first()
+    if not lead:
+        return Response({"response": "Noted."}, status=status.HTTP_200_OK)
+    lead.callback_datetime = args.get("callback_datetime") or None
+    lead.next_action = f"callback: {args.get('reason', 'requested')}"
+    lead.status = "callback"
+    lead.disposition = Disposition.CALLBACK
+    lead.save()
+    return Response({"response": "Got it, we'll call you back then."}, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+def fn_mark_dnc(request):
+    """Retell `mark_dnc` function → suppress the lead (spec §6, §15)."""
+    if not verify_function_token(request):
+        return Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+    args = _function_args(request)
+    lead = _resolve_lead(args)
+    if lead:
+        revoke_all(lead, source="call", note=args.get("reason", ""))
+    return Response({"response": "Understood — I've removed you from our contact list."},
+                    status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+def fn_appointment_booking(request):
+    """
+    `appointment_booking(phone)` — the agent's confirmation step right after book_appointment_cal.
+    Marks the lead booked and fires the confirmation SMS for the latest appointment.
+    """
+    if not verify_function_token(request):
+        return Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+
+    args = _function_args(request)
+    lead = _resolve_lead(args)
+    if not lead:
+        return Response({"response": "Noted."}, status=status.HTTP_200_OK)
+
+    appt = lead.appointments.order_by("-created_at").first()
+    if appt:
+        from crm.tasks import notify_booking
+
+        notify_booking(appt, kind="confirmation")
+
+    lead.status = "booked"
+    lead.disposition = Disposition.BOOKED
+    lead.save(update_fields=["status", "disposition", "updated_at"])
+    return Response({"response": "Your appointment is confirmed — a confirmation is on its way."},
+                    status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+def fn_send_notification(request):
+    """
+    `send_notification(phone, chat/summary)` — called after the call to log the full chat /
+    summary. Stored as a CallLog note so it shows in the dashboard timeline.
+    """
+    if not verify_function_token(request):
+        return Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+
+    args = _function_args(request)
+    lead = _resolve_lead(args, create=True)
+    chat = args.get("chat") or args.get("summary") or args.get("notification") or args.get("message") or ""
+    if lead and chat:
+        CallLog.objects.create(
+            tenant=getattr(lead, "tenant", None), lead=lead, call_type="notification",
+            status="ended", summary=str(chat)[:5000],
+        )
+    return Response({"response": "Notification sent."}, status=status.HTTP_200_OK)
+
+
+def _event_type_for_lead(lead) -> str:
+    """Map a lead's service_interest → native calendar EventType (spec §9)."""
+    from crm.models import EventType, ServiceInterest
+
+    if not lead:
+        return EventType.GENERAL
+    return {
+        ServiceInterest.BUYING: EventType.BUYER,
+        ServiceInterest.SELLING: EventType.SELLER,
+        ServiceInterest.RENTAL: EventType.RENTAL,
+        ServiceInterest.INVESTOR: EventType.INVESTOR,
+        ServiceInterest.MORTGAGE: EventType.MORTGAGE,
+        ServiceInterest.FORECLOSURE: EventType.FORECLOSURE,
+    }.get(lead.service_interest, EventType.GENERAL)
+
+
+# ── phone-as-primary-key + date/time helpers (Part D — single-prompt agent) ──
+
+def _split_name(full: str) -> tuple[str, str]:
+    parts = (full or "").strip().split()
+    if not parts:
+        return "", ""
+    return parts[0], " ".join(parts[1:])
+
+
+def _resolve_lead(args: dict, *, create: bool = False):
+    """
+    Find the lead by lead_id, else by phone (the agent's primary key). When create=True
+    and only a phone is known, create a new lead from whatever the agent collected.
+    """
+    if args.get("lead_id"):
+        lead = Lead.objects.filter(id=args["lead_id"]).first()
+        if lead:
+            return lead
+
+    e164 = normalize_phone(args.get("phone")) if args.get("phone") else None
+    if not e164:
+        return None
+
+    lead = Lead.objects.filter(phone=e164).order_by("-created_at").first()
+    if lead or not create:
+        return lead
+
+    first, last = _split_name(args.get("name", ""))
+    return Lead.objects.create(
+        phone=e164,
+        first_name=first,
+        last_name=last,
+        email=normalize_email(args.get("email", "")),
+        message=args.get("summary", ""),
+        lead_source="manual",
+        timezone=infer_timezone(e164) or "",
+        voice_consent=True,  # they are live on a call
+    )
+
+
+def _norm_time(t: str) -> str | None:
+    """Accept '14:00', '2:00 PM', '2PM', '2 pm' → 'HH:MM' (24h)."""
+    raw = (t or "").strip().upper().replace(".", "")
+    for fmt in ("%H:%M", "%I:%M %p", "%I:%M%p", "%I %p", "%I%p"):
+        try:
+            return datetime.strptime(raw, fmt).strftime("%H:%M")
+        except ValueError:
+            continue
+    return None
+
+
+def _compose_start_iso(args: dict) -> str | None:
+    """Build a naive ISO datetime from explicit start_time, or date(YYYY-MM-DD)+time."""
+    if args.get("start_time"):
+        return args["start_time"]
+    date = args.get("date")
+    hm = _norm_time(args.get("time", ""))
+    if date and hm:
+        return f"{date}T{hm}:00"
+    return None
+
+
+def _pretty_date(date: str) -> str:
+    """'2026-06-22' → 'Monday, Jun 22'."""
+    try:
+        return datetime.strptime(date, "%Y-%m-%d").strftime("%A, %b %d")
+    except ValueError:
+        return date
+
+
+def _day_slots(event_type: str, tz: str, date: str, tenant=None):
+    """All free start datetimes on a single date (tz-aware list)."""
+    from zoneinfo import ZoneInfo
+
+    try:
+        zone = ZoneInfo(tz)
+    except Exception:
+        zone = ZoneInfo("America/New_York")
+    try:
+        day = datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        return []
+    start = day.replace(hour=0, minute=0, tzinfo=zone)
+    end = day.replace(hour=23, minute=59, tzinfo=zone)
+    return scheduling.get_slots(event_type, tz, start, end, limit=16, tenant=tenant)
+
+
+def _fmt_time(dt) -> str:
+    """'11:00 AM' without a leading zero (portable across OS)."""
+    return dt.strftime("%I:%M %p").lstrip("0")
+
+
+def _slots_response(slots, *, available: bool, prefix: str):
+    """Build the standard {available, response, slots} payload from a slot list."""
+    if not slots:
+        return Response(
+            {"available": False,
+             "response": "I don't see open slots soon. I can have the team reach out with more options."},
+            status=status.HTTP_200_OK,
+        )
+    iso = [s.isoformat() for s in slots]
+    same_day = len({s.date() for s in slots}) == 1
+    if same_day:
+        spoken = ", ".join(_fmt_time(s) for s in slots)              # times only
+    else:
+        spoken = "; ".join(f"{s.strftime('%A %b %d')} at {_fmt_time(s)}" for s in slots)
+    return Response({"available": available, "response": f"{prefix}: {spoken}.", "slots": iso},
+                    status=status.HTTP_200_OK)
+
+
+def _function_args(request) -> dict:
+    """
+    Retell custom-function POST body shape:
+      {"call": {...}, "name": "book_appointment", "args": {...}}
+    We also accept a flat body for easy curl testing.
+    """
+    body = request.data or {}
+    if isinstance(body.get("args"), dict):
+        args = dict(body["args"])
+    else:
+        args = dict(body)
+    # Fill identity fields from dynamic variables / metadata if the LLM didn't pass them.
+    call = body.get("call", {}) or {}
+    dyn = call.get("retell_llm_dynamic_variables", {}) or {}
+    meta = call.get("metadata", {}) or {}
+    if not args.get("lead_id"):
+        args["lead_id"] = dyn.get("lead_id") or meta.get("lead_id")
+    for key in ("phone", "name", "email", "summary"):
+        if not args.get(key) and dyn.get(key):
+            args[key] = dyn[key]
+    return args
+
+
+# ───────────────────────── messages/send ─────────────────────────
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def messages_send(request):
+    """Receive inbound Twilio carrier webhook. Validates Twilio signature in production."""
+    if not verify_twilio_webhook(request):
+        return Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+    data = request.data or {}
+    lead = Lead.objects.filter(id=data.get("lead_id")).first()
+    if not lead:
+        return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
+
+    # Handle opt-out keyword regardless of requested template.
+    if str(data.get("inbound_body", "")).strip().upper() in {"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL"}:
+        revoke_all(lead, source="sms-stop")
+        return Response({"ok": True, "dnc": True}, status=status.HTTP_200_OK)
+
+    from crm.tasks import send_sms_task
+
+    kind = data.get("kind", Message.Kind.FOLLOWUP)
+    ctx = data.get("ctx", {"first_name": lead.first_name})
+    send_sms_task(lead.id, kind, ctx, data.get("appointment_id"))
+    return Response({"ok": True}, status=status.HTTP_200_OK)
+
+
+# ═════════════════════════ frontend read / action API (Part C-1) ═════════════════════════
+
+class LeadListView(generics.ListAPIView):
+    """GET /api/leads — filter by status/service_interest/urgency_score + search; paginated."""
+    serializer_class = LeadListSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = Lead.objects.filter(tenant=require_tenant(self.request)).order_by("-created_at")
+        p = self.request.query_params
+        if p.get("status"):
+            qs = qs.filter(status=p["status"])
+        if p.get("service_interest"):
+            qs = qs.filter(service_interest=p["service_interest"])
+        if p.get("urgency_score"):
+            qs = qs.filter(urgency_score=p["urgency_score"])
+        search = p.get("search")
+        if search:
+            qs = qs.filter(
+                Q(first_name__icontains=search)
+                | Q(last_name__icontains=search)
+                | Q(phone__icontains=search)
+                | Q(email__icontains=search)
+            )
+        return qs
+
+
+class LeadDetailView(generics.RetrieveAPIView):
+    """GET /api/leads/<id> — full record with nested calls/appointments/messages."""
+    serializer_class = LeadDetailSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Lead.objects.filter(tenant=require_tenant(self.request))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def lead_call(request, pk):
+    """POST /api/leads/<id>/call — manual "Call now" (spec §3)."""
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request)).first()
+    if not lead:
+        return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
+    result = trigger_outbound_call(lead, call_type=request.data.get("call_type", "re-engage"))
+    code = status.HTTP_200_OK if result["started"] else status.HTTP_409_CONFLICT
+    return Response(result, status=code)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def lead_dnc(request, pk):
+    """POST /api/leads/<id>/dnc — mark do-not-contact (spec §6, §15)."""
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request)).first()
+    if not lead:
+        return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
+    revoke_all(lead, source="dashboard", note=request.data.get("reason", ""))
+    from tenants import audit
+
+    audit.log("lead.dnc", request=request, tenant=lead.tenant, target_type="lead", target_id=lead.id)
+    return Response({"ok": True, "is_dnc": True}, status=status.HTTP_200_OK)
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+def lead_script(request, pk):
+    """GET/PATCH /api/leads/<id>/script — view or edit the pre-call AI Q&A script draft.
+
+    The draft is snapshotted onto the CallLog at dial time and injected into the live agent.
+    """
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request)).first()
+    if not lead:
+        return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
+    if request.method == "PATCH":
+        from voice.script import _normalize
+
+        body = request.data.get("script", request.data)
+        lead.call_script = _normalize(body if isinstance(body, dict) else {})
+        lead.call_script_updated_at = timezone.now()
+        lead.save(update_fields=["call_script", "call_script_updated_at", "updated_at"])
+    return Response({
+        "script": lead.call_script or {},
+        "updated_at": lead.call_script_updated_at.isoformat() if lead.call_script_updated_at else None,
+    })
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def lead_script_generate(request, pk):
+    """POST /api/leads/<id>/script/generate — (re)generate the pre-call script with AI."""
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request)).first()
+    if not lead:
+        return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
+    from voice.script import generate_call_script
+
+    script = generate_call_script(lead, tenant=lead.tenant)
+    lead.call_script = script
+    lead.call_script_updated_at = timezone.now()
+    lead.save(update_fields=["call_script", "call_script_updated_at", "updated_at"])
+    return Response({"script": script, "updated_at": lead.call_script_updated_at.isoformat()})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def lead_send_message(request, pk):
+    """POST /api/leads/<id>/message — manually send an SMS or email to a lead (consent-gated)."""
+    from crm.serializers import MessageSerializer
+    from crm.utils.consent import can_email, can_sms
+
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request)).first()
+    if not lead:
+        return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
+    channel = (request.data.get("channel") or "sms").lower()
+    body = (request.data.get("body") or "").strip()
+    if not body:
+        return Response({"error": "Message body is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    if channel == "email":
+        ok, reason = can_email(lead)
+        if not ok:
+            return Response({"error": reason}, status=status.HTTP_409_CONFLICT)
+        from crm.services.email_send import send_email
+        msg = send_email(lead, kind=Message.Kind.MANUAL,
+                         subject=(request.data.get("subject") or "A message from our team"), body=body)
+    else:
+        ok, reason = can_sms(lead)
+        if not ok:
+            return Response({"error": reason}, status=status.HTTP_409_CONFLICT)
+        from crm.services.twilio_sms import send_sms
+        msg = send_sms(lead, kind=Message.Kind.MANUAL, body=body)
+
+    from tenants import usage
+    usage.record(getattr(lead, "tenant", None), "email" if channel == "email" else "sms", 1)
+    code = status.HTTP_201_CREATED if msg.status != "failed" else status.HTTP_502_BAD_GATEWAY
+    return Response(MessageSerializer(msg).data, status=code)
+
+
+class AppointmentListCreateView(generics.ListCreateAPIView):
+    """GET /api/appointments — list; POST — manual booking via native scheduling."""
+    serializer_class = AppointmentSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = (
+            Appointment.objects.filter(tenant=require_tenant(self.request))
+            .select_related("lead").order_by("-start_time")
+        )
+        when = self.request.query_params.get("when")
+        now = timezone.now()
+        if when == "upcoming":
+            qs = qs.filter(start_time__gte=now)
+        elif when == "past":
+            qs = qs.filter(start_time__lt=now)
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        tenant = require_tenant(request)
+        lead = Lead.objects.filter(id=request.data.get("lead_id"), tenant=tenant).first()
+        if not lead:
+            return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
+        event_type = request.data.get("event_type") or _event_type_for_lead(lead)
+        try:
+            appt = scheduling.create_booking(
+                lead=lead,
+                start=request.data.get("start_time"),
+                event_type=event_type,
+                tz=lead.timezone or "America/New_York",
+                notes=request.data.get("notes", ""),
+            )
+        except scheduling.BookingError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
+        lead.status = "booked"
+        lead.disposition = Disposition.BOOKED
+        lead.save(update_fields=["status", "disposition", "updated_at"])
+
+        from crm.tasks import notify_booking
+        notify_booking(appt, kind="confirmation")
+        return Response(AppointmentSerializer(appt).data, status=status.HTTP_201_CREATED)
+
+
+# ── self-serve reschedule / cancel (public, token-gated — Part E-3) ──
+
+def _mask_email(email: str) -> str:
+    if not email or "@" not in email:
+        return ""
+    name, domain = email.split("@", 1)
+    return f"{name[0]}{'*' * max(1, len(name) - 1)}@{domain}"
+
+
+def _mask_phone(phone: str) -> str:
+    return f"•••• {phone[-4:]}" if phone else ""
+
+
+def _verify_identity(appt, data) -> bool:
+    """Light identity check: provided email or phone (last-4) must match the lead."""
+    lead = appt.lead
+    email = (data.get("email") or "").strip().lower()
+    phone = (data.get("phone") or "").strip()
+    if email and lead.email and email == lead.email.lower():
+        return True
+    if phone:
+        digits = "".join(c for c in phone if c.isdigit())
+        if digits and lead.phone and digits[-4:] == lead.phone[-4:]:
+            return True
+    return False
+
+
+def _get_appt_or_404(token):
+    return Appointment.objects.select_related("lead").filter(reschedule_token=token).first()
+
+
+@api_view(["GET"])
+def manage_detail(request, token):
+    """GET /api/appointments/manage/<token> — masked booking info for the manage page."""
+    appt = _get_appt_or_404(token)
+    if not appt:
+        return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)
+    return Response({
+        "event_type": appt.event_type,
+        "event_type_display": appt.get_event_type_display(),
+        "start_time": appt.start_time.isoformat() if appt.start_time else None,
+        "timezone": appt.timezone,
+        "status": appt.status,
+        "first_name": appt.lead.first_name,
+        "email_masked": _mask_email(appt.lead.email),
+        "phone_masked": _mask_phone(appt.lead.phone),
+    })
+
+
+@api_view(["POST"])
+def manage_verify(request, token):
+    """POST /api/appointments/manage/<token>/verify — confirm identity by email or phone."""
+    appt = _get_appt_or_404(token)
+    if not appt:
+        return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)
+    return Response({"verified": _verify_identity(appt, request.data or {})})
+
+
+@api_view(["GET"])
+def manage_slots(request, token):
+    """GET /api/appointments/manage/<token>/slots — available slots to move to."""
+    appt = _get_appt_or_404(token)
+    if not appt:
+        return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)
+    tz = appt.timezone or "America/New_York"
+    now = timezone.now()
+    slots = scheduling.get_slots(
+        appt.event_type, tz, now, now + timedelta(days=14), limit=12, tenant=appt.tenant,
+    )
+    return Response({"timezone": tz, "slots": [s.isoformat() for s in slots]})
+
+
+@api_view(["POST"])
+def manage_reschedule(request, token):
+    """POST /api/appointments/manage/<token>/reschedule — move to a new slot (identity-checked)."""
+    appt = _get_appt_or_404(token)
+    if not appt:
+        return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)
+    if not _verify_identity(appt, request.data or {}):
+        return Response({"error": "verification failed"}, status=status.HTTP_403_FORBIDDEN)
+
+    new_start = request.data.get("start_time") or _compose_start_iso(request.data or {})
+    tz = appt.timezone or "America/New_York"
+    try:
+        scheduling.reschedule_booking(appt, new_start, tz)
+    except scheduling.BookingError as exc:
+        return Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
+
+    from crm.tasks import notify_booking
+    notify_booking(appt, kind="confirmation", email_kind="reschedule_confirm")
+    return Response(AppointmentSerializer(appt).data, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+def manage_cancel(request, token):
+    """POST /api/appointments/manage/<token>/cancel — cancel (identity-checked)."""
+    appt = _get_appt_or_404(token)
+    if not appt:
+        return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)
+    if not _verify_identity(appt, request.data or {}):
+        return Response({"error": "verification failed"}, status=status.HTTP_403_FORBIDDEN)
+
+    scheduling.cancel_booking(appt)
+    from crm.tasks import send_email_task
+    send_email_task(appt.lead.id, "cancelled", {
+        "first_name": appt.lead.first_name,
+        "event_type": appt.get_event_type_display(),
+    }, appt.id)
+    return Response({"ok": True, "status": "cancelled"}, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def availability(request):
+    """GET /api/availability — native free slots (for the Appointments booking UI)."""
+    tenant = require_tenant(request)
+    lead = Lead.objects.filter(id=request.query_params.get("lead_id"), tenant=tenant).first()
+    tz = (lead.timezone if lead else "") or "America/New_York"
+    event_type = request.query_params.get("event_type") or _event_type_for_lead(lead)
+    now = timezone.now()
+    days = int(request.query_params.get("days", 7))
+    slots = scheduling.get_slots(
+        event_type, tz, now, now + timedelta(days=days),
+        limit=int(request.query_params.get("limit", 12)), tenant=tenant,
+    )
+    return Response({"timezone": tz, "event_type": event_type, "slots": [s.isoformat() for s in slots]})
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def metrics(request):
+    """GET /api/metrics — KPI aggregates for the Overview dashboard (spec §11, §12)."""
+    from crm.models import Appointment as Appt
+    from crm.models import LeadStatus, UrgencyScore
+
+    tenant = require_tenant(request)
+    leads = Lead.objects.filter(tenant=tenant)
+    total = leads.count()
+    by_status = {s: leads.filter(status=s).count() for s, _ in LeadStatus.choices}
+    by_score = {s: leads.filter(urgency_score=s).count() for s, _ in UrgencyScore.choices}
+
+    today = timezone.now().date()
+    calls_today = CallLog.objects.filter(tenant=tenant, created_at__date=today).count()
+    booked = leads.filter(status=LeadStatus.BOOKED).count()
+    contacted = leads.exclude(status=LeadStatus.NEW).count()
+    conversion = round((booked / total) * 100, 1) if total else 0.0
+
+    return Response({
+        "total_leads": total,
+        "hot": by_score.get(UrgencyScore.HOT, 0),
+        "warm": by_score.get(UrgencyScore.WARM, 0),
+        "nurture": by_score.get(UrgencyScore.NURTURE, 0),
+        "booked": booked,
+        "contacted": contacted,
+        "calls_today": calls_today,
+        "appointments_upcoming": Appt.objects.filter(tenant=tenant, start_time__gte=timezone.now(), status="booked").count(),
+        "conversion_pct": conversion,
+        "by_status": by_status,
+        "by_score": by_score,
+    })
+
+
+# ════════════════════════════ calendar: tasks ════════════════════════════
+
+class TaskListCreateView(generics.ListCreateAPIView):
+    """GET /api/tasks — the current user's tasks; POST — create one.
+
+    Optional ?start=&end= ISO bounds filter dated tasks to a window (undated tasks
+    are always returned so a backlog stays visible)."""
+    serializer_class = TaskSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = Task.objects.filter(tenant=require_tenant(self.request), user=self.request.user)
+        start = _parse_range_param(self.request.query_params.get("start"))
+        end = _parse_range_param(self.request.query_params.get("end"))
+        if start and end:
+            qs = qs.filter(Q(start__isnull=True) | Q(start__lt=end, start__gte=start - timedelta(days=1)))
+        return qs.order_by("start", "-created_at")
+
+    def perform_create(self, serializer):
+        serializer.save(tenant=require_tenant(self.request), user=self.request.user)
+
+
+class TaskDetailView(generics.RetrieveUpdateDestroyAPIView):
+    """GET/PATCH/DELETE /api/tasks/<id> — owned by the current user only."""
+    serializer_class = TaskSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Task.objects.filter(tenant=require_tenant(self.request), user=self.request.user)
+
+
+# ════════════════════════════ calendar: time off / day off ════════════════════════════
+
+class TimeOffListCreateView(generics.ListCreateAPIView):
+    """GET /api/timeoff — the current user's day-offs; POST — add one (blocks booking)."""
+    serializer_class = TimeOffSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return TimeOff.objects.filter(
+            tenant=require_tenant(self.request), user=self.request.user
+        ).order_by("-start")
+
+    def perform_create(self, serializer):
+        serializer.save(tenant=require_tenant(self.request), user=self.request.user)
+
+
+class TimeOffDetailView(generics.RetrieveUpdateDestroyAPIView):
+    """GET/PATCH/DELETE /api/timeoff/<id> — owned by the current user only."""
+    serializer_class = TimeOffSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return TimeOff.objects.filter(tenant=require_tenant(self.request), user=self.request.user)
+
+
+# ════════════════════════════ unified calendar feed ════════════════════════════
+
+def _parse_range_param(value):
+    """Parse an ISO datetime or YYYY-MM-DD query param into an aware datetime, else None."""
+    if not value:
+        return None
+    from django.utils.dateparse import parse_date, parse_datetime
+    dt = parse_datetime(value)
+    if dt is None:
+        d = parse_date(value)
+        if d is not None:
+            dt = datetime(d.year, d.month, d.day)
+    if dt is None:
+        return None
+    if timezone.is_naive(dt):
+        dt = timezone.make_aware(dt, timezone.get_current_timezone())
+    return dt
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def calendar_feed(request):
+    """GET /api/calendar?start=&end= — unified items for the calendar grid:
+    appointments (tenant) + tasks/day-offs/Google events (current user)."""
+    from django.conf import settings
+    tenant = require_tenant(request)
+    now = timezone.now()
+    start = _parse_range_param(request.query_params.get("start")) or (now - timedelta(days=14))
+    end = _parse_range_param(request.query_params.get("end")) or (now + timedelta(days=75))
+
+    items = []
+
+    appts = (
+        Appointment.objects.filter(tenant=tenant, start_time__gte=start, start_time__lt=end)
+        .select_related("lead")
+    )
+    for a in appts:
+        items.append({
+            "kind": "appointment",
+            "id": f"appointment-{a.id}",
+            "ref_id": a.id,
+            "title": a.get_event_type_display(),
+            "subtitle": a.lead.full_name or a.lead.phone if a.lead_id else "",
+            "start": a.start_time.isoformat() if a.start_time else None,
+            "end": (a.start_time + timedelta(minutes=scheduling.duration_minutes(a.event_type))).isoformat() if a.start_time else None,
+            "all_day": False,
+            "status": a.status,
+            "lead": a.lead_id,
+        })
+
+    tasks = Task.objects.filter(tenant=tenant, user=request.user).filter(
+        Q(start__isnull=True) | Q(start__lt=end, start__gte=start - timedelta(days=1))
+    )
+    for t in tasks:
+        items.append({
+            "kind": "task",
+            "id": f"task-{t.id}",
+            "ref_id": t.id,
+            "title": t.title,
+            "subtitle": t.notes[:80],
+            "start": t.start.isoformat() if t.start else None,
+            "end": t.end.isoformat() if t.end else None,
+            "all_day": t.all_day,
+            "status": "done" if t.is_done else "open",
+            "color": t.color,
+        })
+
+    offs = TimeOff.objects.filter(
+        tenant=tenant, user=request.user, start__lt=end, end__gt=start
+    )
+    for o in offs:
+        items.append({
+            "kind": "timeoff",
+            "id": f"timeoff-{o.id}",
+            "ref_id": o.id,
+            "title": o.reason or "Day off",
+            "subtitle": "",
+            "start": o.start.isoformat(),
+            "end": o.end.isoformat(),
+            "all_day": o.all_day,
+            "status": "off",
+        })
+
+    gevents = GoogleCalendarEvent.objects.filter(
+        tenant=tenant, user=request.user, start__lt=end,
+    ).filter(Q(end__gt=start) | Q(end__isnull=True, start__gte=start))
+    for g in gevents:
+        items.append({
+            "kind": "google",
+            "id": f"google-{g.id}",
+            "ref_id": g.id,
+            "title": g.summary or "(no title)",
+            "subtitle": g.location,
+            "start": g.start.isoformat() if g.start else None,
+            "end": g.end.isoformat() if g.end else None,
+            "all_day": g.all_day,
+            "status": g.status,
+            "url": g.html_link,
+        })
+
+    return Response({
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "timezone": settings.TIME_ZONE,
+        "items": items,
+    })
+
+
+# ════════════════════════════ Google Calendar integration ════════════════════════════
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def google_status(request):
+    """GET /api/integrations/google/status — connection + sync state for the current user."""
+    tenant = require_tenant(request)
+    account = GoogleAccount.objects.filter(tenant=tenant, user=request.user).first()
+    return Response({
+        "configured": google_calendar.is_configured(),
+        "connected": bool(account),
+        "email": account.email if account else "",
+        "sync_enabled": account.sync_enabled if account else False,
+        "last_synced": account.last_synced.isoformat() if account and account.last_synced else None,
+        "last_error": account.last_error if account else "",
+        "event_count": GoogleCalendarEvent.objects.filter(tenant=tenant, user=request.user).count(),
+    })
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def google_connect(request):
+    """POST /api/integrations/google/connect — returns the Google consent URL to visit."""
+    require_tenant(request)
+    if not google_calendar.is_configured():
+        return Response(
+            {"error": "Google integration is not configured. Add GOOGLE_OAUTH_CLIENT_ID/SECRET."},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    try:
+        url = google_calendar.authorization_url(request.user)
+    except google_calendar.GoogleNotConfigured as exc:
+        return Response({"error": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    return Response({"auth_url": url})
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def google_callback(request):
+    """GET /api/integrations/google/callback — OAuth redirect target (public).
+    Verifies the signed state, exchanges the code, then bounces back to the frontend."""
+    from django.conf import settings as dj_settings
+    from django.shortcuts import redirect
+
+    front = dj_settings.FRONTEND_BASE_URL.rstrip("/")
+    error = request.query_params.get("error")
+    code = request.query_params.get("code")
+    state = request.query_params.get("state")
+    if error or not code or not state:
+        return redirect(f"{front}/calendar?google=error")
+
+    try:
+        from django.contrib.auth import get_user_model
+        from tenants.utils import tenant_for_user
+        user_id = google_calendar.user_id_from_state(state)
+        user = get_user_model().objects.get(id=user_id)
+        tenant = tenant_for_user(user)
+        google_calendar.exchange_code(code=code, state=state, tenant=tenant, user=user)
+        account = GoogleAccount.objects.filter(user=user).first()
+        if account:
+            try:
+                google_calendar.sync_events(account)
+            except google_calendar.GoogleSyncError:
+                pass  # connected; first sync can be retried from the UI
+    except Exception:
+        return redirect(f"{front}/calendar?google=error")
+    return redirect(f"{front}/calendar?google=connected")
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def google_sync(request):
+    """POST /api/integrations/google/sync — pull latest Google Calendar events now."""
+    tenant = require_tenant(request)
+    account = GoogleAccount.objects.filter(tenant=tenant, user=request.user).first()
+    if not account:
+        return Response({"error": "Google account not connected."}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        count = google_calendar.sync_events(account)
+    except (google_calendar.GoogleSyncError, google_calendar.GoogleNotConfigured) as exc:
+        return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+    return Response({"ok": True, "imported": count, "last_synced": account.last_synced.isoformat() if account.last_synced else None})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def google_disconnect(request):
+    """POST /api/integrations/google/disconnect — remove the connection + cached events."""
+    tenant = require_tenant(request)
+    account = GoogleAccount.objects.filter(tenant=tenant, user=request.user).first()
+    if account:
+        google_calendar.disconnect(account)
+    return Response({"ok": True, "connected": False})

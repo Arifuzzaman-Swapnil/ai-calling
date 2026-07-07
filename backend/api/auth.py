@@ -1,0 +1,121 @@
+"""
+Authentication helpers for inbound requests from Retell, Twilio, and Telnyx.
+
+- Post-call webhooks (Retell): signed with X-Retell-Signature; verified via SDK.
+- Custom-function calls: bearer token, constant-time compare.
+- Inbound carrier webhooks (Twilio): signed with X-Twilio-Signature; verified via SDK.
+- Call-events webhooks (Telnyx): Ed25519 over "{timestamp}|{body}"; verified via cryptography.
+"""
+import hmac
+import logging
+
+from django.conf import settings
+
+logger = logging.getLogger(__name__)
+
+
+def verify_retell_webhook(request) -> bool:
+    """Verify a Retell post-call webhook signature. Returns True if valid.
+
+    Fail-CLOSED in production (Part P security fix): if no secret/signature is
+    configured we reject when DEBUG is off, and only allow through in dev.
+    """
+    secret = settings.RETELL["WEBHOOK_SECRET"] or settings.RETELL["API_KEY"]
+    signature = request.headers.get("X-Retell-Signature", "")
+    if not secret or not signature:
+        # Fail-OPEN only in dev when no signing secret is configured (consistent with the
+        # Twilio/Telnyx verifiers). Once a secret is set, or in production, reject.
+        if settings.DEBUG and not settings.RETELL["WEBHOOK_SECRET"]:
+            logger.warning("Retell webhook signature not verified (dev, no secret configured)")
+            return True
+        logger.error("Rejecting Retell webhook: signing secret/signature missing")
+        return False
+    try:
+        from retell import Retell
+
+        return Retell.verify(
+            request.body.decode("utf-8"),
+            api_key=secret,
+            signature=signature,
+        )
+    except Exception:
+        logger.exception("Retell signature verification error")
+        return False
+
+
+def verify_twilio_webhook(request) -> bool:
+    """Verify an inbound Twilio webhook signature.
+
+    Fail-OPEN in dev (no auth_token configured) so SMS processing still works locally.
+    Fail-CLOSED in production: if auth_token is configured, any missing/invalid
+    X-Twilio-Signature is rejected.
+    """
+    try:
+        from twilio.request_validator import RequestValidator
+    except ImportError:
+        logger.warning("twilio package missing — cannot verify webhook signature")
+        return settings.DEBUG
+
+    auth_token = getattr(settings, "TWILIO", {}).get("AUTH_TOKEN") or ""
+    if not auth_token:
+        if settings.DEBUG:
+            return True
+        logger.error("Rejecting Twilio webhook: TWILIO_AUTH_TOKEN not set in production")
+        return False
+
+    validator = RequestValidator(auth_token)
+    url = request.build_absolute_uri()
+    signature = request.headers.get("X-Twilio-Signature", "")
+    params = request.POST.dict() if request.method == "POST" else {}
+    try:
+        return validator.validate(url, params, signature)
+    except Exception:
+        logger.exception("Twilio signature validation error")
+        return False
+
+
+def verify_telnyx_webhook(request) -> bool:
+    """Verify a Telnyx webhook signature (Ed25519 over "{timestamp}|{raw_body}").
+
+    Headers: `telnyx-signature-ed25519` (base64 sig) + `telnyx-timestamp` (unix). The
+    public key comes from the Telnyx portal (settings.TELNYX["PUBLIC_KEY"], base64).
+    Fail-OPEN in dev (no key configured); fail-CLOSED in production.
+    """
+    public_key = getattr(settings, "TELNYX", {}).get("PUBLIC_KEY") or ""
+    signature = request.headers.get("telnyx-signature-ed25519", "")
+    timestamp = request.headers.get("telnyx-timestamp", "")
+    if not public_key or not signature or not timestamp:
+        if settings.DEBUG:
+            return True
+        logger.error("Rejecting Telnyx webhook: public key/signature missing in production")
+        return False
+    try:
+        import base64
+
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        signed = f"{timestamp}|".encode("utf-8") + request.body
+        Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key)).verify(
+            base64.b64decode(signature), signed
+        )
+        return True
+    except Exception:
+        logger.exception("Telnyx signature verification error")
+        return False
+
+
+def verify_function_token(request) -> bool:
+    """Verify the shared bearer token on a custom-function call.
+
+    Fail-CLOSED in production (Part P security fix): an unset token rejects when
+    DEBUG is off, and is only allowed through in dev.
+    """
+    expected = settings.RETELL["FUNCTION_TOKEN"]
+    if not expected:
+        if settings.DEBUG:
+            return True  # not enforced if unset (dev)
+        logger.error("Rejecting function call: RETELL_FUNCTION_TOKEN unset in production")
+        return False
+    auth = request.headers.get("Authorization", "")
+    provided = auth.replace("Bearer ", "").strip()
+    return hmac.compare_digest(provided, expected)

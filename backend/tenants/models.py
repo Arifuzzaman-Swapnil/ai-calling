@@ -1,0 +1,237 @@
+"""
+Multi-tenant SaaS models (Part P). A Tenant = one customer/business with its own agent
+config, knowledge base, Twilio creds, Google Sheet, and isolated CRM data.
+
+Every business model in crm.models gets a `tenant` FK (Part P1-2b); these models hold the
+per-tenant configuration that used to live in global settings.* dicts.
+"""
+import uuid
+
+from django.conf import settings
+from django.db import models
+
+from tenants.fields import EncryptedTextField
+
+
+class Tenant(models.Model):
+    """One customer account / workspace. Owns all their leads, calls, KB, config."""
+
+    class Status(models.TextChoices):
+        TRIAL = "trial", "Trial"
+        ACTIVE = "active", "Active"
+        SUSPENDED = "suspended", "Suspended"
+
+    owner = models.OneToOneField(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="owned_tenant"
+    )
+    name = models.CharField(max_length=160)
+    slug = models.SlugField(max_length=80, unique=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.TRIAL)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return self.name
+
+    @property
+    def is_active(self):
+        return self.status != self.Status.SUSPENDED
+
+
+class TenantMembership(models.Model):
+    """User ↔ Tenant link (one user → one tenant for now; enables team/RBAC later)."""
+
+    class Role(models.TextChoices):
+        OWNER = "owner", "Owner"
+        ADMIN = "admin", "Admin"
+        MEMBER = "member", "Member"
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="memberships")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="memberships")
+    role = models.CharField(max_length=10, choices=Role.choices, default=Role.OWNER)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("tenant", "user")
+
+    def __str__(self):
+        return f"{self.user} @ {self.tenant} ({self.role})"
+
+
+class TenantConfig(models.Model):
+    """Per-tenant agent + voice + telephony + KB config (replaces global settings dicts)."""
+
+    tenant = models.OneToOneField(Tenant, on_delete=models.CASCADE, related_name="config")
+
+    # Agent
+    agent_name = models.CharField(max_length=120, default="Hailey")
+    business_name = models.CharField(max_length=160, blank=True)
+    agent_prompt = models.TextField(blank=True)
+    welcome_greeting = models.CharField(max_length=500, blank=True)
+
+    # Voice (Twilio ConversationRelay voice id)
+    tts_voice = models.CharField(max_length=80, default="en-US-Journey-O")
+
+    # Telephony (per-tenant Twilio — encrypted at rest)
+    twilio_account_sid = EncryptedTextField(blank=True, default="")
+    twilio_auth_token = EncryptedTextField(blank=True, default="")
+    twilio_from_number = models.CharField(max_length=32, blank=True)
+    transfer_number = models.CharField(max_length=32, blank=True)
+
+    # Scheduling overrides (fall back to settings.SCHEDULING when blank)
+    timezone = models.CharField(max_length=64, default="America/New_York")
+    open_hour = models.PositiveSmallIntegerField(null=True, blank=True)
+    close_hour = models.PositiveSmallIntegerField(null=True, blank=True)
+
+    # Knowledge base
+    kb_website_url = models.URLField(blank=True)
+    kb_last_ingested = models.DateTimeField(null=True, blank=True)
+
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Config<{self.tenant.name}>"
+
+    @property
+    def twilio_configured(self):
+        return bool(self.twilio_account_sid and self.twilio_auth_token and self.twilio_from_number)
+
+
+class KnowledgeSource(models.Model):
+    """A per-tenant KB source (website URL, PDF, DOCX, markdown). Drives ingestion."""
+
+    class Kind(models.TextChoices):
+        WEBSITE = "website", "Website URL"
+        PDF = "pdf", "PDF"
+        DOCX = "docx", "DOCX"
+        MARKDOWN = "markdown", "Markdown"
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="kb_sources")
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    url = models.URLField(blank=True)
+    file = models.FileField(upload_to="kb/", blank=True, null=True)
+    title = models.CharField(max_length=255, blank=True)
+    chunks = models.PositiveIntegerField(default=0)
+    status = models.CharField(max_length=40, default="pending")  # pending/ingested/error
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.get_kind_display()}: {self.url or self.file}"
+
+
+class TenantPhoneNumber(models.Model):
+    """Maps an inbound Twilio number (E.164) → tenant, for inbound call routing."""
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="phone_numbers")
+    e164 = models.CharField(max_length=32, unique=True, db_index=True)
+
+    def __str__(self):
+        return f"{self.e164} → {self.tenant.name}"
+
+
+# Plan presets → monthly limits (None = unlimited). Used at signup + enforcement.
+PLAN_LIMITS = {
+    "free":    {"call_minutes": 60,    "sms": 50},
+    "starter": {"call_minutes": 1000,  "sms": 2000},
+    "pro":     {"call_minutes": 10000, "sms": 20000},
+}
+
+
+class Subscription(models.Model):
+    """A tenant's plan + monthly usage limits (Part P4)."""
+
+    class Plan(models.TextChoices):
+        FREE = "free", "Free"
+        STARTER = "starter", "Starter"
+        PRO = "pro", "Pro"
+
+    class Status(models.TextChoices):
+        TRIALING = "trialing", "Trialing"
+        ACTIVE = "active", "Active"
+        PAST_DUE = "past_due", "Past due"
+        CANCELED = "canceled", "Canceled"
+
+    tenant = models.OneToOneField(Tenant, on_delete=models.CASCADE, related_name="subscription")
+    plan = models.CharField(max_length=20, choices=Plan.choices, default=Plan.FREE)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.TRIALING)
+    # null = unlimited
+    monthly_call_minutes = models.PositiveIntegerField(null=True, blank=True, default=60)
+    monthly_sms = models.PositiveIntegerField(null=True, blank=True, default=50)
+    current_period_start = models.DateTimeField(null=True, blank=True)
+    current_period_end = models.DateTimeField(null=True, blank=True)
+    # Billing provider refs (kept for when Stripe is wired — Part P4b)
+    stripe_customer_id = models.CharField(max_length=80, blank=True)
+    stripe_subscription_id = models.CharField(max_length=80, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.tenant.name} · {self.get_plan_display()}"
+
+    def apply_plan(self, plan: str):
+        limits = PLAN_LIMITS.get(plan, PLAN_LIMITS["free"])
+        self.plan = plan
+        self.monthly_call_minutes = limits["call_minutes"]
+        self.monthly_sms = limits["sms"]
+
+
+class UsageRecord(models.Model):
+    """A metered usage event for billing/analytics (Part P4)."""
+
+    class Kind(models.TextChoices):
+        CALL = "call", "Call"
+        CALL_MINUTES = "call_minutes", "Call minutes"
+        SMS = "sms", "SMS"
+        EMAIL = "email", "Email"
+        LLM_TOKENS = "llm_tokens", "LLM tokens"
+        EMBEDDING_TOKENS = "embedding_tokens", "Embedding tokens"
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="usage")
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    quantity = models.FloatField(default=0)
+    call_log = models.ForeignKey(
+        "crm.CallLog", on_delete=models.SET_NULL, null=True, blank=True, related_name="usage"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["tenant", "kind", "created_at"])]
+
+    def __str__(self):
+        return f"{self.tenant_id} {self.kind} {self.quantity}"
+
+
+class AuditLog(models.Model):
+    """Append-only record of security-relevant actions (Part P4)."""
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="audit_logs"
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True
+    )
+    action = models.CharField(max_length=60, db_index=True)
+    target_type = models.CharField(max_length=40, blank=True)
+    target_id = models.CharField(max_length=40, blank=True)
+    ip = models.GenericIPAddressField(null=True, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.action} by {self.actor_id} @ {self.created_at:%Y-%m-%d %H:%M}"
+
+
+class PlatformSetting(models.Model):
+    """Singleton platform-wide config (admin-set). Holds the GLOBAL OpenAI key."""
+    openai_api_key = EncryptedTextField(blank=True, default="")
+    openai_model = models.CharField(max_length=60, default="gpt-4o-mini")
+    embed_model = models.CharField(max_length=60, default="text-embedding-3-small")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return "Platform settings"
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj

@@ -1,0 +1,523 @@
+"""
+CRM data model = system of record for leads, calls, appointments, messages.
+
+Maps to the spec appendix §20 (CRM fields) and §12 (lead scoring / dispositions).
+The Django admin built on these models IS the CRM dashboard (replaces Google Sheets).
+"""
+import hashlib
+import uuid
+
+from django.conf import settings
+from django.db import models
+
+from tenants.fields import EncryptedTextField
+
+
+def _user_fk(related_name):
+    """Per-user owner FK (calendar features §9 extension). Nullable for safe migration."""
+    return models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, null=True, blank=True,
+        related_name=related_name, db_index=True,
+    )
+
+
+def _tenant_fk(related_name):
+    """Multi-tenant owner FK (Part P). Nullable for safe migration; always set in code."""
+    return models.ForeignKey(
+        "tenants.Tenant", on_delete=models.CASCADE, null=True, blank=True,
+        related_name=related_name, db_index=True,
+    )
+
+
+# ─────────────────────────── choices ───────────────────────────
+
+class ServiceInterest(models.TextChoices):
+    BUYING = "buying", "Buying"
+    SELLING = "selling", "Selling"
+    RENTAL = "rental", "Rental"
+    INVESTOR = "investor", "Investor"
+    MORTGAGE = "mortgage", "Mortgage"
+    INSURANCE = "insurance", "Insurance"
+    FORECLOSURE = "foreclosure", "Foreclosure"
+    CAREER = "career", "Career"
+    GENERAL = "general", "General"
+
+
+class LeadStatus(models.TextChoices):
+    NEW = "new", "New / Uncontacted"
+    CALLING = "calling", "Call in progress"
+    CONTACTED = "contacted", "Contacted"
+    BOOKED = "booked", "Appointment booked"
+    TRANSFERRED = "transferred", "Transferred to human"
+    CALLBACK = "callback", "Callback requested"
+    NURTURE = "nurture", "Nurture"
+    CLOSED = "closed", "Closed / done"
+    DNC = "dnc", "Do not contact"
+
+
+class UrgencyScore(models.TextChoices):
+    HOT = "hot", "Hot"
+    WARM = "warm", "Warm"
+    NURTURE = "nurture", "Nurture"
+    UNQUALIFIED = "unqualified", "Unqualified"
+    UNKNOWN = "unknown", "Unknown"
+
+
+class Disposition(models.TextChoices):
+    """Call outcomes — spec §12.1."""
+    BOOKED = "booked_appointment", "Booked appointment"
+    TRANSFERRED = "transferred_to_human", "Transferred to human"
+    CALLBACK = "requested_callback", "Requested callback"
+    QUALIFIED_MANUAL = "qualified_manual_followup", "Qualified - needs manual follow-up"
+    NOT_READY = "interested_not_ready", "Interested but not ready"
+    NO_ANSWER = "no_answer", "No answer"
+    VOICEMAIL = "voicemail", "Voicemail left"
+    WRONG_NUMBER = "wrong_number", "Wrong number"
+    DO_NOT_CONTACT = "do_not_contact", "Do not contact"
+    SPAM = "spam", "Spam / invalid lead"
+
+
+class LeadSource(models.TextChoices):
+    WEBSITE_FORM = "website_form", "Website form"
+    CRM = "crm", "CRM"
+    AD = "ad_campaign", "Ad campaign"
+    MANUAL = "manual", "Manual"
+    PROPERTY_SEARCH = "property_search", "Property search"
+    SAVED_SEARCH = "saved_search", "Saved search"
+
+
+class EventType(models.TextChoices):
+    """Consultation types for the native calendar (spec §9). Durations in crm/services/scheduling.py."""
+    BUYER = "buyer_consultation", "Buyer consultation"
+    SELLER = "seller_valuation", "Seller / home valuation consultation"
+    RENTAL = "rental_consultation", "Rental consultation"
+    INVESTOR = "investor_consultation", "Investor consultation"
+    MORTGAGE = "mortgage_callback", "Mortgage inquiry callback"
+    FORECLOSURE = "foreclosure_callback", "Foreclosure inquiry callback"
+    GENERAL = "general_consultation", "General real estate consultation"
+
+
+class CallStatus(models.TextChoices):
+    """Lifecycle of a single call attempt (spec §11)."""
+    REGISTERED = "registered", "Registered"
+    ONGOING = "ongoing", "Ongoing"
+    ENDED = "ended", "Ended"
+    FAILED = "failed", "Failed"
+    ERROR = "error", "Error"
+
+
+class AppointmentStatus(models.TextChoices):
+    BOOKED = "booked", "Booked"
+    CANCELLED = "cancelled", "Cancelled"
+    COMPLETED = "completed", "Completed"
+
+
+# ─────────────────────────── lead ───────────────────────────
+
+class Lead(models.Model):
+    """A prospect to be called/qualified. Spec §4, §20."""
+
+    # multi-tenant owner (Part P) — every lead belongs to one tenant
+    tenant = models.ForeignKey(
+        "tenants.Tenant", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="leads", db_index=True,
+    )
+
+    # identity
+    first_name = models.CharField(max_length=120, blank=True)
+    last_name = models.CharField(max_length=120, blank=True)
+    phone = models.CharField(max_length=32, db_index=True)  # E.164 after normalize
+    email = models.EmailField(blank=True)
+
+    # dedup helper — sha256 of normalized phone (spec §3 "phone hash")
+    phone_hash = models.CharField(max_length=64, db_index=True, blank=True)
+
+    # intent / routing
+    service_interest = models.CharField(
+        max_length=20, choices=ServiceInterest.choices, default=ServiceInterest.GENERAL
+    )
+    message = models.TextField(blank=True)
+    lead_source = models.CharField(
+        max_length=20, choices=LeadSource.choices, default=LeadSource.WEBSITE_FORM
+    )
+    source_page = models.URLField(blank=True)
+    property_id = models.CharField(max_length=120, blank=True)
+    listing_url = models.URLField(blank=True)
+    utm_source = models.CharField(max_length=120, blank=True)
+    utm_campaign = models.CharField(max_length=120, blank=True)
+
+    # qualification (collected on the call) — spec §5
+    target_locations = models.CharField(max_length=255, blank=True)
+    property_type = models.CharField(max_length=120, blank=True)
+    budget_min = models.PositiveIntegerField(null=True, blank=True)
+    budget_max = models.PositiveIntegerField(null=True, blank=True)
+    timeline = models.CharField(max_length=120, blank=True)
+    financing_status = models.CharField(max_length=120, blank=True)
+
+    # consent — spec §17, TCPA
+    voice_consent = models.BooleanField(default=False)
+    sms_consent = models.BooleanField(default=False)
+    email_consent = models.BooleanField(default=False)
+    is_dnc = models.BooleanField(default=False, verbose_name="Do not contact")
+
+    # scoring / workflow — spec §12
+    status = models.CharField(
+        max_length=16, choices=LeadStatus.choices, default=LeadStatus.NEW, db_index=True
+    )
+    urgency_score = models.CharField(
+        max_length=12, choices=UrgencyScore.choices, default=UrgencyScore.UNKNOWN
+    )
+    disposition = models.CharField(
+        max_length=32, choices=Disposition.choices, blank=True
+    )
+    next_action = models.CharField(max_length=120, blank=True)
+    callback_datetime = models.DateTimeField(null=True, blank=True)
+    timezone = models.CharField(max_length=64, blank=True)
+
+    # Pre-call AI script (generated before dialing; editable draft). Snapshotted onto the
+    # CallLog at dial time and injected into the live agent. Shape:
+    # {opening, goals[], questions[], objections[{trigger,response}], talking_points[]}.
+    call_script = models.JSONField(default=dict, blank=True)
+    call_script_updated_at = models.DateTimeField(null=True, blank=True)
+
+    # bookkeeping
+    call_attempts = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        name = f"{self.first_name} {self.last_name}".strip() or "(no name)"
+        return f"{name} <{self.phone}> [{self.get_service_interest_display()}]"
+
+    def save(self, *args, **kwargs):
+        if self.phone and not self.phone_hash:
+            self.phone_hash = hashlib.sha256(self.phone.encode()).hexdigest()
+        super().save(*args, **kwargs)
+
+    @property
+    def full_name(self):
+        return f"{self.first_name} {self.last_name}".strip()
+
+
+# ─────────────────────────── consent audit ───────────────────────────
+
+class Consent(models.Model):
+    """Append-only consent/opt-out audit trail for TCPA defensibility (spec §17)."""
+
+    class Channel(models.TextChoices):
+        VOICE = "voice", "Voice"
+        SMS = "sms", "SMS"
+        EMAIL = "email", "Email"
+
+    class Action(models.TextChoices):
+        GRANTED = "granted", "Granted"
+        REVOKED = "revoked", "Revoked"  # e.g. SMS STOP
+
+    tenant = _tenant_fk("consents")
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="consents")
+    channel = models.CharField(max_length=8, choices=Channel.choices)
+    action = models.CharField(max_length=8, choices=Action.choices)
+    source = models.CharField(max_length=120, blank=True)  # form, sms-stop, call, manual
+    note = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.lead_id} {self.channel} {self.action} @ {self.created_at:%Y-%m-%d}"
+
+
+# ─────────────────────────── call log ───────────────────────────
+
+class CallLog(models.Model):
+    """One Retell outbound/inbound call attempt + its post-call result (spec §11, §13.1)."""
+
+    tenant = _tenant_fk("calls")
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="calls")
+    retell_call_id = models.CharField(max_length=120, blank=True, db_index=True)
+    provider = models.CharField(max_length=16, blank=True)  # twilio / telnyx / retell
+    call_type = models.CharField(max_length=40, default="qualify")  # qualify/follow-up/book/re-engage
+
+    status = models.CharField(max_length=40, choices=CallStatus.choices, blank=True)
+    disposition = models.CharField(max_length=32, choices=Disposition.choices, blank=True)
+
+    transcript = models.TextField(blank=True)
+    summary = models.TextField(blank=True)
+    recording_url = models.URLField(blank=True)
+    collected_fields = models.JSONField(default=dict, blank=True)  # raw structured extraction
+    script = models.JSONField(default=dict, blank=True)  # pre-call AI Q&A script snapshot
+    sentiment = models.CharField(max_length=40, blank=True)
+
+    duration_seconds = models.PositiveIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Call {self.retell_call_id or self.pk} ({self.status})"
+
+
+# ─────────────────────────── appointment ───────────────────────────
+
+class Appointment(models.Model):
+    """A native-calendar consultation booked for a lead (spec §9)."""
+
+    tenant = _tenant_fk("appointments")
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="appointments")
+    event_type = models.CharField(
+        max_length=40, choices=EventType.choices, default=EventType.GENERAL
+    )
+    # legacy/unused with the native calendar; kept nullable for backward-compat.
+    calcom_booking_id = models.CharField(max_length=120, blank=True, db_index=True)
+    start_time = models.DateTimeField(null=True, blank=True)
+    timezone = models.CharField(max_length=64, blank=True)
+    notes = models.TextField(blank=True)
+    status = models.CharField(
+        max_length=40, choices=AppointmentStatus.choices, default=AppointmentStatus.BOOKED
+    )
+    # Sandbox booking from the "Test your agent" flow — persisted so the test feels real,
+    # but EXCLUDED from availability so it never blocks a real caller's slot.
+    is_test = models.BooleanField(default=False)
+    # Public token for self-serve reschedule/cancel links (spec §10).
+    reschedule_token = models.UUIDField(default=uuid.uuid4, editable=False, unique=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-start_time"]
+
+    def __str__(self):
+        return f"{self.event_type} for {self.lead_id} @ {self.start_time}"
+
+    @property
+    def manage_url(self):
+        from django.conf import settings
+        return f"{settings.FRONTEND_BASE_URL}/manage/{self.reschedule_token}"
+
+
+# ─────────────────────────── message ───────────────────────────
+
+class Message(models.Model):
+    """An SMS/email sent to a lead — confirmations, reminders, follow-ups (spec §10)."""
+
+    class Channel(models.TextChoices):
+        SMS = "sms", "SMS"
+        EMAIL = "email", "Email"
+
+    class Kind(models.TextChoices):
+        CONFIRMATION = "confirmation", "Appointment confirmation"
+        FOLLOWUP = "call_followup", "Call completion follow-up"
+        REMINDER_24H = "reminder_24h", "Reminder 24h"
+        REMINDER_2H = "reminder_2h", "Reminder 2h"
+        REMINDER_30M = "reminder_30m", "Reminder 30m"
+        NO_ANSWER = "no_answer", "No-answer follow-up"
+        MANUAL = "manual", "Manual message"
+
+    tenant = _tenant_fk("messages")
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="messages")
+    appointment = models.ForeignKey(
+        Appointment, on_delete=models.SET_NULL, null=True, blank=True, related_name="messages"
+    )
+    channel = models.CharField(max_length=8, choices=Channel.choices, default=Channel.SMS)
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    destination = models.CharField(max_length=255, blank=True)
+    body = models.TextField(blank=True)
+    provider_sid = models.CharField(max_length=120, blank=True)  # Twilio SID
+    status = models.CharField(max_length=40, default="queued")  # queued/sent/failed
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} → {self.destination} ({self.status})"
+
+
+# ─────────────────────────── google sheet source ───────────────────────────
+
+class SheetSource(models.Model):
+    """
+    A connected Google Sheet that feeds leads (spec §13 intake). A poller reads new rows
+    and (optionally) triggers an AI call for each. Configured entirely in the admin.
+    """
+    tenant = _tenant_fk("sheet_sources")
+    name = models.CharField(max_length=120)
+    spreadsheet_id = models.CharField(max_length=200, help_text="The long id in the sheet URL.")
+    worksheet = models.CharField(max_length=120, default="Sheet1", help_text="Tab name.")
+    service_account_json = EncryptedTextField(
+        blank=True, default="",
+        help_text="Paste the Google service-account JSON (encrypted at rest). Share the sheet with that account's email."
+    )
+    column_map = models.JSONField(
+        default=dict, blank=True,
+        help_text='Map fields → column header, e.g. {"name":"Full Name","phone":"Phone",'
+                  '"email":"Email","service":"Interest","message":"Notes"}. '
+                  "Leave blank to auto-detect by header name.",
+    )
+    header_row = models.PositiveSmallIntegerField(default=1)
+    default_service_interest = models.CharField(
+        max_length=20, choices=ServiceInterest.choices, default=ServiceInterest.GENERAL
+    )
+    auto_call = models.BooleanField(default=True, help_text="Place an AI call for each new row.")
+    voice_consent = models.BooleanField(
+        default=True, help_text="Mark imported leads as voice-consented (you must have consent!)."
+    )
+    enabled = models.BooleanField(default=True)
+    last_row = models.PositiveIntegerField(default=0, help_text="Cursor: data rows already imported.")
+    last_synced = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.name} ({self.spreadsheet_id[:8]}…)"
+
+
+# ─────────────────────────── knowledge base (RAG) ───────────────────────────
+
+class SiteSetting(models.Model):
+    """Singleton dashboard settings (Part O) — editable from the Settings page."""
+    kb_website_url = models.URLField(
+        blank=True, help_text="Website used as the knowledge base (ingested into RAG)."
+    )
+    kb_last_ingested = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Site setting"
+
+    def __str__(self):
+        return "Site settings"
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+
+class KnowledgeChunk(models.Model):
+    """A retrievable text chunk + its embedding (Part N). Built by `ingest_knowledge`."""
+    tenant = _tenant_fk("knowledge_chunks")
+    source = models.CharField(max_length=255, help_text="file name or website URL")
+    title = models.CharField(max_length=255, blank=True)
+    text = models.TextField()
+    embedding = models.JSONField(default=list)  # list[float]
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["source", "id"]
+
+    def __str__(self):
+        return f"{self.source}: {self.text[:60]}…"
+
+
+# ─────────────────────────── calendar: tasks ───────────────────────────
+
+class Task(models.Model):
+    """A personal to-do/reminder a user pins to the calendar (calendar §9 extension).
+
+    Per-user. Reminders only — does NOT block the AI's booking availability
+    (unlike TimeOff). `start`/`end` are optional so an undated backlog task is allowed.
+    """
+    tenant = _tenant_fk("tasks")
+    user = _user_fk("calendar_tasks")
+    title = models.CharField(max_length=255)
+    notes = models.TextField(blank=True)
+    start = models.DateTimeField(null=True, blank=True, db_index=True)
+    end = models.DateTimeField(null=True, blank=True)
+    all_day = models.BooleanField(default=False)
+    is_done = models.BooleanField(default=False)
+    color = models.CharField(max_length=20, blank=True)  # optional UI hint (e.g. "#f59e0b")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-start", "-created_at"]
+
+    def __str__(self):
+        return f"Task<{self.title}> ({self.start:%Y-%m-%d} )" if self.start else f"Task<{self.title}>"
+
+
+# ─────────────────────────── calendar: time off / day off ───────────────────────────
+
+class TimeOff(models.Model):
+    """A day-off / vacation block (trip, personal). Per-user.
+
+    BLOCKS scheduling availability for the tenant — the AI agent won't offer or book
+    slots that overlap an active TimeOff window (crm/services/scheduling.py).
+    `start`/`end` are tz-aware datetimes; for all-day blocks, `start` is local midnight
+    of the first day and `end` is local midnight after the last day (exclusive).
+    """
+    tenant = _tenant_fk("timeoffs")
+    user = _user_fk("time_offs")
+    reason = models.CharField(max_length=255, blank=True)
+    start = models.DateTimeField(db_index=True)
+    end = models.DateTimeField()
+    all_day = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-start"]
+        verbose_name = "Time off"
+        verbose_name_plural = "Time off"
+
+    def __str__(self):
+        return f"TimeOff<{self.reason or 'day off'}> {self.start:%Y-%m-%d}→{self.end:%Y-%m-%d}"
+
+
+# ─────────────────────────── google calendar integration ───────────────────────────
+
+class GoogleAccount(models.Model):
+    """A user's connected Google account (read-only Calendar import). One per user.
+
+    OAuth tokens are encrypted at rest. Populated by the OAuth callback; used by the
+    sync job to pull events into GoogleCalendarEvent. Spec §9 — Gmail/Google Calendar.
+    """
+    tenant = _tenant_fk("google_accounts")
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="google_account",
+        null=True, blank=True,
+    )
+    email = models.EmailField(blank=True)
+    access_token = EncryptedTextField(blank=True, default="")
+    refresh_token = EncryptedTextField(blank=True, default="")
+    token_expiry = models.DateTimeField(null=True, blank=True)
+    scopes = models.TextField(blank=True)
+    sync_enabled = models.BooleanField(default=True)
+    last_synced = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=255, blank=True)
+    connected_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"GoogleAccount<{self.email or self.user_id}>"
+
+
+class GoogleCalendarEvent(models.Model):
+    """A cached Google Calendar event imported for display in our calendar (read-only)."""
+    tenant = _tenant_fk("google_events")
+    user = _user_fk("google_events")
+    google_event_id = models.CharField(max_length=255, db_index=True)
+    calendar_id = models.CharField(max_length=255, blank=True)
+    summary = models.CharField(max_length=500, blank=True)
+    location = models.CharField(max_length=500, blank=True)
+    html_link = models.URLField(blank=True)
+    start = models.DateTimeField(null=True, blank=True, db_index=True)
+    end = models.DateTimeField(null=True, blank=True)
+    all_day = models.BooleanField(default=False)
+    status = models.CharField(max_length=40, blank=True)  # confirmed / tentative / cancelled
+    synced_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["start"]
+        constraints = [
+            models.UniqueConstraint(fields=["user", "google_event_id"], name="uniq_user_google_event"),
+        ]
+
+    def __str__(self):
+        return f"GEvent<{self.summary}> @ {self.start}"

@@ -1,0 +1,131 @@
+"""
+Per-tenant Settings endpoints (Part P2-2). The signed-in tenant configures its own
+agent prompt, voice, and Twilio credentials. Secrets are write-only (never echoed):
+GET returns masked status; PATCH only updates a secret when a non-empty value is sent.
+"""
+from rest_framework import serializers, status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from tenants.models import TenantConfig
+from tenants.utils import require_tenant
+from tenants.voices import VALID_IDS, VOICES
+
+
+def _config(request) -> TenantConfig:
+    tenant = require_tenant(request)
+    cfg, _ = TenantConfig.objects.get_or_create(tenant=tenant)
+    return cfg
+
+
+# ─────────────────────────── agent (prompt + voice) ───────────────────────────
+
+class AgentConfigSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TenantConfig
+        fields = ["agent_name", "business_name", "agent_prompt", "welcome_greeting", "tts_voice"]
+
+    def validate_tts_voice(self, v):
+        if v and v not in VALID_IDS:
+            raise serializers.ValidationError("Unknown voice id.")
+        return v
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+def agent_settings(request):
+    cfg = _config(request)
+    if request.method == "PATCH":
+        s = AgentConfigSerializer(cfg, data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        s.save()
+    return Response(AgentConfigSerializer(cfg).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def voices(request):
+    return Response({"voices": VOICES})
+
+
+# ─────────────────────────── telephony (Twilio, secrets) ───────────────────────────
+
+def _mask(s: str) -> str:
+    if not s:
+        return ""
+    return s[:2] + "•" * max(0, len(s) - 6) + s[-4:] if len(s) > 6 else "•" * len(s)
+
+
+def _twilio_status(cfg, validate=False):
+    from django.conf import settings as dj
+
+    tnx = getattr(dj, "TELNYX", {})
+    out = {
+        "configured": cfg.twilio_configured,
+        "from_number": cfg.twilio_from_number,
+        "account_sid_masked": _mask(cfg.twilio_account_sid),
+        "valid": None,
+        # Active voice provider (platform-level VOICE_PROVIDER) + Telnyx readiness, so the
+        # Settings UI can show which carrier is live and whether Telnyx is configured.
+        "provider": dj.VOICE.get("PROVIDER", "twilio"),
+        "telnyx_configured": bool(
+            tnx.get("API_KEY") and tnx.get("FROM_NUMBER") and tnx.get("TEXML_APP_ID")
+        ),
+        "telnyx_from_number": tnx.get("FROM_NUMBER", ""),
+        "public_base_configured": bool(dj.VOICE.get("PUBLIC_BASE")),
+    }
+    if validate and cfg.twilio_configured:
+        try:
+            from twilio.rest import Client
+
+            Client(cfg.twilio_account_sid, cfg.twilio_auth_token).api.accounts(
+                cfg.twilio_account_sid
+            ).fetch()
+            out["valid"] = True
+        except Exception:
+            out["valid"] = False
+    return out
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+def telephony_settings(request):
+    cfg = _config(request)
+    if request.method == "PATCH":
+        data = request.data
+        # Secrets: only overwrite when a non-empty value is provided (write-only).
+        if data.get("twilio_account_sid"):
+            cfg.twilio_account_sid = data["twilio_account_sid"].strip()
+        if data.get("twilio_auth_token"):
+            cfg.twilio_auth_token = data["twilio_auth_token"].strip()
+        if "twilio_from_number" in data:
+            cfg.twilio_from_number = (data.get("twilio_from_number") or "").strip()
+        if "transfer_number" in data:
+            cfg.transfer_number = (data.get("transfer_number") or "").strip()
+        cfg.save()
+        from tenants import audit
+
+        audit.log("settings.telephony", request=request, tenant=cfg.tenant,
+                  from_number=cfg.twilio_from_number)
+        return Response(_twilio_status(cfg, validate=True))
+    return Response(_twilio_status(cfg, validate=request.query_params.get("validate") == "1"))
+
+
+# ─────────────────────────── scheduling ───────────────────────────
+
+class SchedulingSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TenantConfig
+        fields = ["timezone", "open_hour", "close_hour"]
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+def scheduling_settings(request):
+    cfg = _config(request)
+    if request.method == "PATCH":
+        s = SchedulingSerializer(cfg, data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        s.save()
+    return Response(SchedulingSerializer(cfg).data)

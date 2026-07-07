@@ -1,0 +1,44 @@
+# Core
+Django==5.0.6
+djangorestframework==3.15.1
+django-environ==0.11.2
+django-cors-headers==4.4.0
+
+# Integrations
+retell-sdk==4.16.0
+twilio==9.2.3
+requests==2.32.3          # Telnyx TeXML calls API (crm/services/telephony_telnyx.py)
+
+# Self-hosted AI voice (Twilio ConversationRelay + OpenAI) — Part M
+openai==1.51.0
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+websockets==12.0
+
+# Knowledge base RAG (website HTML → text) — Part N
+beautifulsoup4==4.12.3
+
+# Multi-tenant SaaS (Part P): auth, secret encryption, document parsing, vector store
+djangorestframework-simplejwt==5.3.1
+cryptography==43.0.1
+pypdf==4.3.1
+python-docx==1.1.2
+pgvector==0.3.3            # prod (Postgres) vector store — Phase 3
+
+# Phone / timezone handling
+phonenumbers==8.13.40
+
+# Google Sheets live sync (lead source) + Google Calendar read-only import
+google-api-python-client==2.137.0
+google-auth==2.32.0
+google-auth-oauthlib==1.2.1
+
+# Async tasks (retry sequence + reminders). Optional for MVP — see README.
+celery==5.4.0
+redis==5.0.7
+
+# Prod DB (dev uses SQLite by default)
+psycopg2-binary==2.9.9
+
+# Dev
+gunicorn==22.0.0

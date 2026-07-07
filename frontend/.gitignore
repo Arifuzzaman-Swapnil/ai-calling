@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+*.local
+.DS_Store
+*.tsbuildinfo
+# emitted by `tsc -b` from the node-config project (source is vite.config.ts)
+vite.config.js
+vite.config.d.ts

@@ -1,0 +1,100 @@
+"""
+Telnyx outbound voice — places a TeXML call that connects to our ConversationRelay
+voice agent. Drop-in alternative to the Twilio path (crm/services/telephony.py):
+same compliance gate, same relay WebSocket, same OpenAI brain — only the carrier
+and the dial mechanism differ.
+
+Flow: gate → POST https://api.telnyx.com/v2/texml/calls/{app_id} with {From,To,Url}
+→ Telnyx fetches TeXML from Url (/voice/twiml?...&provider=telnyx) → <ConversationRelay>
+connects the call to wss://.../voice/relay (Telnyx does STT/TTS, we exchange text).
+"""
+import logging
+
+import requests
+from django.conf import settings
+
+from crm.models import CallLog
+from crm.utils.consent import can_call
+
+logger = logging.getLogger(__name__)
+
+# {app_id} = the TeXML Application ID (Telnyx "connection_id" for TeXML calls).
+_TEXML_CALLS_URL = "https://api.telnyx.com/v2/texml/calls/{app_id}"
+
+
+def start_outbound_call(lead, call_type: str = "qualify") -> dict:
+    """Gate → dial via Telnyx TeXML → connect to /voice/twiml (ConversationRelay) → log."""
+    allowed, reason = can_call(lead)
+    if not allowed:
+        logger.info("Voice call skipped for lead %s: %s", lead.id, reason)
+        return {"started": False, "reason": reason}
+
+    from tenants import usage
+    from voice import tenancy
+
+    tenant = getattr(lead, "tenant", None)
+
+    # Plan/quota gate (Part P4): block once the monthly call-minute limit is hit.
+    if tenant is not None:
+        ok, qreason = usage.within_call_quota(tenant)
+        if not ok:
+            logger.info("Voice call blocked for lead %s: %s", lead.id, qreason)
+            return {"started": False, "reason": qreason}
+
+    api_key, from_number, app_id = tenancy.telnyx_creds(tenant)
+    base = settings.VOICE["PUBLIC_BASE"].rstrip("/")
+    if not (api_key and from_number and app_id and base):
+        return {"started": False,
+                "reason": "Telnyx not configured (TELNYX_API_KEY/FROM_NUMBER/TEXML_APP_ID or VOICE_PUBLIC_BASE)"}
+
+    tenant_q = f"&tenant_id={tenant.id}" if tenant else ""
+    texml_url = f"{base}/voice/twiml?lead_id={lead.id}{tenant_q}&provider=telnyx"
+    try:
+        resp = requests.post(
+            _TEXML_CALLS_URL.format(app_id=app_id),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={"From": from_number, "To": lead.phone, "Url": texml_url},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        body = resp.json() or {}
+    except Exception as exc:
+        logger.exception("Telnyx call creation failed for lead %s", lead.id)
+        CallLog.objects.create(
+            tenant=tenant, lead=lead, call_type=call_type, status="failed",
+            summary=f"Telnyx error: {exc}",
+        )
+        return {"started": False, "reason": f"telnyx error: {exc}"}
+
+    # TeXML call response wraps the call under "data"; id field name varies by API surface.
+    payload = body.get("data", body)
+    call_id = payload.get("call_sid") or payload.get("call_control_id") or payload.get("sid") or ""
+    if not call_id:
+        # No id means we could never reconcile the post-call transcript/hangup to this row —
+        # treat it as a failed dial instead of creating an unmatchable "ongoing" CallLog.
+        logger.error("Telnyx call response missing call id for lead %s: %s", lead.id, body)
+        CallLog.objects.create(
+            tenant=tenant, lead=lead, provider="telnyx", call_type=call_type, status="failed",
+            summary="Telnyx error: response missing call id",
+        )
+        return {"started": False, "reason": "telnyx error: response missing call id"}
+
+    try:
+        from voice import script as _script
+        call_script = _script.script_for_dial(lead, tenant=tenant)
+    except Exception:
+        logger.exception("call-script snapshot failed for lead %s", lead.id)
+        call_script = {}
+    call_log = CallLog.objects.create(tenant=tenant, lead=lead, retell_call_id=f"telnyx:{call_id}",
+                                      provider="telnyx", call_type=call_type, status="ongoing",
+                                      script=call_script)
+    usage.record(tenant, "call", 1, call_log=call_log)
+    from tenants import audit
+
+    audit.log("call.started", tenant=tenant, target_type="lead", target_id=lead.id,
+              call_type=call_type, call_sid=call_id)
+    lead.status = "calling"
+    lead.call_attempts = (lead.call_attempts or 0) + 1
+    lead.save(update_fields=["status", "call_attempts", "updated_at"])
+    logger.info("Started Telnyx voice call %s for lead %s", call_id, lead.id)
+    return {"started": True, "reason": "ok", "call_id": call_id}

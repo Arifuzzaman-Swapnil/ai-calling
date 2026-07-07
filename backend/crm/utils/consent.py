@@ -1,0 +1,60 @@
+"""
+Consent + suppression gate (spec §3, §3.1, §17 TCPA).
+
+Every outbound trigger must pass `can_call()` before dialing; SMS sends must
+pass `can_sms()`. These are the single chokepoint for compliance.
+"""
+from crm.utils.hours import is_within_calling_window
+
+
+def can_call(lead) -> tuple[bool, str]:
+    """Gate an outbound voice call. Returns (allowed, reason)."""
+    if lead.is_dnc:
+        return False, "lead marked do-not-contact"
+    if not lead.voice_consent:
+        return False, "no voice consent on record"
+    allowed, reason = is_within_calling_window(lead)
+    if not allowed:
+        return False, reason
+    return True, "ok"
+
+
+def can_sms(lead) -> tuple[bool, str]:
+    """Gate an SMS send. Returns (allowed, reason)."""
+    if lead.is_dnc:
+        return False, "lead marked do-not-contact"
+    if not lead.sms_consent:
+        return False, "no SMS consent on record"
+    if not lead.phone:
+        return False, "no phone number"
+    return True, "ok"
+
+
+def can_email(lead) -> tuple[bool, str]:
+    """Gate an email send. Returns (allowed, reason)."""
+    if lead.is_dnc:
+        return False, "lead marked do-not-contact"
+    if not lead.email_consent:
+        return False, "no email consent on record"
+    if not lead.email:
+        return False, "no email on file"
+    return True, "ok"
+
+
+def revoke_all(lead, source="sms-stop", note=""):
+    """Handle STOP / do-not-contact: flip flags + write an audit row (spec §6, §10)."""
+    from crm.models import Consent  # local import
+
+    lead.is_dnc = True
+    lead.voice_consent = False
+    lead.sms_consent = False
+    lead.email_consent = False
+    lead.status = "dnc"
+    lead.save(update_fields=[
+        "is_dnc", "voice_consent", "sms_consent", "email_consent", "status", "updated_at"
+    ])
+    for channel in (Consent.Channel.VOICE, Consent.Channel.SMS, Consent.Channel.EMAIL):
+        Consent.objects.create(
+            lead=lead, channel=channel, action=Consent.Action.REVOKED,
+            source=source, note=note,
+        )

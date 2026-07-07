@@ -1,0 +1,140 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html {
+  font-family: "Inter", system-ui, sans-serif;
+  color-scheme: dark;
+}
+
+body {
+  @apply bg-base text-ink antialiased;
+  /* subtle ambient depth behind the whole app */
+  background-image:
+    radial-gradient(80% 50% at 100% 0%, rgba(59, 130, 246, 0.06), rgba(10, 10, 11, 0) 60%),
+    radial-gradient(60% 50% at 0% 100%, rgba(59, 130, 246, 0.04), rgba(10, 10, 11, 0) 55%);
+  background-attachment: fixed;
+}
+
+/* Custom scrollbars to match the dark theme */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #34343b transparent;
+}
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-thumb { background: #2c2c33; border-radius: 9999px; border: 2px solid transparent; background-clip: padding-box; }
+*::-webkit-scrollbar-thumb:hover { background: #3a3a42; background-clip: padding-box; }
+
+@layer components {
+  /* ── Surfaces ── */
+  .card {
+    @apply rounded-xl border border-line bg-surface bg-surface-grad shadow-card;
+  }
+  .card-hover {
+    @apply transition hover:border-line-strong hover:bg-raised;
+  }
+  .section-title {
+    @apply text-sm font-semibold text-ink;
+  }
+
+  /* ── Buttons ── */
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition
+           focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60
+           disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-primary {
+    @apply btn bg-accent text-accent-fg hover:bg-accent-hover shadow-[0_2px_12px_-4px_rgba(59,130,246,.6)];
+  }
+  .btn-outline {
+    @apply btn border border-line-strong bg-transparent text-ink hover:bg-raised;
+  }
+  .btn-ghost {
+    @apply btn bg-transparent text-muted hover:bg-raised hover:text-ink;
+  }
+  .btn-danger {
+    @apply btn border border-danger/30 bg-danger/10 text-danger hover:bg-danger/20;
+  }
+  .btn-sm {
+    @apply px-2.5 py-1.5 text-xs;
+  }
+
+  /* ── Forms ── */
+  .input,
+  .select,
+  .textarea {
+    @apply w-full rounded-lg border border-line-strong bg-base px-3 py-2 text-sm text-ink
+           placeholder:text-faint outline-none transition
+           focus:border-accent focus:ring-2 focus:ring-accent/30;
+  }
+  .select {
+    @apply appearance-none pr-9;
+  }
+  .label {
+    @apply mb-1.5 block text-xs font-medium text-muted;
+  }
+  .field-hint {
+    @apply mt-1 text-xs text-faint;
+  }
+  .field-error {
+    @apply mt-1 text-xs text-danger;
+  }
+
+  /* ── Badges / chips ── */
+  .badge {
+    @apply inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-md border border-line bg-raised px-2 py-1 text-xs text-muted;
+  }
+  .dot {
+    @apply inline-block h-1.5 w-1.5 rounded-full;
+  }
+
+  /* ── Tables ── */
+  .table-wrap {
+    @apply overflow-x-auto rounded-xl border border-line bg-surface;
+  }
+  .table {
+    @apply w-full text-left text-sm;
+  }
+  .table thead th {
+    @apply border-b border-line px-4 py-3 text-xs font-semibold uppercase tracking-wide text-faint;
+  }
+  .table tbody td {
+    @apply border-b border-line/60 px-4 py-3 text-ink;
+  }
+  .table tbody tr {
+    @apply transition hover:bg-raised/60;
+  }
+  .table tbody tr:last-child td {
+    @apply border-b-0;
+  }
+
+  /* ── Overlays ── */
+  .modal-backdrop {
+    @apply fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm;
+  }
+  .modal-panel {
+    @apply w-full max-w-lg animate-fade-in rounded-2xl border border-line bg-overlay shadow-pop;
+  }
+
+  /* ── Skeleton ── */
+  .skeleton {
+    @apply relative overflow-hidden rounded-md bg-raised;
+  }
+  .skeleton::after {
+    content: "";
+    @apply absolute inset-0 -translate-x-full;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.05), transparent);
+    animation: shimmer 1.4s infinite;
+  }
+
+  /* ── Misc ── */
+  .link {
+    @apply font-medium text-accent transition hover:text-accent-hover;
+  }
+  .kbd {
+    @apply rounded border border-line-strong bg-raised px-1.5 py-0.5 font-mono text-[11px] text-muted;
+  }
+}
