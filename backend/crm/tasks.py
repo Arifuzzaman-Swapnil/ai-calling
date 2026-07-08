@@ -66,15 +66,46 @@ def notify_booking(appointment, *, kind="confirmation", email_kind=None):
     """
     Fire the SMS + email for a booking event (confirmation / reschedule / cancel).
     Central helper so every booking path sends both channels consistently.
+
+    Also the single hook for Google Calendar two-way sync: if the tenant's Google account
+    is connected, the booking is pushed as a Calendar event with a **Google Meet link**
+    (create on first confirmation, patch on reschedule), and the link is included in the
+    messages so both the lead and the user can join.
     """
     lead = appointment.lead
-    when = appointment.start_time.strftime("%A %b %d, %I:%M %p") if appointment.start_time else ""
+
+    # ── Google Calendar push + Meet link (best-effort, never blocks messaging) ──
+    if not getattr(appointment, "is_test", False):
+        try:
+            from crm.services import google_calendar
+
+            account = google_calendar.account_for_tenant(appointment.tenant)
+            if account is not None:
+                if appointment.google_event_id and email_kind == "reschedule_confirm":
+                    google_calendar.patch_event_time(account, appointment)
+                elif not appointment.google_event_id:
+                    google_calendar.create_meet_event(account, appointment)
+        except Exception:
+            logger.exception("Google Calendar push failed for appointment %s", appointment.id)
+
+    # Format the time in the APPOINTMENT's timezone (not server UTC).
+    when = ""
+    if appointment.start_time:
+        try:
+            from zoneinfo import ZoneInfo
+
+            local = appointment.start_time.astimezone(ZoneInfo(appointment.timezone or "America/New_York"))
+        except Exception:
+            local = appointment.start_time
+        when = local.strftime("%A %b %d, %I:%M %p").replace(" 0", " ")
+
     ctx = {
         "first_name": lead.first_name,
         "event_type": appointment.get_event_type_display(),
         "when": when,
         "manage_url": appointment.manage_url,
         "reschedule_url": appointment.manage_url,
+        "meet_link": appointment.meet_link or "",
     }
     # SMS uses Message.Kind values; email may use the same or a special key.
     sms_kind = kind if kind in dict(Message.Kind.choices) else Message.Kind.CONFIRMATION

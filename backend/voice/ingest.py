@@ -63,7 +63,8 @@ def _gather_for_tenant(tenant, include_default_files=False) -> tuple[list[tuple[
                     for ch in rag.chunk_text(text):
                         items.append((page_url, page_url, ch))
                         total += 1
-                src.status = f"ingested ({len(pages)} pages)" if total else "error: no text found"
+                src.status = (f"ingested ({len(pages)} pages)" if total
+                              else "error: little text — JS-rendered site? Add a PDF/FAQ instead")
                 src.chunks = total
             else:
                 fileobj = src.file.open("rb") if src.file else None
@@ -89,6 +90,19 @@ def _gather_for_tenant(tenant, include_default_files=False) -> tuple[list[tuple[
 def rebuild_knowledge(tenant, include_default_files=False) -> dict:
     """Rebuild a single tenant's KB from its sources. Needs the platform OpenAI key."""
     items, touched = _gather_for_tenant(tenant, include_default_files=include_default_files)
+
+    # Cross-source dedupe: multiple URLs of the same site often serve identical text
+    # (e.g. a bot-protection interstitial on every page) — keep one copy only.
+    seen: set[str] = set()
+    unique: list[tuple[str, str, str]] = []
+    import re as _re
+    for src, title, txt in items:
+        key = _re.sub(r"\s+", " ", txt).strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append((src, title, txt))
+    items = unique
 
     vectors: list[list[float]] = []
     if items:

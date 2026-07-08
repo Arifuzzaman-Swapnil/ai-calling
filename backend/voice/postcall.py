@@ -37,7 +37,7 @@ def save_call(session):
         "status": "ended",
         "disposition": disposition,
         "transcript": transcript,
-        "summary": getattr(session, "summary", "") or _summary(session),
+        "summary": _ai_summary(session, transcript),
     }
     call_log = (
         CallLog.objects.filter(retell_call_id=key).first()
@@ -71,7 +71,9 @@ def save_call(session):
         lead.status = scored["status"]
     lead.next_action = scored["next_action"]
     lead.disposition = disposition
-    lead.save(update_fields=["urgency_score", "status", "next_action", "disposition", "updated_at"])
+    lead.next_retry_at = None  # the call connected — cancel any pending no-answer retry
+    lead.save(update_fields=["urgency_score", "status", "next_action", "disposition",
+                             "next_retry_at", "updated_at"])
     logger.info("Voice call saved for lead %s (booked=%s)", lead.id, booked)
 
 
@@ -79,3 +81,38 @@ def _summary(session) -> str:
     """First assistant line + last few turns as a quick recap (cheap, no extra LLM call)."""
     lines = [t for r, t in session.transcript if r == "assistant"]
     return (lines[0] if lines else "")[:500]
+
+
+def _ai_summary(session, transcript: str) -> str:
+    """A proper post-call summary note: what the caller wanted, key answers, outcome,
+    and follow-ups — generated with the LLM. Falls back to the agent's own recap
+    (send_notification) and then to the first assistant line. Never raises."""
+    if not transcript or len(transcript) < 80:
+        return getattr(session, "summary", "") or _summary(session)
+    try:
+        from openai import OpenAI
+
+        from voice import tenancy
+
+        key = tenancy.openai_key()
+        if not key:
+            raise RuntimeError("no key")
+        resp = OpenAI(api_key=key).chat.completions.create(
+            model=tenancy.openai_model(),
+            temperature=0.2,
+            messages=[
+                {"role": "system", "content": (
+                    "Summarize this phone call between an AI real-estate assistant and a lead "
+                    "as a CRM note. 3-5 short sentences covering: (1) what the caller wanted, "
+                    "(2) key details/answers collected, (3) the outcome (booked/rescheduled/"
+                    "callback/no interest), (4) any follow-ups for the team. Plain text only."
+                )},
+                {"role": "user", "content": transcript[:12000]},
+            ],
+        )
+        text = (resp.choices[0].message.content or "").strip()
+        if text:
+            return text[:2000]
+    except Exception:
+        logger.exception("AI call summary failed — falling back")
+    return getattr(session, "summary", "") or _summary(session)

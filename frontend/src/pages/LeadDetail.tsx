@@ -5,6 +5,7 @@ import {
   Calendar,
   Check,
   ChevronDown,
+  Clock,
   FileText,
   Mail,
   MessageSquare,
@@ -16,6 +17,7 @@ import {
   Send,
   Sparkles,
   User,
+  Video,
   X,
 } from "lucide-react";
 import { useState } from "react";
@@ -100,6 +102,12 @@ export default function LeadDetail() {
               <span className="badge bg-danger/15 text-danger">
                 <Ban className="h-3 w-3" />
                 Do not contact
+              </span>
+            )}
+            {lead.next_retry_at && (
+              <span className="chip">
+                <Clock className="h-3 w-3" />
+                Auto-retry {new Date(lead.next_retry_at).toLocaleString()}
               </span>
             )}
           </div>
@@ -224,7 +232,20 @@ export default function LeadDetail() {
                       <Calendar className="h-4 w-4 text-faint" />
                       {a.event_type_display}
                     </span>
-                    <span className="text-sm text-muted">{formatInTz(a.start_time, a.timezone)}</span>
+                    <span className="flex items-center gap-3">
+                      {a.meet_link && (
+                        <a
+                          href={a.meet_link}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="link inline-flex items-center gap-1 text-xs"
+                        >
+                          <Video className="h-3.5 w-3.5" />
+                          Google Meet
+                        </a>
+                      )}
+                      <span className="text-sm text-muted">{formatInTz(a.start_time, a.timezone)}</span>
+                    </span>
                   </li>
                 ))}
               </ul>

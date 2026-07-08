@@ -71,6 +71,92 @@ class TestModeBookingTests(TestCase):
                                   tz="America/New_York")
 
 
+class SchedulerTests(TestCase):
+    def setUp(self):
+        self.tenant = _tenant("sched")
+        self.lead = _lead(self.tenant, 40)
+
+    def test_stale_call_marked_no_answer_with_retry(self):
+        from datetime import timedelta
+
+        from crm.models import CallLog
+        from crm.services import scheduler
+
+        self.lead.call_attempts = 1
+        self.lead.save(update_fields=["call_attempts"])
+        call = CallLog.objects.create(tenant=self.tenant, lead=self.lead, provider="telnyx",
+                                      retell_call_id="telnyx:stale1", status="ongoing")
+        CallLog.objects.filter(id=call.id).update(
+            created_at=timezone.now() - timedelta(minutes=10))
+
+        scheduler._sweep_stale_calls(timezone.now())
+        call.refresh_from_db(); self.lead.refresh_from_db()
+        self.assertEqual(call.status, "no_answer")
+        self.assertEqual(self.lead.status, "no_answer")
+        self.assertIsNotNone(self.lead.next_retry_at)  # attempt 1 <= RETRY_MAX → retry queued
+
+    def test_max_retries_stops_scheduling(self):
+        from datetime import timedelta
+
+        from crm.models import CallLog
+        from crm.services import scheduler
+
+        self.lead.call_attempts = 3  # first try + 2 retries already used
+        self.lead.save(update_fields=["call_attempts"])
+        call = CallLog.objects.create(tenant=self.tenant, lead=self.lead, provider="telnyx",
+                                      retell_call_id="telnyx:stale2", status="ongoing")
+        CallLog.objects.filter(id=call.id).update(
+            created_at=timezone.now() - timedelta(minutes=10))
+
+        scheduler._sweep_stale_calls(timezone.now())
+        self.lead.refresh_from_db()
+        self.assertIsNone(self.lead.next_retry_at)
+        self.assertEqual(self.lead.status, "no_answer")
+
+    def test_30min_reminder_sent_once(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+
+        from crm.models import Appointment, Message
+        from crm.services import scheduler
+
+        appt = Appointment.objects.create(
+            tenant=self.tenant, lead=self.lead, event_type=EventType.GENERAL,
+            start_time=timezone.now() + timedelta(minutes=20), status="booked",
+        )
+        with patch("crm.tasks.send_email_task") as email, patch("crm.tasks.send_sms_task"):
+            sent1 = scheduler._send_30min_reminders(timezone.now())
+            # Simulate the email task recording its Message row (idempotency source).
+            Message.objects.create(tenant=self.tenant, lead=self.lead, appointment=appt,
+                                   kind=Message.Kind.REMINDER_30M, channel="email",
+                                   status="sent")
+            sent2 = scheduler._send_30min_reminders(timezone.now())
+        self.assertEqual(sent1, 1)
+        self.assertEqual(sent2, 0)  # Message row exists → never re-sent
+        self.assertTrue(email.called)
+
+
+class ChunkingTests(TestCase):
+    def test_chunks_filtered_and_deduped(self):
+        from voice.rag import chunk_text
+
+        text = "ok\n\n" + ("Real paragraph with plenty of useful words inside it. " * 3) + \
+               "\n\n" + ("Real paragraph with plenty of useful words inside it. " * 3)
+        chunks = chunk_text(text)
+        self.assertTrue(all(len(c) >= 40 for c in chunks))       # junk dropped
+        self.assertEqual(len(chunks), len(set(c.strip().lower() for c in chunks)))  # deduped
+
+    def test_html_extracts_meta_for_spa(self):
+        from voice.rag import html_to_text
+
+        html = ('<html><head><title>Jahid Khan Realty</title>'
+                '<meta name="description" content="Serving Queens and Long Island buyers."/>'
+                '</head><body><div id="root"></div></body></html>')
+        text = html_to_text(html)
+        self.assertIn("Jahid Khan Realty", text)
+        self.assertIn("Queens", text)
+
+
 class CallScriptShapeTests(TestCase):
     def test_normalize_coerces_shape(self):
         from voice.script import _normalize

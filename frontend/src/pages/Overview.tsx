@@ -26,6 +26,7 @@ const STATUS_LABELS: Record<string, string> = {
   booked: "Booked",
   transferred: "Transferred",
   callback: "Callback",
+  no_answer: "Didn't pick up",
   nurture: "Nurture",
   closed: "Closed",
   dnc: "DNC",

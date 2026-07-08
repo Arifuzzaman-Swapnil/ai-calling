@@ -50,6 +50,7 @@ class LeadStatus(models.TextChoices):
     BOOKED = "booked", "Appointment booked"
     TRANSFERRED = "transferred", "Transferred to human"
     CALLBACK = "callback", "Callback requested"
+    NO_ANSWER = "no_answer", "Didn't pick up"
     NURTURE = "nurture", "Nurture"
     CLOSED = "closed", "Closed / done"
     DNC = "dnc", "Do not contact"
@@ -102,6 +103,7 @@ class CallStatus(models.TextChoices):
     REGISTERED = "registered", "Registered"
     ONGOING = "ongoing", "Ongoing"
     ENDED = "ended", "Ended"
+    NO_ANSWER = "no_answer", "Didn't pick up"
     FAILED = "failed", "Failed"
     ERROR = "error", "Error"
 
@@ -182,6 +184,8 @@ class Lead(models.Model):
 
     # bookkeeping
     call_attempts = models.PositiveSmallIntegerField(default=0)
+    # No-answer auto-retry: when set, the scheduler re-dials at/after this time (max 2 retries).
+    next_retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -284,6 +288,10 @@ class Appointment(models.Model):
     # Sandbox booking from the "Test your agent" flow — persisted so the test feels real,
     # but EXCLUDED from availability so it never blocks a real caller's slot.
     is_test = models.BooleanField(default=False)
+    # Google Calendar two-way sync (Part: Meet links). Set when the tenant's Google account
+    # is connected: the booking is pushed as a Calendar event with a Meet link.
+    google_event_id = models.CharField(max_length=255, blank=True)
+    meet_link = models.URLField(blank=True)
     # Public token for self-serve reschedule/cancel links (spec §10).
     reschedule_token = models.UUIDField(default=uuid.uuid4, editable=False, unique=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)

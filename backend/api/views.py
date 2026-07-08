@@ -265,10 +265,20 @@ def telnyx_webhook(request):
     payload = data.get("payload", {}) or {}
     call_id = payload.get("call_sid") or payload.get("call_control_id") or ""
     if event == "call.hangup" and call_id:
-        (CallLog.objects
-         .filter(retell_call_id=f"telnyx:{call_id}")
-         .exclude(status="ended")
-         .update(status="ended"))
+        call = (CallLog.objects
+                .filter(retell_call_id=f"telnyx:{call_id}")
+                .exclude(status__in=["ended", "no_answer", "failed"])
+                .select_related("lead").first())
+        if call:
+            if not call.transcript:
+                # Hung up before the relay ever connected → nobody picked up.
+                # Same treatment as the scheduler's stale-call sweep (2h retry, max 2).
+                from crm.services.scheduler import mark_no_answer
+
+                mark_no_answer(call)
+            else:
+                call.status = "ended"
+                call.save(update_fields=["status"])
     return Response({"received": event}, status=status.HTTP_200_OK)
 
 
@@ -1206,7 +1216,7 @@ def google_status(request):
     tenant = require_tenant(request)
     account = GoogleAccount.objects.filter(tenant=tenant, user=request.user).first()
     return Response({
-        "configured": google_calendar.is_configured(),
+        "configured": google_calendar.is_configured(tenant),
         "connected": bool(account),
         "email": account.email if account else "",
         "sync_enabled": account.sync_enabled if account else False,
@@ -1220,14 +1230,15 @@ def google_status(request):
 @permission_classes([IsAuthenticated])
 def google_connect(request):
     """POST /api/integrations/google/connect — returns the Google consent URL to visit."""
-    require_tenant(request)
-    if not google_calendar.is_configured():
+    tenant = require_tenant(request)
+    if not google_calendar.is_configured(tenant):
         return Response(
-            {"error": "Google integration is not configured. Add GOOGLE_OAUTH_CLIENT_ID/SECRET."},
+            {"error": "Google integration is not configured. Paste your Google OAuth Client ID/Secret "
+                      "in Settings, or set GOOGLE_OAUTH_CLIENT_ID/SECRET on the server."},
             status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
     try:
-        url = google_calendar.authorization_url(request.user)
+        url = google_calendar.authorization_url(request.user, tenant=tenant)
     except google_calendar.GoogleNotConfigured as exc:
         return Response({"error": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response({"auth_url": url})

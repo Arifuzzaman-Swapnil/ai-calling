@@ -90,7 +90,7 @@ class AppointmentSerializer(serializers.ModelSerializer):
         model = Appointment
         fields = (
             "id", "lead", "lead_name", "lead_phone", "event_type", "event_type_display",
-            "start_time", "timezone", "status", "notes", "created_at",
+            "start_time", "timezone", "status", "notes", "meet_link", "is_test", "created_at",
         )
 
 
@@ -125,7 +125,7 @@ class LeadDetailSerializer(serializers.ModelSerializer):
             "voice_consent", "sms_consent", "email_consent", "is_dnc",
             "status", "status_display", "urgency_score", "disposition",
             "next_action", "callback_datetime", "timezone", "call_attempts",
-            "call_script", "call_script_updated_at",
+            "next_retry_at", "call_script", "call_script_updated_at",
             "created_at", "updated_at",
             "calls", "appointments", "messages",
         )

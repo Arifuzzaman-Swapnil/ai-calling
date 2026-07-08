@@ -86,6 +86,11 @@ class TenantConfig(models.Model):
     kb_website_url = models.URLField(blank=True)
     kb_last_ingested = models.DateTimeField(null=True, blank=True)
 
+    # Google OAuth app credentials (per-tenant; falls back to settings.GOOGLE_OAUTH env).
+    # The tenant pastes their own Google Cloud OAuth client here from the Settings page.
+    google_client_id = models.CharField(max_length=255, blank=True)
+    google_client_secret = EncryptedTextField(blank=True, default="")
+
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
@@ -94,6 +99,10 @@ class TenantConfig(models.Model):
     @property
     def twilio_configured(self):
         return bool(self.twilio_account_sid and self.twilio_auth_token and self.twilio_from_number)
+
+    @property
+    def google_configured(self):
+        return bool(self.google_client_id and self.google_client_secret)
 
 
 class KnowledgeSource(models.Model):

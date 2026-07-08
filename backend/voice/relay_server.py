@@ -26,6 +26,17 @@ logger = logging.getLogger("voice.relay")
 app = FastAPI()
 
 
+@app.on_event("startup")
+async def _start_scheduler():
+    """The relay is the long-lived process, so it hosts the DB-driven scheduler
+    (no-answer retries, 30-min reminders, Google Sheet polling). Disable with
+    SCHEDULER_ENABLED=False (e.g. when running `manage.py run_scheduler` separately)."""
+    if os.environ.get("SCHEDULER_ENABLED", "true").lower() in ("1", "true", "yes"):
+        from crm.services import scheduler
+
+        await asyncio.to_thread(scheduler.start_background)
+
+
 def _wss_url() -> str:
     base = settings.VOICE["PUBLIC_BASE"].rstrip("/")
     return base.replace("https://", "wss://").replace("http://", "ws://") + "/voice/relay"
@@ -41,13 +52,14 @@ def _tenant_for_number(to_number: str):
     return rec.tenant if rec else None
 
 
-def _twiml(lead_id, tenant_id, to_number="", provider="twilio") -> str:
+def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") -> str:
     """Build ConversationRelay markup using the tenant's voice + greeting.
 
     Works for both Twilio (TwiML) and Telnyx (TeXML) — the `<Connect><ConversationRelay>`
     element and its WebSocket text protocol are the same; only the voice ids and a couple
-    of attributes differ. Outbound carries lead_id + tenant_id; inbound resolves the
-    tenant from the dialed number (To). The agent speaks the tenant's personalized greeting.
+    of attributes differ. Outbound carries lead_id + tenant_id; INBOUND resolves the
+    tenant from the dialed number (To) and the lead from the CALLER's number (From), so a
+    returning lead is recognized and greeted by name with their history loaded.
     """
     from crm.models import Lead
 
@@ -57,6 +69,21 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio") -> str:
         tenant = getattr(lead, "tenant", None)
     if tenant is None:
         tenant = _tenant_for_number(to_number)
+
+    # Inbound caller-ID lookup: no lead_id param → find the lead by the caller's number.
+    if lead is None and from_number:
+        from crm.utils.validate import normalize_phone
+
+        e164 = normalize_phone(from_number)
+        if e164:
+            qs = Lead.objects.filter(phone=e164)
+            if tenant is not None:
+                qs = qs.filter(tenant=tenant)
+            lead = qs.order_by("-created_at").first()
+            if lead is not None:
+                lead_id = lead.id
+                if tenant is None:
+                    tenant = getattr(lead, "tenant", None)
 
     greeting = tenancy.greeting(tenant, lead).replace('"', "'")
     params = f'<Parameter name="provider" value="{provider}"/>'
@@ -109,13 +136,15 @@ async def twiml(request: Request):
     tenant_id = request.query_params.get("tenant_id")
     provider = request.query_params.get("provider") or settings.VOICE.get("PROVIDER", "twilio")
     to_number = request.query_params.get("To", "")
-    if not to_number:
+    from_number = request.query_params.get("From", "")
+    if not to_number or not from_number:
         try:
             form = await request.form()
-            to_number = form.get("To", "") or ""
+            to_number = to_number or form.get("To", "") or ""
+            from_number = from_number or form.get("From", "") or ""
         except Exception:
-            to_number = ""
-    xml = await asyncio.to_thread(_twiml, lead_id, tenant_id, to_number, provider)
+            pass
+    xml = await asyncio.to_thread(_twiml, lead_id, tenant_id, to_number, provider, from_number)
     return Response(content=xml, media_type="text/xml")
 
 

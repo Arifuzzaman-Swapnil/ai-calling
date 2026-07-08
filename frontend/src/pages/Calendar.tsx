@@ -470,8 +470,7 @@ function GoogleCard({
         <p className="text-sm text-faint">Loading…</p>
       ) : !status?.configured ? (
         <p className="text-sm text-muted">
-          Not configured yet. Add Google OAuth credentials on the server to enable importing your
-          Google Calendar events.
+          Not configured yet. Paste your Google OAuth credentials in Settings → Google Calendar.
         </p>
       ) : status.connected ? (
         <div className="space-y-2 text-sm">
@@ -500,7 +499,9 @@ function GoogleCard({
         </div>
       ) : (
         <div className="space-y-2">
-          <p className="text-sm text-muted">Import all events from your Google Calendar (read-only).</p>
+          <p className="text-sm text-muted">
+            Two-way sync: import your events and push bookings with Google Meet links.
+          </p>
           <button className="btn-primary btn-sm" disabled={busy} onClick={connect}>
             {busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <CalendarDays className="h-3.5 w-3.5" />}
             Connect Google account

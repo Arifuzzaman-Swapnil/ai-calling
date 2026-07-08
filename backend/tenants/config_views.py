@@ -112,6 +112,43 @@ def telephony_settings(request):
     return Response(_twilio_status(cfg, validate=request.query_params.get("validate") == "1"))
 
 
+# ─────────────────────────── Google Calendar (per-tenant OAuth app) ───────────────────────────
+
+def _google_status(request, cfg):
+    from crm.models import GoogleAccount
+    from crm.services import google_calendar
+
+    tenant = cfg.tenant
+    account = GoogleAccount.objects.filter(tenant=tenant, user=request.user).first()
+    return {
+        "configured": google_calendar.is_configured(tenant),
+        "client_id_masked": _mask(cfg.google_client_id),
+        "has_secret": bool(cfg.google_client_secret),
+        "redirect_uri": google_calendar.redirect_uri(),
+        "connected": bool(account),
+        "connected_email": account.email if account else "",
+    }
+
+
+@api_view(["GET", "PATCH"])
+@permission_classes([IsAuthenticated])
+def google_settings(request):
+    """Per-tenant Google OAuth app credentials (pasted from Google Cloud Console).
+    Secrets are write-only: PATCH only updates when a non-empty value is sent."""
+    cfg = _config(request)
+    if request.method == "PATCH":
+        data = request.data
+        if data.get("google_client_id") is not None:
+            cfg.google_client_id = (data.get("google_client_id") or "").strip()
+        if data.get("google_client_secret"):
+            cfg.google_client_secret = data["google_client_secret"].strip()
+        cfg.save()
+        from tenants import audit
+
+        audit.log("settings.google", request=request, tenant=cfg.tenant)
+    return Response(_google_status(request, cfg))
+
+
 # ─────────────────────────── scheduling ───────────────────────────
 
 class SchedulingSerializer(serializers.ModelSerializer):

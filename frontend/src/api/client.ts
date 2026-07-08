@@ -106,6 +106,40 @@ export interface TelephonyInput {
   transfer_number?: string;
 }
 
+export interface GoogleSettings {
+  configured: boolean;
+  client_id_masked: string;
+  has_secret: boolean;
+  redirect_uri: string;
+  connected: boolean;
+  connected_email: string;
+}
+
+export interface SheetSource {
+  id: number;
+  name: string;
+  spreadsheet_id: string;
+  worksheet: string;
+  header_row: number;
+  default_service_interest: string;
+  auto_call: boolean;
+  voice_consent: boolean;
+  enabled: boolean;
+  last_row: number;
+  last_synced: string | null;
+  has_credentials: boolean;
+  created_at: string;
+}
+export interface SheetSourceInput {
+  name?: string;
+  spreadsheet_id: string;
+  worksheet?: string;
+  service_account_json: string;
+  header_row?: number;
+  auto_call?: boolean;
+  voice_consent?: boolean;
+}
+
 export interface KnowledgeSource {
   id: number;
   kind: string;
@@ -188,6 +222,27 @@ export const api = {
       .then((r) => r.data),
   saveTelephony: (p: TelephonyInput) =>
     http.patch<TelephonyStatus>("/settings/telephony", p).then((r) => r.data),
+
+  // ── Google Calendar OAuth credentials (per-tenant) ──
+  getGoogleSettings: () => http.get<GoogleSettings>("/settings/google").then((r) => r.data),
+  saveGoogleSettings: (p: { google_client_id?: string; google_client_secret?: string }) =>
+    http.patch<GoogleSettings>("/settings/google", p).then((r) => r.data),
+
+  // ── Google Sheets lead sources ──
+  getSheets: () =>
+    http.get<{ sources: SheetSource[] }>("/settings/sheets").then((r) => r.data),
+  addSheet: (p: SheetSourceInput) =>
+    http
+      .post<{ sources: SheetSource[]; share_with?: string; hint?: string }>("/settings/sheets", p)
+      .then((r) => r.data),
+  deleteSheet: (id: number) => http.delete(`/settings/sheets/${id}`).then((r) => r.data),
+  syncSheet: (id: number) =>
+    http
+      .post<{ created: number; called: number; skipped: number; sources: SheetSource[] }>(
+        `/settings/sheets/${id}/sync`,
+        {},
+      )
+      .then((r) => r.data),
 
   // ── knowledge base ──
   getKnowledge: () => http.get<KnowledgePayload>("/settings/knowledge").then((r) => r.data),

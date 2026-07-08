@@ -152,10 +152,10 @@ def _kb_facts(tenant, limit_chars: int = 3200) -> str:
     try:
         from crm.models import KnowledgeChunk
 
+        # Only the curated FAQ chunks — NOT compliance guardrails, and NOT noisy website crawl text
+        # (SPA sites yield near-empty chunks). Core facts also live in the prompt's "About" block.
         qs = KnowledgeChunk.objects.filter(tenant=tenant)
-        rows = list(qs.filter(source__in=["faq.md", "compliance.md"]).values_list("text", flat=True))
-        if not rows:
-            rows = list(qs.values_list("text", flat=True)[:8])
+        rows = list(qs.filter(source="faq.md").values_list("text", flat=True))
         out, total = [], 0
         for txt in rows:
             t = (txt or "").strip()
@@ -171,6 +171,38 @@ def _kb_facts(tenant, limit_chars: int = 3200) -> str:
         return ""
 
 
+def _history_context(lead) -> str:
+    """Returning-caller memory: last call summary + upcoming appointment, so the agent
+    recognizes the caller by name and can reference / reschedule their booking."""
+    if lead is None or not lead.pk:
+        return ""
+    lines = []
+    try:
+        from django.utils import timezone as _tz
+
+        last = (lead.calls.exclude(transcript="").order_by("-created_at").first()
+                or lead.calls.order_by("-created_at").first())
+        if last is not None and (last.summary or last.disposition):
+            when = last.created_at.strftime("%b %d") if last.created_at else ""
+            lines.append(f"- Last call ({when}): {last.summary or last.get_disposition_display()}"[:400])
+        appt = (lead.appointments.filter(status="booked", start_time__gte=_tz.now())
+                .order_by("start_time").first())
+        if appt is not None:
+            tz = ZoneInfo(appt.timezone or "America/New_York")
+            local = appt.start_time.astimezone(tz)
+            lines.append(
+                f"- UPCOMING appointment: {appt.get_event_type_display()} on "
+                f"{local.strftime('%A %B %d at %I:%M %p').replace(' 0', ' ')} "
+                f"(they can reschedule it — use the reschedule_appointment tool)."
+            )
+    except Exception:
+        logger.exception("history context failed")
+    if not lines:
+        return ""
+    return ("## Returning caller — known history (greet them warmly BY NAME; reference this "
+            "naturally, don't re-qualify from scratch)\n" + "\n".join(lines))
+
+
 def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None) -> str:
     """Rendered prompt: placeholders substituted + concrete date context + caller context."""
     subs = _substitutions(lead, tenant)
@@ -184,6 +216,10 @@ def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None) ->
         ctx.append(f"- service interest: {lead.get_service_interest_display() if lead.service_interest else '(unknown — ask)'}")
     else:
         ctx.append("- (no caller record yet — greet warmly and ask for their name and what they need)")
+    history_block = _history_context(lead)
+    if history_block:
+        ctx.append("")
+        ctx.append(history_block)
     script_block = _script_context(script)
     if script_block:
         ctx.append("")

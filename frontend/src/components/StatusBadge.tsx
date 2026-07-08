@@ -6,6 +6,7 @@ const COLORS: Record<string, { cls: string; dot: string }> = {
   booked: { cls: "bg-success/15 text-success", dot: "bg-success" },
   transferred: { cls: "bg-success/15 text-success", dot: "bg-success" },
   callback: { cls: "bg-warning/15 text-warning", dot: "bg-warning" },
+  no_answer: { cls: "bg-warning/15 text-warning", dot: "bg-warning" },
   nurture: { cls: "bg-raised text-muted", dot: "bg-muted" },
   closed: { cls: "bg-raised text-faint", dot: "bg-faint" },
   dnc: { cls: "bg-danger/15 text-danger", dot: "bg-danger" },

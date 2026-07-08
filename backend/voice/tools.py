@@ -77,6 +77,22 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "reschedule_appointment",
+            "description": "Move the caller's existing upcoming appointment to a new date/time "
+                           "(returning callers). Ask their preferred new day + time first.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "New date YYYY-MM-DD."},
+                    "time": {"type": "string", "description": "New time, e.g. '2:00 PM'."},
+                },
+                "required": ["date", "time"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "send_notification",
             "description": "Save a summary/recap of the call for the team. Call once near the end.",
             "parameters": {
@@ -225,6 +241,45 @@ def _book_appointment(session, date="", time="", name="", email="", summary="", 
     return f"BOOKED for {when}. Tell the customer it's confirmed and they'll get a text and email."
 
 
+def _reschedule_appointment(session, date="", time="", **_):
+    """Move the caller's next upcoming booked appointment (returning-caller flow)."""
+    lead = get_lead(session)
+    if not lead:
+        return "I couldn't find the caller's record. Ask for the phone number they booked with."
+    appt = (lead.appointments.filter(status="booked", start_time__gte=djtz.now())
+            .order_by("start_time").first())
+    if not appt:
+        return ("No upcoming appointment found for this caller. Offer to book a NEW one "
+                "instead (use check_availability + book_appointment).")
+
+    start = _compose_start_iso({"date": date, "time": time})
+    if not start:
+        return "I need the new date and time to reschedule."
+
+    tz = appt.timezone or (lead.timezone or "America/New_York")
+    try:
+        scheduling.reschedule_booking(appt, start, tz)
+    except scheduling.BookingError:
+        # Offer only the two closest alternatives (same policy as check_availability).
+        now = djtz.now()
+        alts = scheduling.get_slots(appt.event_type, tz, now, now + timedelta(days=10),
+                                    limit=2, tenant=_session_tenant(session))
+        if alts:
+            offer = " or ".join(f"{s.strftime('%A %b %d')} at {_fmt_time(s)}" for s in alts)
+            return (f"That new time isn't available. Apologize briefly and offer ONLY these two: "
+                    f"{offer}.")
+        return "That time isn't available and nothing is open soon. Offer a team follow-up."
+
+    session.appointment_id = appt.id
+    if not getattr(session, "is_test", False):
+        from crm.tasks import notify_booking
+
+        notify_booking(appt, kind="confirmation", email_kind="reschedule_confirm")
+    when = appt.start_time.astimezone(ZoneInfo(tz)).strftime("%A %b %d at %I:%M %p")
+    return (f"RESCHEDULED to {when}. Confirm it in one short sentence — they'll get an "
+            f"updated text and email.")
+
+
 def _confirm_booking(session, **_):
     lead = get_lead(session)
     appt = lead.appointments.order_by("-created_at").first() if lead else None
@@ -262,6 +317,7 @@ def _lookup_info(session, query="", **_):
 _HANDLERS = {
     "check_availability": _check_availability,
     "book_appointment": _book_appointment,
+    "reschedule_appointment": _reschedule_appointment,
     "confirm_booking": _confirm_booking,
     "send_notification": _send_notification,
     "lookup_info": _lookup_info,

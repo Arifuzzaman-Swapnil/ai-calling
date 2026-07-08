@@ -65,6 +65,7 @@ export interface Appointment {
   timezone: string;
   status: string;
   notes: string;
+  meet_link?: string;
   is_test?: boolean;
   created_at: string;
 }
@@ -93,6 +94,7 @@ export interface LeadDetail extends LeadListItem {
   financing_status: string;
   email_consent: boolean;
   callback_datetime: string | null;
+  next_retry_at: string | null;
   timezone: string;
   call_script: CallScript;
   call_script_updated_at: string | null;
