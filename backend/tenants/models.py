@@ -105,6 +105,7 @@ class TenantConfig(models.Model):
         REALTIME = "realtime", "Speech-to-Speech (Realtime API)"
 
     voice_mode = models.CharField(max_length=20, choices=VoiceMode.choices, default=VoiceMode.TEXT)
+    vad_silence_ms = models.PositiveIntegerField(default=500, help_text="Silence duration in ms before the AI responds (Realtime API only).")
 
     # Voice (Twilio ConversationRelay voice id)
     tts_voice = models.CharField(max_length=80, default="en-US-Journey-O")

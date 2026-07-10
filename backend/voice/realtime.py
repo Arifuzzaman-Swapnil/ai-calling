@@ -96,6 +96,11 @@ async def handle_stream(ws: WebSocket):
         async with websockets.connect(url, extra_headers=headers, ping_interval=None) as oai_ws:
             openai_ws = oai_ws
             
+            # Fetch custom silence threshold
+            vad_silence_ms = 500
+            if hasattr(tenant, 'config') and hasattr(tenant.config, 'vad_silence_ms'):
+                vad_silence_ms = tenant.config.vad_silence_ms
+            
             # Send session configuration
             session_update = {
                 "type": "session.update",
@@ -106,7 +111,8 @@ async def handle_stream(ws: WebSocket):
                     "input_audio_format": "g711_ulaw",
                     "output_audio_format": "g711_ulaw",
                     "turn_detection": {
-                        "type": "server_vad"
+                        "type": "server_vad",
+                        "silence_duration_ms": vad_silence_ms
                     },
                     "tools": _build_tools_config(),
                 }
@@ -175,7 +181,11 @@ async def handle_stream(ws: WebSocket):
                             except json.JSONDecodeError:
                                 args = {}
                                 
-                            result = await asyncio.to_thread(tools.run_tool, session, name, args)
+                            try:
+                                result = await asyncio.to_thread(tools.run_tool, session, name, args)
+                            except Exception as e:
+                                logger.error(f"Tool {name} failed: {e}")
+                                result = f"System Error: The tool '{name}' failed unexpectedly. Do not read this error code out loud. Politely inform the user that the system is currently experiencing an issue and ask to try again later."
                             
                             # Send result back
                             tool_res = {

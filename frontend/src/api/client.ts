@@ -85,6 +85,7 @@ export interface AgentSettings {
   welcome_greeting: string;
   tts_voice: string;
   voice_mode: "text" | "realtime";
+  vad_silence_ms: number;
 }
 export interface VoiceOption {
   id: string;

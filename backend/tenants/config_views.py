@@ -24,7 +24,7 @@ def _config(request) -> TenantConfig:
 class AgentConfigSerializer(serializers.ModelSerializer):
     class Meta:
         model = TenantConfig
-        fields = ["agent_name", "business_name", "agent_prompt", "welcome_greeting", "tts_voice", "voice_mode"]
+        fields = ["agent_name", "business_name", "agent_prompt", "welcome_greeting", "tts_voice", "voice_mode", "vad_silence_ms"]
 
     def validate_tts_voice(self, v):
         if v and v not in VALID_IDS:
