@@ -139,6 +139,7 @@ async def handle_stream(ws: WebSocket):
                     logger.error(f"Error reading from Twilio: {e}")
 
             async def receive_from_openai():
+                turn_count = 0
                 try:
                     while True:
                         msg_str = await oai_ws.recv()
@@ -169,6 +170,25 @@ async def handle_stream(ws: WebSocket):
                             
                         elif evt_type == "response.audio_transcript.done":
                             transcript_builder.append(("assistant", evt.get("transcript", "")))
+                            turn_count += 1
+                            if turn_count > 0 and turn_count % 30 == 0:
+                                # Inject a hidden system prompt to ask the AI to summarize
+                                # internal context, helping prevent context window overflow
+                                # on very long calls.
+                                sum_msg = {
+                                    "type": "conversation.item.create",
+                                    "item": {
+                                        "type": "message",
+                                        "role": "system",
+                                        "content": [
+                                            {
+                                                "type": "input_text",
+                                                "text": "SYSTEM INSTRUCTION: You have been talking for a while. Please silently summarize the key facts gathered so far in your internal context to prevent losing track of the lead's information."
+                                            }
+                                        ]
+                                    }
+                                }
+                                await oai_ws.send(json.dumps(sum_msg))
 
                         elif evt_type == "response.function_call_arguments.done":
                             # Execute tool

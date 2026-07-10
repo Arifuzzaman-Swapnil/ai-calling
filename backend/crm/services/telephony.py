@@ -66,6 +66,9 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
             async_amd_status_callback=f"{base}/voice/amd-webhook",
             async_amd_status_callback_method="POST",
             url=f"{base}/voice/twiml?lead_id={lead.id}{tenant_q}",
+            record=True,
+            recording_status_callback=f"{base}/voice/recording-callback",
+            recording_status_callback_event=["completed"]
         )
     except Exception as exc:
         logger.exception("Twilio call creation failed for lead %s", lead.id)

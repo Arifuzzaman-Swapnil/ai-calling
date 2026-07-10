@@ -241,6 +241,29 @@ async def amd_webhook(request: Request):
     return Response(status_code=200)
 
 
+@app.post("/voice/recording-callback")
+async def recording_callback(request: Request):
+    """Webhook triggered by Twilio when a call recording completes."""
+    form = await request.form()
+    call_sid = form.get("CallSid", "")
+    recording_url = form.get("RecordingUrl", "")
+    
+    if call_sid and recording_url:
+        def _save_recording():
+            from crm.models import CallLog
+            # Twilio recordings are usually returned as JSON/XML, append .mp3 for audio
+            if not recording_url.endswith(".mp3"):
+                url = f"{recording_url}.mp3"
+            else:
+                url = recording_url
+                
+            CallLog.objects.filter(retell_call_id=f"twilio:{call_sid}").update(recording_url=url)
+            
+        await asyncio.to_thread(_save_recording)
+        
+    return Response(status_code=200)
+
+
 @app.websocket("/voice/relay")
 async def relay(ws: WebSocket):
     await ws.accept()
