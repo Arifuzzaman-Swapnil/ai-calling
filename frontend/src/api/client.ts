@@ -84,6 +84,7 @@ export interface AgentSettings {
   agent_prompt: string;
   welcome_greeting: string;
   tts_voice: string;
+  voice_mode: "text" | "realtime";
 }
 export interface VoiceOption {
   id: string;

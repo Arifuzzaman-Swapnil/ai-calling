@@ -273,8 +273,10 @@ GOOGLE_OAUTH = {
 # ─── Self-hosted AI voice (Twilio ConversationRelay + OpenAI) — Part M ───
 VOICE = {
     "PROVIDER": env("VOICE_PROVIDER", default="twilio"),       # twilio | telnyx | retell
+    "MODE": env("VOICE_MODE", default="text"),                 # text | realtime
     "OPENAI_API_KEY": env("OPENAI_API_KEY", default=""),
     "OPENAI_MODEL": env("OPENAI_MODEL", default="gpt-4o-mini"),
+    "OPENAI_REALTIME_MODEL": env("OPENAI_REALTIME_MODEL", default="gpt-4o-realtime-preview-2024-10-01"),
     # Public base of the FastAPI relay server (ngrok). https:// for TwiML, wss:// derived.
     "PUBLIC_BASE": env("VOICE_PUBLIC_BASE", default=""),       # e.g. https://abc.ngrok-free.dev
     "TTS_VOICE": env("VOICE_TTS_VOICE", default="en-US-Journey-O"),  # ConversationRelay voice

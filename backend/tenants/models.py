@@ -100,6 +100,12 @@ class TenantConfig(models.Model):
     fallback_provider = models.CharField(max_length=20, choices=Provider.choices, blank=True)
     primary_language = models.CharField(max_length=20, default="en-US")
 
+    class VoiceMode(models.TextChoices):
+        TEXT = "text", "Text (ConversationRelay)"
+        REALTIME = "realtime", "Speech-to-Speech (Realtime API)"
+
+    voice_mode = models.CharField(max_length=20, choices=VoiceMode.choices, default=VoiceMode.TEXT)
+
     # Voice (Twilio ConversationRelay voice id)
     tts_voice = models.CharField(max_length=80, default="en-US-Journey-O")
 

@@ -138,6 +138,23 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
             f' interruptSensitivity="{cfg.get("INTERRUPT_SENSITIVITY", "high")}"'
         )
 
+    voice_mode = tenancy.voice_mode(tenant)
+    if voice_mode == "realtime":
+        stream_url = _wss_url().replace("/voice/relay", "/voice/stream")
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Response>\n'
+            # Note: Twilio plays <Say> before connecting the Stream, so the caller hears this instantly
+            # while the Realtime API WebSocket is connecting in the background.
+            f'  <Say>{greeting}</Say>\n'
+            '  <Connect>\n'
+            f'    <Stream url="{stream_url}">\n'
+            f'      {params}\n'
+            '    </Stream>\n'
+            '  </Connect>\n'
+            '</Response>'
+        )
+
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response><Connect>"
@@ -287,8 +304,16 @@ async def relay(ws: WebSocket):
     except Exception:
         logger.exception("relay error")
     finally:
+        # End of call: save conversation to the CRM (Part M-7)
         if session:
             await asyncio.to_thread(_finalize, session)
+
+
+@app.websocket("/voice/stream")
+async def realtime_stream(ws: WebSocket):
+    """Handles raw audio streaming for the OpenAI Realtime API."""
+    from voice import realtime
+    await realtime.handle_stream(ws)
 
 
 def _finalize(session):

@@ -55,11 +55,18 @@ def openai_model() -> str:
     return settings.VOICE.get("OPENAI_MODEL", "gpt-4o-mini")
 
 
+def voice_mode(tenant) -> str:
+    cfg = config_for(tenant)
+    if cfg and getattr(cfg, "voice_mode", ""):
+        return cfg.voice_mode
+    return settings.VOICE.get("MODE", "text")
+
 def embed_model() -> str:
     ps = _platform()
     if ps and ps.embed_model:
         return ps.embed_model
     return settings.KB.get("EMBED_MODEL", "text-embedding-3-small")
+
 
 
 # ── per-tenant voice/telephony config ──
