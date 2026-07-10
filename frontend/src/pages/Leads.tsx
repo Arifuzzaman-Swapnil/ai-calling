@@ -1,9 +1,10 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, Search, Users } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, Search, Users } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
-import { api, type LeadFilters } from "../api/client";
+import { api, http, type LeadFilters } from "../api/client";
+import { tokenStore } from "../api/client";
 import EmptyState from "../components/EmptyState";
 import ErrorState from "../components/ErrorState";
 import ScoreBadge from "../components/ScoreBadge";
@@ -79,6 +80,18 @@ export default function Leads() {
           options={SCORE_OPTIONS}
         />
         <span className="ml-auto text-sm text-muted">{data?.count ?? 0} leads</span>
+        <button
+          onClick={() => {
+            const url = new URL(`${http.defaults.baseURL}/exports`);
+            url.searchParams.set("entity", "leads");
+            const token = tokenStore.access;
+            if (token) url.searchParams.set("token", token);
+            window.open(url.toString(), "_blank");
+          }}
+          className="btn-outline btn-sm h-[38px]"
+        >
+          <Download className="h-4 w-4" /> Export
+        </button>
       </div>
 
       {isLoading ? (

@@ -104,6 +104,10 @@ export interface TelephonyInput {
   twilio_auth_token?: string;
   twilio_from_number?: string;
   transfer_number?: string;
+  telnyx_api_key?: string;
+  telnyx_from_number?: string;
+  telnyx_texml_app_id?: string;
+  telnyx_tts_voice?: string;
 }
 
 export interface GoogleSettings {
@@ -282,6 +286,8 @@ export const api = {
 
   // ── reads ──
   getMetrics: () => http.get<Metrics>("/metrics").then((r) => r.data),
+  getFunnelMetrics: () => http.get("/metrics/funnel").then((r) => r.data),
+  getLiveCalls: () => http.get("/calls/live").then((r) => r.data),
 
   getLeads: (filters: LeadFilters = {}) =>
     http

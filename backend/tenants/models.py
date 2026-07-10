@@ -27,6 +27,8 @@ class Tenant(models.Model):
     name = models.CharField(max_length=160)
     slug = models.SlugField(max_length=80, unique=True)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.TRIAL)
+    parent_agency = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="sub_accounts")
+    is_agency = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -57,6 +59,20 @@ class TenantMembership(models.Model):
         return f"{self.user} @ {self.tenant} ({self.role})"
 
 
+class TenantInvite(models.Model):
+    """Team invitation tokens for RBAC."""
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="invites")
+    email = models.EmailField()
+    role = models.CharField(max_length=10, choices=TenantMembership.Role.choices, default=TenantMembership.Role.MEMBER)
+    token = models.UUIDField(default=uuid.uuid4, unique=True)
+    expires_at = models.DateTimeField()
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="sent_invites")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Invite {self.email} to {self.tenant.name}"
+
+
 class TenantConfig(models.Model):
     """Per-tenant agent + voice + telephony + KB config (replaces global settings dicts)."""
 
@@ -68,6 +84,22 @@ class TenantConfig(models.Model):
     agent_prompt = models.TextField(blank=True)
     welcome_greeting = models.CharField(max_length=500, blank=True)
 
+    # Branding & Agency
+    logo_url = models.URLField(blank=True)
+    primary_color = models.CharField(max_length=7, default="#000000")
+    email_footer = models.TextField(blank=True)
+    custom_domain = models.CharField(max_length=120, blank=True)
+    enable_ai_scoring = models.BooleanField(default=False)
+
+    class Provider(models.TextChoices):
+        TWILIO = "twilio", "Twilio"
+        TELNYX = "telnyx", "Telnyx"
+        RETELL = "retell", "Retell"
+
+    primary_provider = models.CharField(max_length=20, choices=Provider.choices, default=Provider.TWILIO)
+    fallback_provider = models.CharField(max_length=20, choices=Provider.choices, blank=True)
+    primary_language = models.CharField(max_length=20, default="en-US")
+
     # Voice (Twilio ConversationRelay voice id)
     tts_voice = models.CharField(max_length=80, default="en-US-Journey-O")
 
@@ -76,6 +108,12 @@ class TenantConfig(models.Model):
     twilio_auth_token = EncryptedTextField(blank=True, default="")
     twilio_from_number = models.CharField(max_length=32, blank=True)
     transfer_number = models.CharField(max_length=32, blank=True)
+
+    # Telephony (per-tenant Telnyx)
+    telnyx_api_key = EncryptedTextField(blank=True, default="")
+    telnyx_from_number = models.CharField(max_length=32, blank=True)
+    telnyx_texml_app_id = models.CharField(max_length=64, blank=True)
+    telnyx_tts_voice = models.CharField(max_length=80, blank=True)
 
     # Scheduling overrides (fall back to settings.SCHEDULING when blank)
     timezone = models.CharField(max_length=64, default="America/New_York")
@@ -138,9 +176,9 @@ class TenantPhoneNumber(models.Model):
 
 # Plan presets → monthly limits (None = unlimited). Used at signup + enforcement.
 PLAN_LIMITS = {
-    "free":    {"call_minutes": 60,    "sms": 50},
-    "starter": {"call_minutes": 1000,  "sms": 2000},
-    "pro":     {"call_minutes": 10000, "sms": 20000},
+    "free":    {"call_minutes": 60,    "sms": 50,    "email": 100,  "llm_tokens": 100000, "embedding_tokens": 100000},
+    "starter": {"call_minutes": 1000,  "sms": 2000,  "email": 5000, "llm_tokens": 5000000, "embedding_tokens": 5000000},
+    "pro":     {"call_minutes": 10000, "sms": 20000, "email": 50000,"llm_tokens": 50000000,"embedding_tokens": 50000000},
 }
 
 
@@ -157,6 +195,9 @@ class Subscription(models.Model):
         ACTIVE = "active", "Active"
         PAST_DUE = "past_due", "Past due"
         CANCELED = "canceled", "Canceled"
+        UNPAID = "unpaid", "Unpaid"
+        INCOMPLETE = "incomplete", "Incomplete"
+        INCOMPLETE_EXPIRED = "incomplete_expired", "Incomplete Expired"
 
     tenant = models.OneToOneField(Tenant, on_delete=models.CASCADE, related_name="subscription")
     plan = models.CharField(max_length=20, choices=Plan.choices, default=Plan.FREE)
@@ -164,6 +205,10 @@ class Subscription(models.Model):
     # null = unlimited
     monthly_call_minutes = models.PositiveIntegerField(null=True, blank=True, default=60)
     monthly_sms = models.PositiveIntegerField(null=True, blank=True, default=50)
+    monthly_email = models.PositiveIntegerField(null=True, blank=True, default=100)
+    monthly_llm_tokens = models.PositiveIntegerField(null=True, blank=True, default=100000)
+    monthly_embedding_tokens = models.PositiveIntegerField(null=True, blank=True, default=100000)
+    
     current_period_start = models.DateTimeField(null=True, blank=True)
     current_period_end = models.DateTimeField(null=True, blank=True)
     # Billing provider refs (kept for when Stripe is wired — Part P4b)
@@ -180,6 +225,9 @@ class Subscription(models.Model):
         self.plan = plan
         self.monthly_call_minutes = limits["call_minutes"]
         self.monthly_sms = limits["sms"]
+        self.monthly_email = limits.get("email")
+        self.monthly_llm_tokens = limits.get("llm_tokens")
+        self.monthly_embedding_tokens = limits.get("embedding_tokens")
 
 
 class UsageRecord(models.Model):
@@ -244,3 +292,19 @@ class PlatformSetting(models.Model):
     def load(cls):
         obj, _ = cls.objects.get_or_create(pk=1)
         return obj
+
+
+class TenantWebhook(models.Model):
+    """External webhook to push events (e.g. call completed, lead booked) to third parties."""
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="webhooks"
+    )
+    url = models.URLField(max_length=500)
+    secret = EncryptedTextField(blank=True, default="", help_text="Used to sign webhook payloads")
+    event_types = models.JSONField(default=list, help_text="e.g. ['call.completed', 'lead.created']")
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.tenant.name} -> {self.url}"

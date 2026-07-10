@@ -243,7 +243,8 @@ class CallLog(models.Model):
     tenant = _tenant_fk("calls")
     lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="calls")
     retell_call_id = models.CharField(max_length=120, blank=True, db_index=True)
-    provider = models.CharField(max_length=16, blank=True)  # twilio / telnyx / retell
+    provider = models.CharField(max_length=20, default="twilio")
+    prompt = models.ForeignKey("crm.AgentPrompt", on_delete=models.SET_NULL, null=True, blank=True, related_name="calls")
     call_type = models.CharField(max_length=40, default="qualify")  # qualify/follow-up/book/re-engage
 
     status = models.CharField(max_length=40, choices=CallStatus.choices, blank=True)
@@ -529,3 +530,133 @@ class GoogleCalendarEvent(models.Model):
 
     def __str__(self):
         return f"GEvent<{self.summary}> @ {self.start}"
+
+
+# ─────────────────────────── campaigns & templates ───────────────────────────
+
+class MessageTemplate(models.Model):
+    """Editable SMS/Email templates per tenant."""
+    class Channel(models.TextChoices):
+        SMS = "sms", "SMS"
+        EMAIL = "email", "Email"
+        
+    tenant = _tenant_fk("message_templates")
+    name = models.CharField(max_length=120)
+    kind = models.CharField(max_length=40, help_text="e.g. confirmation, no_answer, custom")
+    channel = models.CharField(max_length=10, choices=Channel.choices, default=Channel.SMS)
+    body_template = models.TextField()
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        unique_together = [("tenant", "kind", "channel")]
+
+    def __str__(self):
+        return f"{self.name} ({self.channel})"
+
+
+class Campaign(models.Model):
+    """A multi-step automation workflow."""
+    class TriggerEvent(models.TextChoices):
+        LEAD_NEW = "lead_new", "New Lead"
+        CALL_NO_ANSWER = "call_no_answer", "Call No Answer"
+        APPT_BOOKED = "appt_booked", "Appointment Booked"
+        MANUAL = "manual", "Manual Enrollment"
+
+    tenant = _tenant_fk("campaigns")
+    name = models.CharField(max_length=120)
+    description = models.TextField(blank=True)
+    trigger_event = models.CharField(max_length=40, choices=TriggerEvent.choices, default=TriggerEvent.MANUAL)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return self.name
+
+
+class CampaignStep(models.Model):
+    """A node in the campaign workflow."""
+    class StepType(models.TextChoices):
+        WAIT = "wait", "Wait (Delay)"
+        CALL = "call", "Outbound AI Call"
+        SMS = "sms", "Send SMS"
+        EMAIL = "email", "Send Email"
+        CONDITION = "condition", "Condition (Branch)"
+
+    campaign = models.ForeignKey(Campaign, on_delete=models.CASCADE, related_name="steps")
+    name = models.CharField(max_length=120, blank=True)
+    step_type = models.CharField(max_length=20, choices=StepType.choices)
+    config = models.JSONField(default=dict, blank=True)
+    
+    # Branching
+    next_step_success = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="success_from")
+    next_step_failure = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="failure_from")
+    
+    # For simple linear sequences where we don't have multiple branches, we can just use next_step_success.
+    is_start_node = models.BooleanField(default=False)
+
+    def __str__(self):
+        return f"{self.campaign.name} -> {self.step_type} ({self.pk})"
+
+
+class LeadEnrollment(models.Model):
+    """Tracks a lead's progress through a campaign."""
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        PAUSED = "paused", "Paused"
+        COMPLETED = "completed", "Completed"
+        CANCELLED = "cancelled", "Cancelled"
+        ERROR = "error", "Error"
+
+    tenant = _tenant_fk("enrollments")
+    lead = models.ForeignKey("crm.Lead", on_delete=models.CASCADE, related_name="enrollments")
+    campaign = models.ForeignKey(Campaign, on_delete=models.CASCADE, related_name="enrollments")
+    current_step = models.ForeignKey(CampaignStep, on_delete=models.SET_NULL, null=True, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.ACTIVE)
+    
+    next_execution_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    log = models.JSONField(default=list, blank=True)
+    
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        unique_together = [("lead", "campaign")]
+
+    def __str__(self):
+        return f"{self.lead} in {self.campaign} ({self.status})"
+
+# ─────────────────────────── ai quality & analytics ───────────────────────────
+
+class AgentPrompt(models.Model):
+    """Versioned system prompts for A/B testing."""
+    tenant = _tenant_fk("prompts")
+    name = models.CharField(max_length=120)
+    content = models.TextField()
+    version = models.PositiveIntegerField(default=1)
+    is_active = models.BooleanField(default=True)
+    weight = models.PositiveIntegerField(default=50, help_text="Weight for A/B routing")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    
+    class Meta:
+        ordering = ["-created_at"]
+        
+    def __str__(self):
+        return f"{self.name} v{self.version}"
+
+class CallAnalysis(models.Model):
+    """Post-call AI evaluation scores."""
+    call_log = models.OneToOneField("crm.CallLog", on_delete=models.CASCADE, related_name="analysis")
+    ai_score = models.PositiveIntegerField(null=True, blank=True)
+    hallucination_detected = models.BooleanField(default=False)
+    objection_handling_score = models.PositiveIntegerField(null=True, blank=True)
+    improvement_suggestions = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)

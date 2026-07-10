@@ -25,6 +25,8 @@ if env_file.exists():
 SECRET_KEY = env("DJANGO_SECRET_KEY", default="dev-insecure-change-me")
 DEBUG = env("DJANGO_DEBUG")
 ALLOWED_HOSTS = env("DJANGO_ALLOWED_HOSTS")
+CALL_WINDOW_START_HOUR = env("CALL_WINDOW_START_HOUR")
+CALL_WINDOW_END_HOUR = env("CALL_WINDOW_END_HOUR")
 
 # Refuse to boot in production with the insecure dev SECRET_KEY (security fix, Part P).
 if not DEBUG and SECRET_KEY == "dev-insecure-change-me":
@@ -58,6 +60,7 @@ INSTALLED_APPS = [
     "tenants",
     "crm",
     "api",
+    "django_celery_results",
 ]
 
 MIDDLEWARE = [
@@ -171,10 +174,20 @@ SIMPLE_JWT = {
 }
 
 # CORS — allow the Vite dev server (and any configured origins) to call the API.
-CORS_ALLOWED_ORIGINS = env(
+CORS_ALLOWED_ORIGINS = env.list(
     "CORS_ALLOWED_ORIGINS",
-    default=["http://localhost:5173", "http://127.0.0.1:5173"],
+    default=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:5123", "http://127.0.0.1:5123"],
 )
+CORS_ALLOW_ALL_ORIGINS = DEBUG  # Allow all origins in dev mode
+CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOW_HEADERS = [
+    "accept",
+    "authorization",
+    "content-type",
+    "origin",
+    "x-csrftoken",
+    "x-requested-with",
+]
 
 # ─── Production transport/security hardening (active only when DEBUG=False) ───
 if not DEBUG:
@@ -188,6 +201,18 @@ if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
 # ─── Integration config (read by crm/services/*) ───
+
+# Webhook signatures (fail closed in prod if missing)
+
+# Stripe Billing
+STRIPE_SECRET_KEY = env.str("STRIPE_SECRET_KEY", default="")
+STRIPE_WEBHOOK_SECRET = env.str("STRIPE_WEBHOOK_SECRET", default="")
+STRIPE_STARTER_PRICE_ID = env.str("STRIPE_STARTER_PRICE_ID", default="")
+STRIPE_PRO_PRICE_ID = env.str("STRIPE_PRO_PRICE_ID", default="")
+
+# URL configs
+FRONTEND_URL = env.str("FRONTEND_URL", default="http://localhost:3000")
+
 RETELL = {
     "API_KEY": env("RETELL_API_KEY", default=""),
     "AGENT_ID": env("RETELL_AGENT_ID", default=""),
@@ -213,6 +238,7 @@ TWILIO = {
     "ACCOUNT_SID": env("TWILIO_ACCOUNT_SID", default=""),
     "AUTH_TOKEN": env("TWILIO_AUTH_TOKEN", default=""),
     "FROM_NUMBER": env("TWILIO_FROM_NUMBER", default=""),
+    "WEBHOOK_SECRET": env("TWILIO_WEBHOOK_SECRET", default=""),
 }
 
 # ─── Telnyx (alternative voice provider — Conversation Relay, same text protocol) ───
@@ -286,14 +312,27 @@ CALL_WINDOW_END_HOUR = env("CALL_WINDOW_END_HOUR")
 # ─── Celery (optional in MVP) ───
 CELERY_ENABLED = env("CELERY_ENABLED")
 CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="redis://localhost:6379/0")
-CELERY_RESULT_BACKEND = env("CELERY_RESULT_BACKEND", default="redis://localhost:6379/1")
+CELERY_RESULT_BACKEND = "django-db"
 # When Celery is disabled, tasks execute eagerly (synchronously) — no worker needed.
 CELERY_TASK_ALWAYS_EAGER = not CELERY_ENABLED
 
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
-    "handlers": {"console": {"class": "logging.StreamHandler"}},
+    "formatters": {
+        "json": {
+            "()": "utils.logging.JSONFormatter",
+        },
+        "simple": {
+            "format": "%(levelname)s %(message)s"
+        }
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "json" if not DEBUG else "simple",
+        }
+    },
     "root": {"handlers": ["console"], "level": "INFO"},
 }
 

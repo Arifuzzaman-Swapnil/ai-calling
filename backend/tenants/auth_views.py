@@ -35,9 +35,43 @@ def signup(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def me(request):
-    tenant = tenant_for_user(request.user)
+    from tenants.utils import require_tenant
+    try:
+        tenant = require_tenant(request)
+    except Exception:
+        tenant = None
+        
     return Response({
         "email": request.user.email,
         "is_staff": request.user.is_staff,
         "tenant": {"name": tenant.name, "slug": tenant.slug} if tenant else None,
     })
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def impersonate(request):
+    """Agency admin swaps to a sub-account."""
+    from tenants.models import Tenant
+    target_tenant_id = request.data.get("tenant_id")
+    if not target_tenant_id:
+        return Response({"error": "Missing tenant_id"}, status=400)
+        
+    my_tenant = tenant_for_user(request.user)
+    if not my_tenant or not my_tenant.is_agency:
+        return Response({"error": "You are not an agency admin"}, status=403)
+        
+    target_tenant = Tenant.objects.filter(id=target_tenant_id, parent_agency=my_tenant).first()
+    if not target_tenant:
+        return Response({"error": "Sub-account not found"}, status=404)
+        
+    refresh = RefreshToken.for_user(request.user)
+    refresh["impersonate_tenant_id"] = target_tenant.id
+    
+    return Response(
+        {
+            "access": str(refresh.access_token),
+            "refresh": str(refresh),
+            "tenant": {"name": target_tenant.name, "slug": target_tenant.slug},
+        }
+    )

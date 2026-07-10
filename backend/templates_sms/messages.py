@@ -56,7 +56,10 @@ _RENDERERS = {
 }
 
 
-def render(kind: str, ctx: dict) -> str:
+from django.template import Context, Template
+from crm.models import MessageTemplate
+
+def render(kind: str, ctx: dict, tenant=None) -> str:
     """Render an SMS body. `ctx` should provide the keys the template uses."""
     safe = {
         "first_name": "there",
@@ -67,6 +70,21 @@ def render(kind: str, ctx: dict) -> str:
         "next_step": "we'll follow up shortly",
         **(ctx or {}),
     }
+    
+    if tenant:
+        template_obj = MessageTemplate.objects.filter(
+            tenant=tenant, 
+            kind=kind, 
+            channel=MessageTemplate.Channel.SMS
+        ).first()
+        
+        if template_obj and template_obj.body_template:
+            try:
+                t = Template(template_obj.body_template)
+                return t.render(Context(safe))
+            except Exception:
+                pass # fallback on error
+                
     renderer = _RENDERERS.get(kind)
     if not renderer:
         raise ValueError(f"Unknown SMS kind: {kind}")

@@ -36,7 +36,7 @@ def send_sms_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | None
                     getattr(tenant, "slug", None), quota_reason)
         return
     appointment = Appointment.objects.filter(id=appointment_id).first() if appointment_id else None
-    body = render(kind, ctx)
+    body = render(kind, ctx, tenant=tenant)
     send_sms(lead, kind=kind, body=body, appointment=appointment)
     usage.record(tenant, "sms", 1)
 
@@ -65,13 +65,21 @@ def send_email_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | No
 def notify_booking(appointment, *, kind="confirmation", email_kind=None):
     """
     Fire the SMS + email for a booking event (confirmation / reschedule / cancel).
-    Central helper so every booking path sends both channels consistently.
-
-    Also the single hook for Google Calendar two-way sync: if the tenant's Google account
-    is connected, the booking is pushed as a Calendar event with a **Google Meet link**
-    (create on first confirmation, patch on reschedule), and the link is included in the
-    messages so both the lead and the user can join.
+    Dispatches to a Celery task to avoid blocking the live voice path during the
+    Google Calendar API calls.
     """
+    notify_booking_task.delay(appointment.id, kind, email_kind)
+
+
+@shared_task
+def notify_booking_task(appointment_id: int, kind: str, email_kind: str | None = None):
+    """
+    Executes the Google Calendar sync and dispatches the email/SMS tasks.
+    """
+    appointment = Appointment.objects.filter(id=appointment_id).first()
+    if not appointment:
+        return
+
     lead = appointment.lead
 
     # ── Google Calendar push + Meet link (best-effort, never blocks messaging) ──
@@ -109,8 +117,8 @@ def notify_booking(appointment, *, kind="confirmation", email_kind=None):
     }
     # SMS uses Message.Kind values; email may use the same or a special key.
     sms_kind = kind if kind in dict(Message.Kind.choices) else Message.Kind.CONFIRMATION
-    send_sms_task(lead.id, sms_kind, ctx, appointment.id)
-    send_email_task(lead.id, email_kind or kind, ctx, appointment.id)
+    send_sms_task.delay(lead.id, sms_kind, ctx, appointment.id)
+    send_email_task.delay(lead.id, email_kind or kind, ctx, appointment.id)
 
 
 @shared_task
@@ -120,6 +128,30 @@ def sync_sheets_task():
 
     return sync_all()
 
+
+@shared_task
+def scheduler_sweep_stale_calls_task():
+    from django.utils import timezone
+    from crm.services.scheduler import _sweep_stale_calls
+    return _sweep_stale_calls(timezone.now())
+
+
+@shared_task
+def scheduler_run_due_retries_task():
+    from django.utils import timezone
+    from crm.services.scheduler import _run_due_retries
+    return _run_due_retries(timezone.now())
+
+
+@shared_task
+def scheduler_send_reminders_task():
+    from django.utils import timezone
+    from crm.services.scheduler import _send_30min_reminders, _send_24h_reminders
+    now = timezone.now()
+    return {
+        "30m": _send_30min_reminders(now),
+        "24h": _send_24h_reminders(now)
+    }
 
 # No-answer retry backoff (spec §3.1): attempt 2 → +12m, attempt 3 → +24h.
 _RETRY_BACKOFF_SECONDS = {2: 12 * 60, 3: 24 * 60 * 60}

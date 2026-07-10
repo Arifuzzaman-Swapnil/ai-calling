@@ -43,6 +43,11 @@ export default function Overview() {
     queryFn: () => api.getLeads({ page: 1 }),
     refetchInterval: 30000,
   });
+  const funnel = useQuery({
+    queryKey: ["funnel"],
+    queryFn: api.getFunnelMetrics,
+    refetchInterval: 60000,
+  });
 
   if (metrics.isLoading)
     return (
@@ -115,6 +120,43 @@ export default function Overview() {
           icon={<CalendarClock className="h-4 w-4" />}
         />
         <KpiCard label="Contacted" value={m.contacted} icon={<Users className="h-4 w-4" />} />
+      </div>
+
+      {/* Funnel Metrics */}
+      <div className="card p-5">
+        <h2 className="section-title mb-4">Conversion Funnel</h2>
+        {funnel.isLoading ? (
+           <div className="skeleton h-16 w-full rounded-md" />
+        ) : funnel.isError ? (
+           <p className="text-sm text-danger">Failed to load funnel metrics.</p>
+        ) : (
+           <div className="flex flex-col sm:flex-row justify-between text-center divide-y sm:divide-y-0 sm:divide-x divide-line">
+              <div className="flex-1 px-4 py-2 sm:py-0">
+                <p className="text-sm text-faint uppercase tracking-wider font-semibold mb-1">Total Leads</p>
+                <p className="text-2xl font-bold text-ink">{funnel.data?.funnel?.total_leads || 0}</p>
+              </div>
+              <div className="flex-1 px-4 py-2 sm:py-0">
+                <p className="text-sm text-faint uppercase tracking-wider font-semibold mb-1">Contacted</p>
+                <p className="text-2xl font-bold text-ink">{funnel.data?.funnel?.contacted || 0}</p>
+                <p className="text-xs text-accent mt-1 font-medium">{funnel.data?.conversion_rates?.contact_rate}% Rate</p>
+              </div>
+              <div className="flex-1 px-4 py-2 sm:py-0">
+                <p className="text-sm text-faint uppercase tracking-wider font-semibold mb-1">Answered</p>
+                <p className="text-2xl font-bold text-ink">{funnel.data?.funnel?.answered || 0}</p>
+                <p className="text-xs text-accent mt-1 font-medium">{funnel.data?.conversion_rates?.answer_rate}% Rate</p>
+              </div>
+              <div className="flex-1 px-4 py-2 sm:py-0">
+                <p className="text-sm text-faint uppercase tracking-wider font-semibold mb-1">Qualified</p>
+                <p className="text-2xl font-bold text-ink">{funnel.data?.funnel?.qualified || 0}</p>
+                <p className="text-xs text-accent mt-1 font-medium">{funnel.data?.conversion_rates?.qualify_rate}% Rate</p>
+              </div>
+              <div className="flex-1 px-4 py-2 sm:py-0">
+                <p className="text-sm text-faint uppercase tracking-wider font-semibold mb-1">Booked</p>
+                <p className="text-2xl font-bold text-ink">{funnel.data?.funnel?.booked || 0}</p>
+                <p className="text-xs text-accent mt-1 font-medium">{funnel.data?.conversion_rates?.book_rate}% Rate</p>
+              </div>
+           </div>
+        )}
       </div>
 
       <div className="grid gap-6 lg:grid-cols-3">

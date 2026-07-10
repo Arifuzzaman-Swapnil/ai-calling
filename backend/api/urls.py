@@ -1,6 +1,6 @@
 from django.urls import path
 
-from api import views
+from api import auth, views, billing, dashboard_views
 
 urlpatterns = [
     path("health", views.health, name="health"),
@@ -9,7 +9,12 @@ urlpatterns = [
     path("leads/intake", views.leads_intake, name="leads-intake"),
     path("calls/start", views.calls_start, name="calls-start"),
     path("webhooks/retell", views.retell_webhook, name="retell-webhook"),
-    path("webhooks/telnyx", views.telnyx_webhook, name="telnyx-webhook"),
+
+    # ── Billing ──
+    path("billing/checkout", billing.checkout_session),
+    path("billing/portal", billing.customer_portal),
+    path("webhooks/stripe", billing.stripe_webhook),
+
     path("functions/check-availability", views.fn_check_availability, name="fn-check-availability"),
     path("functions/book-appointment", views.fn_book_appointment, name="fn-book-appointment"),
     path("functions/appointment-booking", views.fn_appointment_booking, name="fn-appointment-booking"),
@@ -29,6 +34,9 @@ urlpatterns = [
     path("appointments", views.AppointmentListCreateView.as_view(), name="appointments"),
     path("availability", views.availability, name="availability"),
     path("metrics", views.metrics, name="metrics"),
+    path("metrics/funnel", dashboard_views.funnel_metrics, name="funnel-metrics"),
+    path("calls/live", dashboard_views.live_calls, name="live-calls"),
+    path("exports", dashboard_views.export_csv, name="exports"),
 
     # ── calendar: tasks, day-off, unified feed (Part C-2) ──
     path("calendar", views.calendar_feed, name="calendar-feed"),

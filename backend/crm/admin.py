@@ -192,6 +192,31 @@ class CallLogAdmin(admin.ModelAdmin):
     list_filter = ("tenant", "status", "disposition", "call_type")
     search_fields = ("retell_call_id", "lead__phone", "lead__first_name", "lead__last_name")
     readonly_fields = [f.name for f in CallLog._meta.fields]
+    actions = ["action_refire_webhook"]
+
+    @admin.action(description="Re-fire Call Completed Webhook")
+    def action_refire_webhook(self, request, queryset):
+        from tenants.webhooks import fire_webhook
+        ok, skipped = 0, 0
+        for call_log in queryset:
+            if not call_log.tenant:
+                skipped += 1
+                continue
+            try:
+                fire_webhook(call_log.tenant, "call.completed", {
+                    "call_id": call_log.id,
+                    "lead_id": call_log.lead_id,
+                    "disposition": call_log.disposition,
+                    "summary": call_log.summary,
+                })
+                ok += 1
+            except Exception as e:
+                self.message_user(request, f"Failed to fire for {call_log.id}: {e}", level=messages.ERROR)
+        
+        if ok:
+            self.message_user(request, f"Successfully fired {ok} webhook(s).", level=messages.SUCCESS)
+        if skipped:
+            self.message_user(request, f"Skipped {skipped} call(s) with no tenant.", level=messages.WARNING)
 
 
 @admin.register(Appointment)

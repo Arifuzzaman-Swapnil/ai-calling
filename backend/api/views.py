@@ -97,6 +97,12 @@ def _resolve_intake_tenant(request):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def health(request):
+    try:
+        from django.db import connection
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+    except Exception as e:
+        return Response({"status": "error", "db_error": str(e)}, status=503)
     return Response({"status": "ok"})
 
 
@@ -239,6 +245,13 @@ def retell_webhook(request):
 
     # Messaging side effects (spec §10).
     _post_call_messaging(lead, disposition)
+    
+    # AI Quality Scoring (Phase 5)
+    try:
+        from crm.tasks_analysis import analyze_call_quality
+        analyze_call_quality.delay(call_log.id)
+    except Exception:
+        logger.exception("Failed to dispatch analyze_call_quality for %s", call_log.id)
 
     return Response(
         {"ok": True, "lead_id": lead.id, "score": scored["urgency_score"], "disposition": disposition},
@@ -714,6 +727,12 @@ class LeadListView(generics.ListAPIView):
         p = self.request.query_params
         if p.get("status"):
             qs = qs.filter(status=p["status"])
+        if p.get("disposition"):
+            qs = qs.filter(disposition=p["disposition"])
+        if p.get("needs_review") == "true":
+            qs = qs.filter(disposition="qualified_manual_followup")
+        if p.get("campaign_id"):
+            qs = qs.filter(enrollments__campaign_id=p["campaign_id"])
         if p.get("service_interest"):
             qs = qs.filter(service_interest=p["service_interest"])
         if p.get("urgency_score"):

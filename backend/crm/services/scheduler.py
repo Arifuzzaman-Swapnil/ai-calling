@@ -105,6 +105,16 @@ def _run_due_retries(now):
         try:
             result = trigger_outbound_call(lead, call_type="follow-up")
             logger.info("scheduler: retry dial lead %s → %s", lead.id, result.get("reason"))
+            
+            # If the call was blocked by the calling window, don't drop the lead.
+            # Requeue it for the next valid morning.
+            if not result.get("started") and "outside calling window" in (result.get("reason") or ""):
+                from crm.utils.hours import get_next_morning
+                lead.next_retry_at = get_next_morning(lead, now)
+                lead.next_action = f"auto-retry at {lead.next_retry_at:%b %d, %H:%M} (was outside window)"
+                lead.save(update_fields=["next_retry_at", "next_action", "updated_at"])
+                logger.info("scheduler: rescheduled lead %s to next morning due to window", lead.id)
+                
             dialed += 1
         except Exception:
             logger.exception("scheduler: retry dial failed for lead %s", lead.id)
@@ -149,6 +159,46 @@ def _send_30min_reminders(now):
     return sent
 
 
+def _send_24h_reminders(now):
+    """Email (+SMS) reminder for appointments starting within 24 hours."""
+    from crm.models import Appointment, Message
+    from crm.tasks import send_email_task, send_sms_task
+
+    window_end = now + timedelta(hours=24)
+    upcoming = Appointment.objects.filter(
+        status="booked", is_test=False,
+        start_time__gt=now + timedelta(hours=23, minutes=30), start_time__lte=window_end,
+    ).select_related("lead")
+
+    sent = 0
+    for appt in upcoming:
+        # Idempotency: one 24h reminder per appointment, ever.
+        if Message.objects.filter(appointment=appt, kind=Message.Kind.REMINDER_24H).exists():
+            continue
+        try:
+            from zoneinfo import ZoneInfo
+            local = appt.start_time.astimezone(ZoneInfo(appt.timezone or "America/New_York"))
+            when = local.strftime("%A %b %d at %I:%M %p").replace(" 0", " ")
+        except Exception:
+            when = appt.start_time.strftime("%A %b %d at %I:%M %p")
+        ctx = {
+            "first_name": appt.lead.first_name,
+            "event_type": appt.get_event_type_display(),
+            "when": when,
+            "manage_url": appt.manage_url,
+            "reschedule_url": appt.manage_url,
+            "meet_link": appt.meet_link or "",
+        }
+        # In a real app we might have a separate email template, but for now we reuse.
+        send_email_task(appt.lead_id, "reminder_30m", ctx, appt.id) 
+        send_sms_task(appt.lead_id, Message.Kind.REMINDER_24H, ctx, appt.id)
+        sent += 1
+    if sent:
+        logger.info("scheduler: sent %d 24-hour reminder(s)", sent)
+    return sent
+
+
+
 def _sync_sheets():
     """Poll enabled Google Sheets for new lead rows."""
     from crm.services.sheets_sync import sync_all
@@ -171,6 +221,7 @@ def run_pending(now=None) -> dict:
         ("stale_calls", lambda: _sweep_stale_calls(now)),
         ("retries", lambda: _run_due_retries(now)),
         ("reminders", lambda: _send_30min_reminders(now)),
+        ("reminders_24h", lambda: _send_24h_reminders(now)),
     ):
         try:
             results[name] = job()
@@ -192,6 +243,11 @@ _lock = threading.Lock()
 
 def start_background(interval_seconds: int = 60):
     """Start the scheduler daemon thread (idempotent; used by the relay server)."""
+    from django.conf import settings
+    if getattr(settings, "CELERY_ENABLED", False):
+        logger.info("scheduler thread skipped (CELERY_ENABLED=True, relying on Celery Beat)")
+        return
+
     global _started
     with _lock:
         if _started:

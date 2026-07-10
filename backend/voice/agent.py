@@ -26,7 +26,9 @@ def _default_prompt() -> str:
     try:
         return _PROMPT_PATH.read_text(encoding="utf-8")
     except Exception:
-        return "You are Hailey, a friendly real estate scheduling assistant for Jahid Khan."
+        agent = settings.VOICE.get("DEFAULT_AGENT_NAME", "Alex")
+        biz = settings.VOICE.get("DEFAULT_BUSINESS_NAME", "our office")
+        return f"You are {agent}, a friendly assistant for {biz}."
 
 
 def _base_prompt(tenant=None) -> str:
@@ -63,8 +65,8 @@ def _substitutions(lead: Lead | None, tenant) -> dict:
                              if lead and lead.service_interest else "your inquiry"),
         "email": (lead.email if lead and lead.email else "your email on file"),
         "phone": (lead.phone if lead and lead.phone else "your number"),
-        "business_name": (cfg.business_name if cfg and cfg.business_name else "our team"),
-        "agent_name": (cfg.agent_name if cfg and cfg.agent_name else "Hailey"),
+        "business_name": (cfg.business_name if cfg and cfg.business_name else settings.VOICE.get("DEFAULT_BUSINESS_NAME", "our office")),
+        "agent_name": (cfg.agent_name if cfg and cfg.agent_name else settings.VOICE.get("DEFAULT_AGENT_NAME", "Alex")),
         "transfer_number_default": transfer_default,
         "transfer_number_fallback": settings.TRANSFER_NUMBER_FALLBACK,
     }
@@ -214,8 +216,11 @@ def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None) ->
         ctx.append(f"- phone: {lead.phone or '(unknown)'}")
         ctx.append(f"- email: {lead.email or '(unknown)'}")
         ctx.append(f"- service interest: {lead.get_service_interest_display() if lead.service_interest else '(unknown — ask)'}")
+        
+        if getattr(lead, "source", "") == "inbound_call" and getattr(lead, "status", "") == "new":
+            ctx.append("- 🚨 IMPORTANT: This is a NEW INBOUND CALL. The caller initiated this call to you. Greet them warmly, ask for their name, and find out how you can help them today.")
     else:
-        ctx.append("- (no caller record yet — greet warmly and ask for their name and what they need)")
+        ctx.append("- 🚨 IMPORTANT: This is a NEW INBOUND CALL. (no caller record yet — greet warmly and ask for their name and what they need)")
     history_block = _history_context(lead)
     if history_block:
         ctx.append("")
@@ -337,7 +342,7 @@ def respond(session, user_text: str) -> str:
         session.transcript.append(("assistant", text))
         return text
 
-    fallback = "Let me have someone from Jahid's team follow up with you. Thanks for your time!"
+    fallback = "Let me have someone from the team follow up with you. Thanks for your time!"
     session.transcript.append(("assistant", fallback))
     return fallback
 

@@ -10,6 +10,7 @@ from .models import (
     TenantMembership,
     TenantPhoneNumber,
     UsageRecord,
+    TenantWebhook,
 )
 
 
@@ -27,14 +28,32 @@ class ConfigInline(admin.StackedInline):
 
 @admin.register(Tenant)
 class TenantAdmin(admin.ModelAdmin):
-    list_display = ("name", "slug", "owner", "status", "twilio_ready", "created_at")
+    list_display = ("name", "slug", "owner", "status", "subscription_status", "twilio_ready", "created_at")
     list_filter = ("status",)
     search_fields = ("name", "slug", "owner__username", "owner__email")
     inlines = [ConfigInline, MembershipInline]
+    actions = ["action_suspend_tenant", "action_activate_tenant"]
+
+    @admin.display(description="Billing Status")
+    def subscription_status(self, obj):
+        sub = getattr(obj, "subscription", None)
+        if sub:
+            return f"{sub.get_plan_display()} - {sub.get_status_display()}"
+        return "None"
 
     @admin.display(boolean=True, description="Twilio")
     def twilio_ready(self, obj):
         return bool(getattr(obj, "config", None) and obj.config.twilio_configured)
+
+    @admin.action(description="Suspend selected tenants")
+    def action_suspend_tenant(self, request, queryset):
+        updated = queryset.update(status=Tenant.Status.SUSPENDED)
+        self.message_user(request, f"Suspended {updated} tenant(s).")
+
+    @admin.action(description="Activate selected tenants")
+    def action_activate_tenant(self, request, queryset):
+        updated = queryset.update(status=Tenant.Status.ACTIVE)
+        self.message_user(request, f"Activated {updated} tenant(s).")
 
 
 @admin.register(KnowledgeSource)
@@ -89,3 +108,9 @@ class AuditLogAdmin(admin.ModelAdmin):
 
     def has_change_permission(self, request, obj=None):
         return False  # append-only
+
+@admin.register(TenantWebhook)
+class TenantWebhookAdmin(admin.ModelAdmin):
+    list_display = ("url", "tenant", "is_active", "created_at")
+    list_filter = ("is_active",)
+    search_fields = ("tenant__name", "url")

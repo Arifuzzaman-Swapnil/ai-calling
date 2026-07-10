@@ -64,6 +64,12 @@ def embed_model() -> str:
 
 # ── per-tenant voice/telephony config ──
 
+def primary_language(tenant) -> str:
+    cfg = config_for(tenant)
+    if cfg and cfg.primary_language:
+        return cfg.primary_language
+    return "en-US"
+
 def tts_voice(tenant) -> str:
     cfg = config_for(tenant)
     if cfg and cfg.tts_voice:
@@ -78,10 +84,39 @@ def greeting(tenant, lead) -> str:
     if cfg and cfg.welcome_greeting:
         # Allow a {name} placeholder in the tenant's custom greeting.
         return cfg.welcome_greeting.replace("{name}", name.strip())
-    agent = (cfg.agent_name if cfg and cfg.agent_name else "Hailey")
-    biz = (cfg.business_name if cfg and cfg.business_name else "Jahid Khan with Coldwell Banker")
+    agent = (cfg.agent_name if cfg and cfg.agent_name else settings.VOICE.get("DEFAULT_AGENT_NAME", "Alex"))
+    biz = (cfg.business_name if cfg and cfg.business_name else settings.VOICE.get("DEFAULT_BUSINESS_NAME", "our office"))
     return (f"Hi{name}, this is {agent} calling on behalf of {biz}. "
             f"Is now a good time for a quick chat?")
+
+def active_prompt(tenant):
+    """Return the currently selected active AgentPrompt for A/B testing."""
+    if not tenant:
+        return None
+    from crm.models import AgentPrompt
+    import random
+    
+    active_prompts = list(AgentPrompt.objects.filter(tenant=tenant, is_active=True))
+    if not active_prompts:
+        return None
+        
+    if len(active_prompts) == 1:
+        return active_prompts[0]
+        
+    weights = [p.weight for p in active_prompts]
+    return random.choices(active_prompts, weights=weights, k=1)[0]
+    
+
+def system_prompt(tenant) -> tuple[str, int | None]:
+    """Return (prompt_content, prompt_id)"""
+    prompt_obj = active_prompt(tenant)
+    if prompt_obj:
+        return prompt_obj.content, prompt_obj.id
+        
+    cfg = config_for(tenant)
+    if cfg and cfg.agent_prompt:
+        return cfg.agent_prompt, None
+    return settings.VOICE.get("AGENT_PROMPT", ""), None
 
 
 def twilio_creds(tenant):

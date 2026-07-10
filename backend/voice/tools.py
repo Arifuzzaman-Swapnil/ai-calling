@@ -106,9 +106,8 @@ OPENAI_TOOLS = [
         "type": "function",
         "function": {
             "name": "lookup_info",
-            "description": "Look up approved facts about Jahid, his services, service area, contact "
-                           "info, property search, or scheduling from the knowledge base. Call this "
-                           "BEFORE answering any factual question; answer only from what it returns.",
+            "description": "Look up approved facts about the business, services, service area, contact "
+                           "info, or standard answers. Use this if the user asks a question not covered by your prompt.",
             "parameters": {
                 "type": "object",
                 "properties": {"query": {"type": "string", "description": "The customer's question."}},
@@ -308,8 +307,8 @@ def _lookup_info(session, query="", **_):
 
     ctx = rag.context_for(query or "", tenant=_session_tenant(session))
     if not ctx:
-        return ("No approved info found. Say you'll have Jahid or the team confirm the details; "
-                "do not guess.")
+        return ("No approved info found. Say you'll have the team confirm the details; "
+                "do NOT invent facts.")
     return ("Answer ONLY from the approved info below; do not add anything. If it doesn't cover the "
             "question, offer to have the team confirm.\n\n" + ctx)
 

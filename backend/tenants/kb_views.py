@@ -106,3 +106,22 @@ def knowledge_rebuild(request):
 
     audit.log("kb.rebuilt", request=request, tenant=tenant, **result)
     return Response({**result, **_kb_payload(tenant)})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def knowledge_test(request):
+    """Test the embedding generation and count the KB chunks."""
+    tenant = require_tenant(request)
+    query = request.data.get("query")
+    if not query:
+        return Response({"error": "query is required"}, status=400)
+        
+    try:
+        from voice.ingest import embed_text
+        from crm.models import KnowledgeChunk
+        emb = embed_text(query)
+        chunks = KnowledgeChunk.objects.filter(tenant=tenant).count()
+        return Response({"message": f"KB has {chunks} chunks. Embedding generation ok."})
+    except Exception as e:
+        return Response({"error": str(e)}, status=400)

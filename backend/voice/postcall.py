@@ -74,6 +74,27 @@ def save_call(session):
     lead.next_retry_at = None  # the call connected — cancel any pending no-answer retry
     lead.save(update_fields=["urgency_score", "status", "next_action", "disposition",
                              "next_retry_at", "updated_at"])
+                             
+    # AI Quality Scoring (Phase 5)
+    try:
+        from crm.tasks_analysis import analyze_call_quality
+        analyze_call_quality.delay(call_log.id)
+    except Exception:
+        logger.exception("Failed to dispatch analyze_call_quality for %s", call_log.id)
+
+    # Webhooks (Phase 6)
+    if tenant is not None:
+        try:
+            from tenants.webhooks import fire_webhook
+            fire_webhook(tenant, "call.completed", {
+                "call_id": call_log.id,
+                "lead_id": lead.id,
+                "disposition": disposition,
+                "summary": call_log.summary,
+            })
+        except Exception:
+            logger.exception("Failed to fire webhook for call %s", call_log.id)
+                             
     logger.info("Voice call saved for lead %s (booked=%s)", lead.id, booked)
 
 

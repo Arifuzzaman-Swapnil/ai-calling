@@ -84,6 +84,24 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
                 lead_id = lead.id
                 if tenant is None:
                     tenant = getattr(lead, "tenant", None)
+            else:
+                # Auto-create inbound lead if missing
+                logger.info(f"Unknown inbound caller {e164}, creating new Lead.")
+                from voice.tenancy import resolve_tenant
+                # Try to resolve tenant if not passed, else use global/first tenant
+                if tenant is None:
+                    tenant = resolve_tenant(tenant_id)
+                # Create the lead
+                lead = Lead.objects.create(
+                    tenant=tenant,
+                    phone=e164,
+                    first_name="Unknown",
+                    last_name="Caller",
+                    source="inbound_call",
+                    status="new",
+                    consent_voice=True, # Implicit consent by calling us
+                )
+                lead_id = lead.id
 
     greeting = tenancy.greeting(tenant, lead).replace('"', "'")
     params = f'<Parameter name="provider" value="{provider}"/>'
@@ -93,6 +111,8 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
         params += f'<Parameter name="tenant_id" value="{tenant.id}"/>'
 
     cfg = settings.VOICE
+    lang = tenancy.primary_language(tenant)
+    
     if provider == "telnyx":
         # Telnyx TeXML: Telnyx voice ids (e.g. Telnyx.Natural.abbie) + an STT provider +
         # language. It does not use Twilio's interruptSensitivity attribute.
@@ -101,7 +121,7 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
         voice_attr = f' voice="{voice}"' if voice else ""
         relay_attrs = (
             f'{voice_attr}'
-            f' language="{tcfg.get("LANGUAGE", "en")}"'
+            f' language="{lang}"'
             f' transcriptionProvider="{tcfg.get("TRANSCRIPTION_PROVIDER", "deepgram")}"'
             f' interruptible="{cfg.get("INTERRUPTIBLE", "any")}"'
             f' welcomeGreetingInterruptible="{cfg.get("WELCOME_INTERRUPTIBLE", "any")}"'
@@ -112,6 +132,7 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
         voice_attr = f' voice="{voice}"' if voice else ""
         relay_attrs = (
             f'{voice_attr}'
+            f' transcriptionLanguage="{lang}"'
             f' interruptible="{cfg.get("INTERRUPTIBLE", "any")}"'
             f' welcomeGreetingInterruptible="{cfg.get("WELCOME_INTERRUPTIBLE", "any")}"'
             f' interruptSensitivity="{cfg.get("INTERRUPT_SENSITIVITY", "high")}"'
@@ -150,7 +171,57 @@ async def twiml(request: Request):
 
 @app.get("/voice/health")
 async def health():
+    try:
+        from django.db import connection
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+    except Exception as e:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=503, content={"status": "error", "db_error": str(e)})
     return {"status": "ok", "wss": _wss_url()}
+
+
+@app.post("/voice/amd-webhook")
+async def amd_webhook(request: Request):
+    """Twilio async AMD callback. Drops the call if it hits a machine."""
+    form = await request.form()
+    answered_by = form.get("AnsweredBy", "")
+    call_sid = form.get("CallSid", "")
+    
+    if answered_by and answered_by.startswith("machine"):
+        def _handle_machine():
+            from crm.models import CallLog
+            from crm.services.telephony import _client
+            from voice import tenancy
+
+            log = CallLog.objects.filter(retell_call_id=f"twilio:{call_sid}").select_related("tenant", "tenant__config", "lead").first()
+            if not log:
+                return
+            log.status = "voicemail"
+            log.disposition = "no_answer"
+            log.save(update_fields=["status", "disposition"])
+            
+            account_sid, auth_token, _ = tenancy.twilio_creds(log.tenant)
+            try:
+                # Play voicemail message and hang up
+                config = getattr(log.tenant, "config", None)
+                business = getattr(config, "business_name", "us") if config else "us"
+                agent_name = getattr(config, "agent_name", "Our team") if config else "Our team"
+                
+                msg = f"Hi, this is {agent_name} from {business}. Sorry I missed you! Please give me a call back at your convenience, or reply to my text message."
+                twiml = f'<?xml version="1.0" encoding="UTF-8"?><Response><Say>{msg}</Say><Hangup/></Response>'
+                _client(account_sid, auth_token).calls(call_sid).update(twiml=twiml)
+            except Exception as e:
+                logger.error("Failed to inject voicemail for call %s: %s", call_sid, e)
+
+            # Mark lead as no_answer and trigger retry sequence
+            if log.lead:
+                from crm.services.scheduler import mark_no_answer
+                mark_no_answer(log)
+
+        await asyncio.to_thread(_handle_machine)
+        
+    return Response(status_code=200)
 
 
 @app.websocket("/voice/relay")

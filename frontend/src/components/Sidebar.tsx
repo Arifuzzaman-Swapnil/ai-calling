@@ -4,6 +4,7 @@ import {
   ExternalLink,
   LayoutDashboard,
   Mic,
+  PhoneCall,
   Settings,
   ShieldCheck,
   Users,
@@ -22,6 +23,7 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   { to: "/", label: "Overview", icon: LayoutDashboard, end: true },
+  { to: "/calls/live", label: "Live calls", icon: PhoneCall },
   { to: "/leads", label: "Leads", icon: Users },
   { to: "/appointments", label: "Appointments", icon: CalendarCheck },
   { to: "/calendar", label: "Calendar", icon: CalendarDays },

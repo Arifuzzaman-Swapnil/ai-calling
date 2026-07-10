@@ -15,6 +15,8 @@ from django.conf import settings
 
 from crm.models import CallLog
 from crm.utils.consent import can_call
+from tenants import usage
+from voice import tenancy
 
 logger = logging.getLogger(__name__)
 
@@ -24,28 +26,37 @@ _TEXML_CALLS_URL = "https://api.telnyx.com/v2/texml/calls/{app_id}"
 
 def start_outbound_call(lead, call_type: str = "qualify") -> dict:
     """Gate → dial via Telnyx TeXML → connect to /voice/twiml (ConversationRelay) → log."""
+    tenant = getattr(lead, "tenant", None)
+    
     allowed, reason = can_call(lead)
     if not allowed:
         logger.info("Voice call skipped for lead %s: %s", lead.id, reason)
+        CallLog.objects.create(
+            tenant=tenant, lead=lead, provider="telnyx",
+            call_type=call_type, status="failed", summary=f"Blocked: {reason}"
+        )
         return {"started": False, "reason": reason}
-
-    from tenants import usage
-    from voice import tenancy
-
-    tenant = getattr(lead, "tenant", None)
 
     # Plan/quota gate (Part P4): block once the monthly call-minute limit is hit.
     if tenant is not None:
         ok, qreason = usage.within_call_quota(tenant)
         if not ok:
             logger.info("Voice call blocked for lead %s: %s", lead.id, qreason)
+            CallLog.objects.create(
+                tenant=tenant, lead=lead, provider="telnyx",
+                call_type=call_type, status="failed", summary=f"Blocked: {qreason}"
+            )
             return {"started": False, "reason": qreason}
 
     api_key, from_number, app_id = tenancy.telnyx_creds(tenant)
     base = settings.VOICE["PUBLIC_BASE"].rstrip("/")
     if not (api_key and from_number and app_id and base):
-        return {"started": False,
-                "reason": "Telnyx not configured (TELNYX_API_KEY/FROM_NUMBER/TEXML_APP_ID or VOICE_PUBLIC_BASE)"}
+        reason = "Telnyx not configured (TELNYX_API_KEY/FROM_NUMBER/TEXML_APP_ID or VOICE_PUBLIC_BASE)"
+        CallLog.objects.create(
+            tenant=tenant, lead=lead, provider="telnyx",
+            call_type=call_type, status="failed", summary=f"Blocked: {reason}"
+        )
+        return {"started": False, "reason": reason}
 
     tenant_q = f"&tenant_id={tenant.id}" if tenant else ""
     texml_url = f"{base}/voice/twiml?lead_id={lead.id}{tenant_q}&provider=telnyx"
@@ -85,8 +96,14 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
     except Exception:
         logger.exception("call-script snapshot failed for lead %s", lead.id)
         call_script = {}
+    try:
+        from voice.tenancy import active_prompt
+        prompt_obj = active_prompt(tenant)
+    except Exception:
+        prompt_obj = None
+        
     call_log = CallLog.objects.create(tenant=tenant, lead=lead, retell_call_id=f"telnyx:{call_id}",
-                                      provider="telnyx", call_type=call_type, status="ongoing",
+                                      provider="telnyx", prompt=prompt_obj, call_type=call_type, status="ongoing",
                                       script=call_script)
     usage.record(tenant, "call", 1, call_log=call_log)
     from tenants import audit

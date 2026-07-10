@@ -610,6 +610,27 @@ function TelephonyCard() {
             onChange={(e) => setInput((i) => ({ ...i, transfer_number: e.target.value }))} />
         </Labeled>
       </div>
+      
+      <h3 className="section-title pt-6">Telnyx credentials (Optional)</h3>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Labeled label="API Key" hint="Stored encrypted; never shown again.">
+          <input className="input" type="password" placeholder="KEY••••••" value={input.telnyx_api_key ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, telnyx_api_key: e.target.value }))} />
+        </Labeled>
+        <Labeled label="From number">
+          <input className="input" placeholder="+1…" value={input.telnyx_from_number ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, telnyx_from_number: e.target.value }))} />
+        </Labeled>
+        <Labeled label="TeXML App ID">
+          <input className="input" placeholder="UUID…" value={input.telnyx_texml_app_id ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, telnyx_texml_app_id: e.target.value }))} />
+        </Labeled>
+        <Labeled label="TTS Voice (Optional)">
+          <input className="input" placeholder="e.g. en-US-Journey-O" value={input.telnyx_tts_voice ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, telnyx_tts_voice: e.target.value }))} />
+        </Labeled>
+      </div>
+      
       <SaveRow pending={mut.isPending} onSave={() => mut.mutate(input)} label="Save & validate" />
     </Card>
   );

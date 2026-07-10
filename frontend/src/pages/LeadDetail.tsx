@@ -59,7 +59,10 @@ export default function LeadDetail() {
       else toast.info(`Skipped: ${data.reason}`);
       refresh();
     },
-    onError: () => toast.error("Call failed — backend/Retell not configured."),
+    onError: (err: any) => {
+      const msg = err?.response?.data?.detail || err?.response?.data?.error || "Call failed — check telephony configuration.";
+      toast.error(msg);
+    },
   });
 
   const dncMut = useMutation({
@@ -801,15 +804,14 @@ function CallItem({ call }: { call: CallLog }) {
       {call.summary && <p className="mt-2 text-sm text-muted">{call.summary}</p>}
       <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
         {call.recording_url && (
-          <a
-            href={call.recording_url}
-            target="_blank"
-            rel="noreferrer"
-            className="link inline-flex items-center gap-1"
+          <audio 
+            controls 
+            src={call.recording_url} 
+            className="h-8 w-48 mt-1" 
+            title="Call Recording"
           >
-            <Play className="h-3.5 w-3.5" />
-            Recording
-          </a>
+            Your browser does not support the audio element.
+          </audio>
         )}
         {call.transcript && (
           <button

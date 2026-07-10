@@ -10,6 +10,7 @@ import Leads from "./pages/Leads";
 import Login from "./pages/Login";
 import ManageAppointment from "./pages/ManageAppointment";
 import Overview from "./pages/Overview";
+import LiveCalls from "./pages/LiveCalls";
 import PublicLeadForm from "./pages/PublicLeadForm";
 import Settings from "./pages/Settings";
 import Signup from "./pages/Signup";
@@ -33,6 +34,7 @@ export default function App() {
         }
       >
         <Route path="/" element={<Overview />} />
+        <Route path="/calls/live" element={<LiveCalls />} />
         <Route path="/leads" element={<Leads />} />
         <Route path="/leads/:id" element={<LeadDetail />} />
         <Route path="/appointments" element={<Appointments />} />

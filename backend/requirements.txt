@@ -8,6 +8,7 @@ django-cors-headers==4.4.0
 retell-sdk==4.16.0
 twilio==9.2.3
 requests==2.32.3          # Telnyx TeXML calls API (crm/services/telephony_telnyx.py)
+stripe==10.11.0           # Billing and checkout
 
 # Self-hosted AI voice (Twilio ConversationRelay + OpenAI) — Part M
 openai==1.51.0
@@ -23,7 +24,10 @@ djangorestframework-simplejwt==5.3.1
 cryptography==43.0.1
 pypdf==4.3.1
 python-docx==1.1.2
-pgvector==0.3.3            # prod (Postgres) vector store — Phase 3
+# Utilities
+python-dateutil==2.9.0
+django-celery-results==2.5.1
+# pgvector==0.3.3            # prod (Postgres) vector store — Phase 3
 
 # Phone / timezone handling
 phonenumbers==8.13.40
@@ -38,7 +42,7 @@ celery==5.4.0
 redis==5.0.7
 
 # Prod DB (dev uses SQLite by default)
-psycopg2-binary==2.9.9
+# psycopg2-binary==2.9.9
 
 # Dev
 gunicorn==22.0.0
