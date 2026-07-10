@@ -152,6 +152,20 @@ def telnyx_creds(tenant):
     return t.get("API_KEY", ""), t.get("FROM_NUMBER", ""), t.get("TEXML_APP_ID", "")
 
 
+def telnyx_account_sid(tenant) -> str:
+    """TeXML Account SID (per-account UUID) for in-flight transfers.
+
+    Resolved from the SAME source as telnyx_creds so the account_sid always belongs to the same
+    Telnyx account as the api_key: a tenant using its own Telnyx key+number uses its own
+    account_sid only (never the platform's, which is a different account); otherwise the platform
+    env value. Returns "" when a tenant with own creds hasn't set it → callers raise a clear
+    config error rather than pairing a tenant key with a mismatched platform account_sid."""
+    cfg = config_for(tenant)
+    if cfg and getattr(cfg, "telnyx_api_key", "") and getattr(cfg, "telnyx_from_number", ""):
+        return getattr(cfg, "telnyx_account_sid", "")
+    return settings.TELNYX.get("ACCOUNT_SID", "")
+
+
 def telnyx_voice(tenant) -> str:
     """ConversationRelay TTS voice for Telnyx (Telnyx voice ids), tenant override else global."""
     cfg = config_for(tenant)

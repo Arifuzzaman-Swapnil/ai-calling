@@ -17,6 +17,14 @@ logger = logging.getLogger("voice.realtime")
 
 REALTIME_URL_TEMPLATE = "wss://api.openai.com/v1/realtime?model={model}"
 
+# The transfer redirect fires when Twilio confirms the handoff line finished PLAYING (a "mark"
+# echo). MARK_TIMEOUT is the fallback measured from when the line was generated (playout start),
+# in case the carrier never echoes the mark. BACKSTOP is a generous liveness net measured from
+# tool-execution time — it only trips if the whole handoff flow stalls (e.g. no transcript event
+# ever arrives), so it must be long enough never to preempt a normal, arbitrarily long line.
+TRANSFER_MARK_TIMEOUT_SEC = 8.0
+TRANSFER_BACKSTOP_SEC = 30.0
+
 
 def _build_tools_config() -> list:
     """Map our tools.OPENAI_TOOLS format to the Realtime API format."""
@@ -118,7 +126,51 @@ async def handle_stream(ws: WebSocket):
                 }
             }
             await oai_ws.send(json.dumps(session_update))
-            
+
+            # ── deferred live-agent transfer ──
+            # transfer_to_agent only ARMS session.pending_transfer; we redirect the call to the
+            # human ONLY after the handoff line has finished playing, so the caller isn't cut off.
+            # Fast path: on the handoff line's transcript.done we send Twilio a "mark"; its echo
+            # means playout finished → redirect. Backstop: a timer armed the moment the tool runs
+            # guarantees the redirect still fires even if the transcript/mark events never arrive.
+            transfer_state = {"done": False, "marked": False, "backstop": False, "mark_wait": False}
+
+            async def _do_transfer_once():
+                if transfer_state["done"]:
+                    return
+                transfer_state["done"] = True
+                ok = await asyncio.to_thread(tools.perform_transfer, session)
+                if not ok:
+                    logger.warning("deferred transfer did not complete for %s", session.call_sid)
+                # The AI leg is finished; close both sockets. On success Twilio has already
+                # redirected the leg to the broker; either way the media stream ends cleanly.
+                for closer in (oai_ws.close, ws.close):
+                    try:
+                        await closer()
+                    except Exception:
+                        pass
+
+            def _arm_timer(key: str, delay: float):
+                if transfer_state[key]:
+                    return
+                transfer_state[key] = True
+
+                async def _run():
+                    await asyncio.sleep(delay)
+                    await _do_transfer_once()
+
+                asyncio.create_task(_run())
+
+            # Liveness net from tool-execution time — generous so it never preempts a normal
+            # handoff line; only trips if the whole flow stalls (e.g. no transcript event arrives).
+            def _arm_backstop():
+                _arm_timer("backstop", TRANSFER_BACKSTOP_SEC)
+
+            # Fallback from PLAYOUT START (handoff line generated) — redirect if Twilio never
+            # echoes the mark, without generation latency eating the budget.
+            def _arm_mark_wait():
+                _arm_timer("mark_wait", TRANSFER_MARK_TIMEOUT_SEC)
+
             # Start bidirectional pump
             async def receive_from_twilio():
                 try:
@@ -131,6 +183,11 @@ async def handle_stream(ws: WebSocket):
                                 "audio": data["media"]["payload"]
                             }
                             await oai_ws.send(json.dumps(audio_chunk))
+                        elif data["event"] == "mark":
+                            # Twilio finished playing our handoff line → now redirect the call.
+                            if data.get("mark", {}).get("name") == "handoff":
+                                await _do_transfer_once()
+                                break
                         elif data["event"] == "stop":
                             break
                 except WebSocketDisconnect:
@@ -190,6 +247,22 @@ async def handle_stream(ws: WebSocket):
                                 }
                                 await oai_ws.send(json.dumps(sum_msg))
 
+                            # If a transfer is armed, this transcript.done is the handoff line
+                            # finishing generation — ask Twilio to signal when it's done PLAYING
+                            # (mark echo), then redirect. This only fires for the spoken line, not
+                            # the (audio-less) tool-call turn, so the caller always hears it first.
+                            if getattr(session, "pending_transfer", False) and not transfer_state["marked"]:
+                                transfer_state["marked"] = True
+                                try:
+                                    await ws.send_json({
+                                        "event": "mark",
+                                        "streamSid": stream_sid,
+                                        "mark": {"name": "handoff"},
+                                    })
+                                except Exception:
+                                    pass
+                                _arm_mark_wait()
+
                         elif evt_type == "response.function_call_arguments.done":
                             # Execute tool
                             call_id = evt.get("call_id")
@@ -220,6 +293,11 @@ async def handle_stream(ws: WebSocket):
                             
                             # Request a new response so the AI can speak the result
                             await oai_ws.send(json.dumps({"type": "response.create"}))
+
+                            # If this tool armed a transfer, guarantee the redirect fires even if
+                            # the transcript/mark events never arrive (liveness backstop).
+                            if getattr(session, "pending_transfer", False):
+                                _arm_backstop()
                             
                 except websockets.exceptions.ConnectionClosed:
                     pass

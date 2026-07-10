@@ -249,6 +249,10 @@ TELNYX = {
     "FROM_NUMBER": env("TELNYX_FROM_NUMBER", default=""),
     # TeXML Application ID — the {connection_id} path param in POST /v2/texml/calls/{id}.
     "TEXML_APP_ID": env("TELNYX_TEXML_APP_ID", default=""),
+    # TeXML Account SID (stable per-account UUID) — required in the Twilio-compatible
+    # update-call endpoint POST /v2/texml/Accounts/{account_sid}/Calls/{call_sid} used for
+    # in-flight transfers. Find it in the Telnyx portal (Voice → TeXML) or a create-call response.
+    "ACCOUNT_SID": env("TELNYX_ACCOUNT_SID", default=""),
     # ConversationRelay TTS voice + STT engine (Telnyx-flavored; NOT Twilio voice ids).
     "TTS_VOICE": env("TELNYX_TTS_VOICE", default="Telnyx.Natural.abbie"),
     "TRANSCRIPTION_PROVIDER": env("TELNYX_TRANSCRIPTION_PROVIDER", default="deepgram"),

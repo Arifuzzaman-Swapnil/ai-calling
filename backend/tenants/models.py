@@ -120,6 +120,8 @@ class TenantConfig(models.Model):
     telnyx_api_key = EncryptedTextField(blank=True, default="")
     telnyx_from_number = models.CharField(max_length=32, blank=True)
     telnyx_texml_app_id = models.CharField(max_length=64, blank=True)
+    # TeXML Account SID (stable per-account UUID) — required for in-flight call transfers.
+    telnyx_account_sid = models.CharField(max_length=64, blank=True)
     telnyx_tts_voice = models.CharField(max_length=80, blank=True)
 
     # Scheduling overrides (fall back to settings.SCHEDULING when blank)

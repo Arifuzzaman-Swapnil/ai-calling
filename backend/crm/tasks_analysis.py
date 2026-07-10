@@ -74,3 +74,98 @@ def analyze_call_quality(self, call_log_id: int):
     except Exception as exc:
         logger.exception("AI Call Scoring failed for call %s", call_log_id)
         raise self.retry(exc=exc, countdown=2 ** self.request.retries * 10)
+
+
+# ─────────────────────── deep lead extraction (Phase 5) ───────────────────────
+# Reads the finished transcript and pulls the STRUCTURED business fields (budget,
+# timeline, property type, financing/pre-approval) that the rule-based path can't.
+# Fills the Lead qualification panel and feeds score_lead the `collected` dict that
+# the realtime/relay flow otherwise never produces (fixes postcall.py score_lead({})).
+_EXTRACT_SYS = (
+    "You extract structured real-estate lead-qualification data from a phone-call transcript "
+    "between an AI assistant and a prospective buyer/seller. "
+    "Output STRICTLY JSON matching this schema; use null (numbers) or \"\" (strings) when the "
+    "caller did not clearly state a value — never guess: "
+    "{"
+    " \"target_locations\": string (areas/neighborhoods/cities they want, comma-separated), "
+    " \"property_type\": string (e.g. 'single-family', '3-bed condo', 'multi-family'), "
+    " \"budget_min\": integer|null (USD), "
+    " \"budget_max\": integer|null (USD), "
+    " \"timeline\": string (when they want to move/buy, e.g. 'ASAP', '3-6 months', 'this year'), "
+    " \"financing_status\": string (pre-approval/financing, e.g. 'pre-approved', 'needs lender', 'cash'), "
+    " \"appointment_interest\": string ('yes'/'no'/'')"
+    "}"
+)
+
+
+@shared_task(bind=True, max_retries=3)
+def extract_lead_fields(self, call_log_id: int):
+    """Extract structured qualification fields from the transcript, write them to the Lead,
+    and re-run scoring with the real signals. Gated on the same enable_ai_scoring flag as QA."""
+    try:
+        call_log = CallLog.objects.select_related("tenant", "lead").get(id=call_log_id)
+        lead = call_log.lead
+        if not lead:
+            return "No lead on call"
+
+        cfg = config_for(call_log.tenant)
+        if cfg and not getattr(cfg, "enable_ai_scoring", False):
+            return "AI extraction disabled for tenant"
+
+        transcript = call_log.transcript
+        if not transcript or len(transcript.strip()) < 40:
+            return "Transcript too short"
+
+        from openai import OpenAI
+        key = openai_key()
+        if not key:
+            logger.warning("OPENAI_API_KEY not configured, skipping lead extraction.")
+            return "No OpenAI key"
+
+        client = OpenAI(api_key=key)
+        resp = client.chat.completions.create(
+            model=openai_model(),
+            messages=[
+                {"role": "system", "content": _EXTRACT_SYS},
+                {"role": "user", "content": f"CALL TRANSCRIPT:\n{transcript[:12000]}"},
+            ],
+            temperature=0.1,
+            response_format={"type": "json_object"},
+            timeout=30,
+        )
+        data = json.loads(resp.choices[0].message.content or "{}")
+
+        # Merge non-empty extracted values into the call's raw structured store.
+        clean = {k: v for k, v in data.items() if v not in (None, "")}
+        call_log.collected_fields = {**(call_log.collected_fields or {}), **clean}
+        call_log.save(update_fields=["collected_fields"])
+
+        # Apply to the Lead (non-empty only) and re-score with the real signals — this is what
+        # corrects the empty-collected scoring the realtime/relay post-call path produced.
+        # Re-read + lock the row inside a transaction so this write (issued seconds after the
+        # LLM call) can't clobber a concurrent human edit, and scope the UPDATE to owned fields.
+        from django.db import transaction
+
+        from crm.models import Lead
+        from crm.services.extract import apply_collected_to_lead
+        from crm.services.lead_score import score_lead
+
+        with transaction.atomic():
+            lead = Lead.objects.select_for_update().get(id=lead.id)
+            apply_collected_to_lead(lead, data)
+            scored = score_lead(disposition=call_log.disposition or "", collected=data)
+            lead.urgency_score = scored["urgency_score"]
+            lead.status = scored["status"]
+            lead.next_action = scored["next_action"]
+            lead.save(update_fields=[
+                "urgency_score", "status", "next_action",
+                "target_locations", "property_type", "timeline",
+                "financing_status", "budget_min", "budget_max", "updated_at",
+            ])
+        return "Success"
+
+    except CallLog.DoesNotExist:
+        return "CallLog not found"
+    except Exception as exc:
+        logger.exception("Lead field extraction failed for call %s", call_log_id)
+        raise self.retry(exc=exc, countdown=2 ** self.request.retries * 10)

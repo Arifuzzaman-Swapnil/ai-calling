@@ -115,6 +115,14 @@ OPENAI_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "transfer_to_agent",
+            "description": "Transfer the call to a live human agent. Use this if the caller is frustrated, explicitly asks to speak to a human, or needs complex real-estate advice outside your scope.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
 ]
 
 
@@ -313,6 +321,66 @@ def _lookup_info(session, query="", **_):
             "question, offer to have the team confirm.\n\n" + ctx)
 
 
+def _transfer_number_for(session):
+    tenant = _session_tenant(session)
+    number = getattr(tenant.config, "transfer_number", "") if tenant and hasattr(tenant, "config") else ""
+    return tenant, number
+
+
+def _transfer_to_agent(session, **_):
+    """ARM a live-agent handoff. We do NOT redirect the call here — that would tear down the
+    media stream before the agent speaks. Instead we flag the session; the transport
+    (voice.realtime / voice.relay_server) performs the actual carrier redirect AFTER the
+    handoff line has been spoken so the caller isn't cut off mid-sentence (perform_transfer)."""
+    _, transfer_number = _transfer_number_for(session)
+    if not transfer_number:
+        return ("There is no live agent available to transfer to right now. Apologize briefly, "
+                "offer to have the team call them back, and keep helping if you can.")
+    if not getattr(session, "call_sid", None):
+        return ("A live transfer isn't possible on this call. Offer to have the team call the "
+                "caller back instead.")
+
+    session.pending_transfer = True
+    try:
+        from voice import state
+        state.save(session)
+    except Exception:
+        logger.exception("failed to persist pending_transfer for %s", getattr(session, "call_sid", "?"))
+    # The model should SPEAK a short handoff line now; the redirect fires once it finishes.
+    return ("Tell the caller in one short sentence that you're connecting them to a live broker "
+            "now and to please hold one moment — then STOP talking. Do not ask anything else.")
+
+
+def perform_transfer(session) -> bool:
+    """Execute the actual carrier redirect for a session armed via transfer_to_agent.
+    Called by the transport once the handoff line has been spoken. Sets session.transferred
+    (→ Disposition.TRANSFERRED in postcall) on success. Never raises."""
+    tenant, transfer_number = _transfer_number_for(session)
+    call_sid = getattr(session, "call_sid", None)
+    if not (transfer_number and call_sid):
+        return False
+    provider = getattr(session, "provider", "twilio")
+    try:
+        if provider == "telnyx":
+            from crm.services import telephony_telnyx
+            telephony_telnyx.transfer_call(call_sid, transfer_number, tenant=tenant)
+        else:
+            from crm.services import telephony
+            telephony.transfer_call(call_sid, transfer_number, tenant=tenant)
+    except Exception:
+        logger.exception("perform_transfer failed for call %s", call_sid)
+        return False
+
+    session.transferred = True
+    session.pending_transfer = False
+    try:
+        from voice import state
+        state.save(session)
+    except Exception:
+        logger.exception("failed to persist transferred for %s", call_sid)
+    return True
+
+
 _HANDLERS = {
     "check_availability": _check_availability,
     "book_appointment": _book_appointment,
@@ -320,6 +388,7 @@ _HANDLERS = {
     "confirm_booking": _confirm_booking,
     "send_notification": _send_notification,
     "lookup_info": _lookup_info,
+    "transfer_to_agent": _transfer_to_agent,
 }
 
 

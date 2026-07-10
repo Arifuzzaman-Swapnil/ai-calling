@@ -33,6 +33,8 @@ class Session:
     summary: str = ""   # agent's end-of-call recap (from send_notification) → folded into CallLog
     ended: bool = False
     is_test: bool = False   # browser "Test your agent" — sandbox (no real Appointment/CallLog writes)
+    pending_transfer: bool = False  # transfer_to_agent armed; transport redirects after the handoff line
+    transferred: bool = False       # a live-agent handoff actually fired → disposition TRANSFERRED
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))

@@ -74,6 +74,9 @@ def _twilio_status(cfg, validate=False):
             (tnx.get("API_KEY") and tnx.get("FROM_NUMBER") and tnx.get("TEXML_APP_ID"))
         ),
         "telnyx_from_number": cfg.telnyx_from_number or tnx.get("FROM_NUMBER", ""),
+        "telnyx_api_key_masked": _mask(cfg.telnyx_api_key) if cfg.telnyx_api_key else ("<from env>" if tnx.get("API_KEY") else ""),
+        "telnyx_texml_app_id": cfg.telnyx_texml_app_id or tnx.get("TEXML_APP_ID", ""),
+        "telnyx_account_sid": cfg.telnyx_account_sid or tnx.get("ACCOUNT_SID", ""),
         "public_base_configured": bool(dj.VOICE.get("PUBLIC_BASE")),
     }
     if validate and cfg.twilio_configured:
@@ -112,6 +115,8 @@ def telephony_settings(request):
             cfg.telnyx_from_number = (data.get("telnyx_from_number") or "").strip()
         if "telnyx_texml_app_id" in data:
             cfg.telnyx_texml_app_id = (data.get("telnyx_texml_app_id") or "").strip()
+        if "telnyx_account_sid" in data:
+            cfg.telnyx_account_sid = (data.get("telnyx_account_sid") or "").strip()
         if "telnyx_tts_voice" in data:
             cfg.telnyx_tts_voice = (data.get("telnyx_tts_voice") or "").strip()
             

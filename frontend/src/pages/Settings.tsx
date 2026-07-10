@@ -589,7 +589,7 @@ function TelephonyCard() {
           <span className="text-muted">
             Telnyx —{" "}
             {data.telnyx_configured
-              ? `from ${data.telnyx_from_number || "(no number)"}`
+              ? `from ${data.telnyx_from_number || "(no number)"} · App ID ${data.telnyx_texml_app_id || "(no app)"} · API ${data.telnyx_api_key_masked}`
               : "not configured"}
           </span>
         </div>
@@ -635,6 +635,10 @@ function TelephonyCard() {
         <Labeled label="TeXML App ID">
           <input className="input" placeholder="UUID…" value={input.telnyx_texml_app_id ?? ""}
             onChange={(e) => setInput((i) => ({ ...i, telnyx_texml_app_id: e.target.value }))} />
+        </Labeled>
+        <Labeled label="Account SID" hint="Required for live-agent transfers.">
+          <input className="input" placeholder="UUID…" value={input.telnyx_account_sid ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, telnyx_account_sid: e.target.value }))} />
         </Labeled>
         <Labeled label="TTS Voice (Optional)">
           <input className="input" placeholder="e.g. en-US-Journey-O" value={input.telnyx_tts_voice ?? ""}

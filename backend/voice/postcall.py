@@ -18,7 +18,15 @@ def save_call(session):
 
     transcript = "\n".join(f"{role}: {text}" for role, text in session.transcript)
     booked = session.appointment_id is not None
-    disposition = Disposition.BOOKED if booked else Disposition.QUALIFIED_MANUAL
+    transferred = getattr(session, "transferred", False)
+    # Precedence: a booking is the strongest outcome; a live-agent handoff outranks a plain
+    # qualified follow-up so the lead is scored HOT/TRANSFERRED (lead_score.py), not manual.
+    if booked:
+        disposition = Disposition.BOOKED
+    elif transferred:
+        disposition = Disposition.TRANSFERRED
+    else:
+        disposition = Disposition.QUALIFIED_MANUAL
     tenant = getattr(lead, "tenant", None)
 
     # Reconcile with the dial-time CallLog row instead of creating a duplicate. The provider is
@@ -75,12 +83,14 @@ def save_call(session):
     lead.save(update_fields=["urgency_score", "status", "next_action", "disposition",
                              "next_retry_at", "updated_at"])
                              
-    # AI Quality Scoring (Phase 5)
+    # AI Quality Scoring + deep lead extraction (Phase 5). The extraction task re-derives the
+    # structured `collected` dict this path can't build inline and re-scores the lead from it.
     try:
-        from crm.tasks_analysis import analyze_call_quality
+        from crm.tasks_analysis import analyze_call_quality, extract_lead_fields
         analyze_call_quality.delay(call_log.id)
+        extract_lead_fields.delay(call_log.id)
     except Exception:
-        logger.exception("Failed to dispatch analyze_call_quality for %s", call_log.id)
+        logger.exception("Failed to dispatch post-call analysis for %s", call_log.id)
 
     # Webhooks (Phase 6)
     if tenant is not None:

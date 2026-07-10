@@ -99,6 +99,9 @@ export interface TelephonyStatus {
   provider: string;
   telnyx_configured: boolean;
   telnyx_from_number: string;
+  telnyx_api_key_masked?: string;
+  telnyx_texml_app_id?: string;
+  telnyx_account_sid?: string;
   public_base_configured: boolean;
 }
 export interface TelephonyInput {
@@ -109,6 +112,7 @@ export interface TelephonyInput {
   telnyx_api_key?: string;
   telnyx_from_number?: string;
   telnyx_texml_app_id?: string;
+  telnyx_account_sid?: string;
   telnyx_tts_voice?: string;
 }
 

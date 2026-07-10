@@ -232,7 +232,8 @@ def retell_webhook(request):
     )
 
     # Map structured fields back onto the lead where present.
-    _apply_collected_to_lead(lead, collected)
+    from crm.services.extract import apply_collected_to_lead
+    apply_collected_to_lead(lead, collected)
 
     # Score + status (spec §12).
     scored = score_lead(disposition=disposition, collected=collected)
@@ -300,23 +301,6 @@ def _infer_disposition(analysis: dict) -> str:
     if analysis.get("call_successful") is False:
         return Disposition.NO_ANSWER
     return Disposition.QUALIFIED_MANUAL
-
-
-def _apply_collected_to_lead(lead, collected: dict):
-    field_map = {
-        "target_locations": "target_locations",
-        "property_type": "property_type",
-        "timeline": "timeline",
-        "financing_status": "financing_status",
-    }
-    for src, dst in field_map.items():
-        val = collected.get(src)
-        if val:
-            setattr(lead, dst, str(val)[:255])
-    for src, dst in (("budget_min", "budget_min"), ("budget_max", "budget_max")):
-        raw = collected.get(src)
-        if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.isdigit()):
-            setattr(lead, dst, int(raw))
 
 
 def _post_call_messaging(lead, disposition: str):

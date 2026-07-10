@@ -20,10 +20,17 @@ from django.conf import settings  # noqa: E402
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.responses import Response  # noqa: E402
 
-from voice import agent, state, tenancy  # noqa: E402
+from voice import agent, state, tenancy, tools  # noqa: E402
 
 logger = logging.getLogger("voice.relay")
 app = FastAPI()
+
+
+def _speech_seconds(text: str) -> float:
+    """Rough spoken duration of a TTS line (~2.5 words/sec) so we can wait for it to finish
+    before redirecting a transfer. ConversationRelay gives no playout-complete event."""
+    words = len((text or "").split())
+    return max(2.0, min(10.0, words / 2.5 + 0.6))
 
 
 @app.on_event("startup")
@@ -303,11 +310,18 @@ async def relay(ws: WebSocket):
                     continue
                 reply = await asyncio.to_thread(agent.respond, session, user_text)
                 await asyncio.to_thread(state.save, session)
+                # If the agent armed a live-agent handoff this turn, speak the handoff line
+                # UN-interruptibly, wait for it to play, then redirect — so the caller isn't cut off.
+                is_transfer = getattr(session, "pending_transfer", False) and not getattr(session, "transferred", False)
                 # interruptible=True lets the caller barge in over this reply (TwiML default,
                 # set per-message too so it holds regardless of provider defaults).
                 await ws.send_json(
-                    {"type": "text", "token": reply, "last": True, "interruptible": True}
+                    {"type": "text", "token": reply, "last": True, "interruptible": not is_transfer}
                 )
+                if is_transfer:
+                    await asyncio.sleep(_speech_seconds(reply))
+                    await asyncio.to_thread(tools.perform_transfer, session)
+                    break
 
             elif mtype == "interrupt":
                 # Caller spoke over the agent: Twilio already muted the TTS. Trim the last

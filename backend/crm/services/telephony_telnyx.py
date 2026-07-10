@@ -115,3 +115,46 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
     lead.save(update_fields=["status", "call_attempts", "updated_at"])
     logger.info("Started Telnyx voice call %s for lead %s", call_id, lead.id)
     return {"started": True, "reason": "ok", "call_id": call_id}
+
+
+def transfer_call(call_sid: str, to_number: str, tenant=None):
+    """
+    Dynamically transfers an in-progress Telnyx TeXML call to a human agent by updating the
+    call in-flight with new TeXML (a <Dial> verb) via the Twilio-compatible TeXML REST API:
+
+        POST /v2/texml/Accounts/{account_sid}/Calls/{call_sid}   (form-encoded, key "Texml")
+
+    NOTE: this endpoint requires the TeXML Account SID (a stable per-account UUID) — configure
+    it as TELNYX_ACCOUNT_SID or per-tenant TenantConfig.telnyx_account_sid. The previous code
+    POSTed to the *create* surface (/v2/texml/calls/{id}) with Twilio's "Twiml" key as JSON,
+    which never updated the leg — so every Telnyx transfer silently failed.
+    """
+    from xml.sax.saxutils import escape, quoteattr
+
+    from crm.utils.validate import normalize_phone
+
+    api_key, from_number, _ = tenancy.telnyx_creds(tenant)
+    account_sid = tenancy.telnyx_account_sid(tenant)
+    if not account_sid:
+        raise RuntimeError(
+            "Telnyx transfer requires a TeXML Account SID "
+            "(set TELNYX_ACCOUNT_SID or tenant telnyx_account_sid)"
+        )
+    dest = normalize_phone(to_number)
+    if not dest:
+        raise RuntimeError(f"Invalid transfer destination number: {to_number!r}")
+    caller = normalize_phone(from_number) or from_number
+    try:
+        texml = f"<Response><Dial callerId={quoteattr(caller)}>{escape(dest)}</Dial></Response>"
+        resp = requests.post(
+            f"https://api.telnyx.com/v2/texml/Accounts/{account_sid}/Calls/{call_sid}",
+            headers={"Authorization": f"Bearer {api_key}"},
+            data={"Texml": texml},  # UpdateCallRequest is form-urlencoded; key is CamelCase "Texml"
+            timeout=10,
+        )
+        resp.raise_for_status()
+        logger.info("Transferred Telnyx call %s to %s", call_sid, dest)
+        return True
+    except Exception as exc:
+        logger.exception("Failed to transfer Telnyx call %s", call_sid)
+        raise RuntimeError(f"Transfer failed: {exc}")

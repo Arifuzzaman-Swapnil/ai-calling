@@ -104,3 +104,28 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
     lead.save(update_fields=["status", "call_attempts", "updated_at"])
     logger.info("Started Twilio voice call %s for lead %s", sid, lead.id)
     return {"started": True, "reason": "ok", "call_id": sid}
+
+
+def transfer_call(call_sid: str, to_number: str, tenant=None):
+    """
+    Dynamically transfers an in-progress Twilio call to a human agent.
+    We do this by updating the call's TwiML in-flight via the REST API to a <Dial> verb.
+    """
+    from xml.sax.saxutils import escape, quoteattr
+
+    from crm.utils.validate import normalize_phone
+
+    account_sid, auth_token, from_number = tenancy.twilio_creds(tenant)
+    dest = normalize_phone(to_number)
+    if not dest:
+        raise RuntimeError(f"Invalid transfer destination number: {to_number!r}")
+    caller = normalize_phone(from_number) or from_number
+    try:
+        # Escape/quote the operands so a malformed configured number can't produce broken TwiML.
+        twiml = f"<Response><Dial callerId={quoteattr(caller)}>{escape(dest)}</Dial></Response>"
+        _client(account_sid, auth_token).calls(call_sid).update(twiml=twiml)
+        logger.info("Transferred Twilio call %s to %s", call_sid, dest)
+        return True
+    except Exception as exc:
+        logger.exception("Failed to transfer Twilio call %s", call_sid)
+        raise RuntimeError(f"Transfer failed: {exc}")
