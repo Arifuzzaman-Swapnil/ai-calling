@@ -85,9 +85,11 @@ def _next_slots_line(lead, tenant, tz) -> str:
 
         event_type = _event_type_for_lead(lead)
         now = djtz.now()
-        slots = scheduling.get_slots(event_type, tz, now, now + timedelta(days=14), limit=3)
+        slots = scheduling.get_slots(event_type, tz, now, now + timedelta(days=14), limit=3,
+                                     tenant=tenant)
         if slots:
-            pretty = ", ".join(s.strftime("%a %b %d at %I:%M %p").replace(" 0", " ") for s in slots)
+            pretty = ", ".join(f"{s.strftime('%a %b %d at %I:%M %p').replace(' 0', ' ')} {s.strftime('%Z')}"
+                               for s in slots)
             return f"- The next real openings are: {pretty}. Offer these (or call check_availability for more)."
     except Exception:
         logger.exception("next-slot injection failed")
@@ -95,7 +97,10 @@ def _next_slots_line(lead, tenant, tz) -> str:
 
 
 def _date_context(lead, tenant) -> str:
-    """Inject a real dated calendar + openings so the model never miscomputes a weekday."""
+    """Inject a real dated calendar + openings so the model never miscomputes a weekday.
+    The calendar is in the BUSINESS timezone (all appointments are booked in it); when the
+    caller's own timezone differs, their local 'now' is stated too so 'today'/'tomorrow'
+    from the caller's mouth is not resolved a day off."""
     tz = _tz_for(tenant)
     now = djtz.now().astimezone(ZoneInfo(tz))
     rows = []
@@ -104,12 +109,31 @@ def _date_context(lead, tenant) -> str:
         tag = " (today)" if i == 0 else " (tomorrow)" if i == 1 else ""
         rows.append(f"  - {d.strftime('%A %Y-%m-%d')}{tag}")  # e.g. "Thursday 2026-06-25"
     calendar = "\n".join(rows)
+
+    caller_line = ""
+    lead_tz = (getattr(lead, "timezone", "") or "") if lead is not None else ""
+    if lead_tz and lead_tz != tz:
+        try:
+            caller_now = djtz.now().astimezone(ZoneInfo(lead_tz))
+            caller_line = (
+                f"- The CALLER is in {lead_tz}: for them it is currently "
+                f"{caller_now.strftime('%A, %B %d, %I:%M %p')}. Their \"today\"/\"tomorrow\" may be a "
+                f"DIFFERENT date than the business calendar below — always confirm the concrete "
+                f"date, and state appointment times in {tz} plus their local equivalent.\n"
+            )
+        except Exception:
+            caller_line = ""
+
     return (
-        f"## Date & time reference — caller timezone: {tz}\n"
+        f"## Date & time reference — business timezone: {tz} (all appointments are in this zone)\n"
         f"- Right now it is {now.strftime('%A, %B %d, %Y, %I:%M %p')} ({tz}).\n"
+        f"{caller_line}"
         f"- Use ONLY these exact weekday↔date pairs. NEVER work out a day of the week yourself:\n"
         f"{calendar}\n"
         f"{_next_slots_line(lead, tenant, tz)}\n"
+        f"- \"next <weekday>\" means that weekday of NEXT week — the SECOND matching row in the list "
+        f"(e.g. if today is Wednesday and Friday appears twice, \"next Friday\" is the later one). "
+        f"ALWAYS repeat the full date back to confirm: \"that's Friday, July 17th — is that right?\"\n"
         f"- When the caller says \"today\", \"tomorrow\", or a weekday, look it up in the list above to "
         f"get the concrete YYYY-MM-DD and always state the matching day name from the list (do not "
         f"guess). NEVER output a literal placeholder like {{{{tomorrow_date}}}}. Always call "
@@ -203,12 +227,36 @@ def _history_context(lead) -> str:
             "naturally, don't re-qualify from scratch)\n" + "\n".join(lines))
 
 
-def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None) -> str:
+def _direction_context(direction: str) -> str:
+    """Who called whom — decides the conversation flow. Without this the model can slip
+    into receptionist mode ('how can I help you today?') on a call WE placed."""
+    if direction == "inbound":
+        return (
+            "## THIS IS AN INBOUND CALL — the customer called US.\n"
+            "Follow the INCOMING CALL FLOW: greet warmly, find out what they need, and help."
+        )
+    return (
+        "## THIS IS AN OUTBOUND CALL — YOU placed this call; the customer did NOT call you.\n"
+        "- NEVER ask \"how can I help you?\" / \"how can I assist you today?\" — that is for "
+        "inbound calls only. YOU know exactly why you're calling.\n"
+        "- YOU lead the conversation: state why you're calling (their real estate inquiry), "
+        "confirm their interest, and steer every turn toward booking the consultation "
+        "(follow the OUTGOING CALL FLOW).\n"
+        "- If the caller says something generic (\"hello\", \"yeah\", \"okay\"), do not stall — "
+        "restate your purpose in one short sentence and ask ONE concrete scheduling question, "
+        "e.g. \"I'm calling to set up your free consultation with Jahid — would later this week "
+        "or early next week suit you better?\""
+    )
+
+
+def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None,
+                  direction: str = "outbound") -> str:
     """Rendered prompt: placeholders substituted + concrete date context + caller context."""
     subs = _substitutions(lead, tenant)
     base = _render(_base_prompt(tenant), subs)
 
-    ctx = ["", _date_context(lead, tenant), "", "## Known caller context (use naturally; phone is the identifier)"]
+    ctx = ["", _direction_context(direction), "", _date_context(lead, tenant), "",
+           "## Known caller context (use naturally; phone is the identifier)"]
     if lead:
         ctx.append(f"- name: {lead.full_name or '(unknown — ask for it)'}")
         ctx.append(f"- phone: {lead.phone or '(unknown)'}")
@@ -268,7 +316,9 @@ def init_session(session):
     script = _resolve_call_script(session, lead)
     if hasattr(session, "script"):
         session.script = script
-    session.messages = [{"role": "system", "content": system_prompt(lead, tenant, script=script)}]
+    session.messages = [{"role": "system", "content": system_prompt(
+        lead, tenant, script=script,
+        direction=getattr(session, "direction", "") or "outbound")}]
 
 
 def _meter_tokens(session, resp):

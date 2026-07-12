@@ -84,10 +84,16 @@ export interface AgentSettings {
   agent_prompt: string;
   welcome_greeting: string;
   tts_voice: string;
+  telnyx_tts_voice: string;
 }
 export interface VoiceOption {
   id: string;
   label: string;
+}
+export interface VoiceCatalog {
+  twilio: VoiceOption[];
+  telnyx: VoiceOption[];
+  active_provider: string;
 }
 export interface TelephonyStatus {
   configured: boolean;
@@ -214,8 +220,13 @@ export const api = {
   getAgentSettings: () => http.get<AgentSettings>("/settings/agent").then((r) => r.data),
   saveAgentSettings: (p: Partial<AgentSettings>) =>
     http.patch<AgentSettings>("/settings/agent", p).then((r) => r.data),
-  getVoices: () =>
-    http.get<{ voices: VoiceOption[] }>("/settings/voices").then((r) => r.data.voices),
+  getVoices: () => http.get<VoiceCatalog>("/settings/voices").then((r) => r.data),
+  getVoiceSample: (provider: string, voiceId: string) =>
+    http
+      .get(`/settings/voices/${provider}/${encodeURIComponent(voiceId)}/sample`, { responseType: "blob" })
+      .then((r) => r.data as Blob),
+  getCallRecording: (callId: number) =>
+    http.get(`/calls/${callId}/recording`, { responseType: "blob" }).then((r) => r.data as Blob),
   getTelephony: (validate = false) =>
     http
       .get<TelephonyStatus>("/settings/telephony", { params: validate ? { validate: 1 } : {} })
@@ -335,6 +346,8 @@ export const api = {
 
   markDnc: (id: number, reason = "") =>
     http.post(`/leads/${id}/dnc`, { reason }).then((r) => r.data),
+
+  deleteLead: (id: number) => http.delete(`/leads/${id}`).then((r) => r.data),
 
   // ── pre-call AI Q&A script ──
   getLeadScript: (id: number) =>

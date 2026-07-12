@@ -1,0 +1,100 @@
+# Daily Progress Report — 2026-07-13
+
+**Scope:** 35 files — 27 modified (+1,109 / −66 lines) + 8 new (~860 lines: 1 module, 1 command, 3 migrations, 3 docs). All uncommitted on `swapnil/v-1.0`.
+**Theme:** call **audio recording + playback**, **inbound/outbound direction awareness**, **business-timezone booking correctness**, **post-call recap SMS**, **real-carrier voice previews**, and **lead deletion** — built from the findings in [CODEBASE_AUDIT_2026-07-13.md](CODEBASE_AUDIT_2026-07-13.md).
+
+---
+
+## 1. Call audio recording — new subsystem (was: feature did not exist)
+
+- **New `backend/voice/recording.py` (177 lines)** — the one place recording logic lives. ConversationRelay never sees raw audio, so recording is requested **carrier-side** (Twilio / Telnyx REST) at relay setup — one hook covers **both inbound and outbound**. Finished files are **downloaded into our own storage** (`media/recordings/%Y/%m/`), never hot-linked. Reconciliation uses **our own stamped identifiers** (provider, call_sid, lead_id on the callback URL) — carrier call-id fields are not trusted (Telnyx exposes two different ids for one call).
+- **Webhooks** (`api/views.py`, `api/urls.py`): new `POST /api/webhooks/recording/twilio` (signature-verified) + `call.recording.saved` handling in the existing Telnyx webhook. Live-confirmed gotcha handled: Telnyx's mp3 link is a pre-signed S3 URL — sending a Bearer header alongside it breaks the download, so none is sent.
+- **Fallback for single-tunnel dev:** after hangup the relay polls Telnyx for the finished recording in a daemon thread (`relay_server._finalize`), since the webhook may not be reachable.
+- **Model** (`crm/models.py`, migration **0011**): `CallLog.recording_file`, `recording_status` (pending/ready/failed), `direction` (inbound/outbound); `recording_url` kept for legacy Retell.
+- **Serving:** new authenticated, tenant-scoped `GET /api/calls/<id>/recording` streams the audio.
+- **Admin:** recording column now prefers the stored file, marks legacy URLs, shows "processing…".
+- **New setting** `TELNYX_ACCOUNT_SID` (distinct from the TeXML app id — required by the Recordings API).
+
+## 2. Recording playback (frontend)
+
+- **`RecordingPlayer`** in [LeadDetail.tsx](frontend/src/pages/LeadDetail.tsx): recordings sit behind the JWT API, so the player fetches a blob → object URL → `<audio controls>`, with URL revocation on unmount. States: play button / "Recording processing…" spinner / legacy external link.
+- Each call row now shows a **direction chip** (inbound/outbound). `has_recording`, `recording_status`, `direction` added to the serializer, API client, and `types.ts`.
+
+## 3. Inbound vs outbound call direction (agent no longer plays receptionist on our own calls)
+
+- Direction is explicit end-to-end: `_twiml()` infers it (explicit lead_id = we dialed; lead resolved from caller number = inbound) → TeXML `<Parameter name="direction">` → `Session.direction` → **`_direction_context()` in the system prompt**. Outbound calls now **forbid "how can I help you?"**, state the purpose, and steer to booking; inbound follows the incoming flow.
+- Prompt fix: the INCOMING flow is gated on the inbound marker — caller history alone no longer makes a call "inbound".
+- New doc **[backend/INBOUND_CALL_FLOW.md](backend/INBOUND_CALL_FLOW.md)** (214 lines): function-by-function trace of an inbound call.
+
+## 4. Business-timezone scheduling correctness
+
+- New `business_timezone()` + `min_start()` in `crm/services/scheduling.py`: **all availability math, spoken-time interpretation, and bookings are anchored to the business timezone** (TenantConfig.timezone, else settings). The lead's timezone is display-only — a Dhaka caller's "11 AM" can no longer book a 1 AM Eastern appointment.
+- **Day-after-tomorrow rule:** appointments start no earlier than 2 days out (`SCHED_MIN_LEAD_DAYS`, new setting), enforced in `get_slots`, `is_free`, **and** `create_booking`.
+- **Per-tenant open/close hours** from the Settings page now actually drive slot math (`_cfg(tenant)`).
+- Voice tools: new `_speak_when()` — every offered/confirmed time is spoken with the timezone **plus the caller's local equivalent** when it differs. `_tz_event`/reschedule switched to business tz.
+- Agent date context: shows the caller's own local "now" when their tz differs, and adds a "next \<weekday\> = the second matching row" disambiguation rule with mandatory date read-back.
+
+## 5. Post-call recap SMS
+
+- New **`post_call` message kind** (migration **0010**) + template: AI call summary (sentence-trimmed ~240 chars) + booked meeting time + Meet link + STOP footer.
+- `voice/postcall.save_call()` now sends the recap after every real call — consent-gated, skips test sessions and silent (nobody-spoke) calls, best-effort so it can never break call saving.
+
+## 6. Real-carrier voice previews (Settings)
+
+- New **`VoiceSample` model** (tenants migration **0004**): a global pre-recorded audio sample per curated voice, generated by the new **`manage.py generate_voice_samples`** command (178 lines) — it places one real call per voice speaking a fixed line via new one-shot sample-TwiML endpoints (on both the relay and Django), records it, and stores the audio. The preview is **byte-identical to what callers hear**, not a TTS approximation.
+- New endpoint `GET /api/tenants/settings/voices/<provider>/<voice_id>/sample` streams the clip; VoiceSample admin added.
+- **Telnyx voice support:** curated `TELNYX_VOICES` catalog, per-tenant `telnyx_tts_voice` field (default NaturalHD.astra), validation, and the voices API now returns both catalogs + the active provider.
+- **Settings UI** ([Settings.tsx](frontend/src/pages/Settings.tsx)): the plain `<select>` is replaced by a **VoicePicker listbox with a ▶ preview button per voice**, provider-aware (edits `tts_voice` or `telnyx_tts_voice`).
+
+## 7. Lead deletion
+
+- **`DELETE /api/leads/<id>`** (LeadDetailView → RetrieveDestroy): tenant-scoped, writes an `lead.delete` audit-log entry, DB-level cascade removes calls/appointments/messages/consents.
+- Frontend: delete buttons on the **Leads list** (per-row trash icon) and **Lead detail** page, both with a confirm dialog naming the lead and warning about cascaded data.
+
+## 8. Scheduler safety fix (live calls no longer killed)
+
+- The stale-call sweep marked any `ongoing` call with an empty transcript as no-answer after 3 minutes — but transcripts are only written at hangup, so **any conversation longer than 3 minutes was being terminated as "no answer"**. New `state.active_lead_ids()` exposes live relay sessions and the sweep skips them (with string→int lead_id normalization for TeXML custom parameters, covered by a regression test).
+
+## 9. Speech-recognition accuracy (Telnyx)
+
+- Deepgram **nova-3** pinned as the STT model via a nested `<Language>` element in the TeXML (it is not a top-level attribute); configurable via new `TELNYX_SPEECH_MODEL` setting. Markedly better accented-English accuracy.
+
+## 10. Agent prompt — phone clarity + consultative sales style
+
+- **Voice clarity rules:** plain words; dates/times spoken slowly with the timezone ("Friday, July seventeenth, at eleven A M Eastern"); never re-greet on "hello?"; never guess a misheard name/time — confirm it back.
+- **Marketing style:** lead with the free-consultation benefit; assumptive choice-based scheduling ("later this week or early next week?"); warm affirmations; **one** gentle nudge then grace; "just looking" treated as a buying signal.
+
+## 11. Tests (+268 lines)
+
+- `TenantLeadDeleteTests` (4): own-lead cascade, cross-tenant 404, unauthenticated reject, audit-log write.
+- `test_live_call_not_swept`: regression for §8 including the string lead_id case.
+- `CallDirectionTests` (3): outbound prompt forbids receptionist mode, inbound marker, TeXML carries direction.
+- `BusinessTimezoneTests` (5): business-tz anchoring, dual-zone spoken times, min-lead-days, tenant-hours override.
+- `PostCallSmsTests` (4): recap content (summary + time + STOP), consent gate, test/silent-call skip, template defaults.
+
+## New files
+
+| File | What it is |
+|---|---|
+| `backend/voice/recording.py` | Carrier-side recording start / download / CallLog reconciliation (177 lines) |
+| `backend/tenants/management/commands/generate_voice_samples.py` | One-time real-call voice-sample generator (178 lines) |
+| `backend/crm/migrations/0010_alter_message_kind.py` | Adds `post_call` message kind |
+| `backend/crm/migrations/0011_calllog_direction_...py` | CallLog `direction`, `recording_file`, `recording_status` |
+| `backend/tenants/migrations/0004_voicesample_...py` | `VoiceSample` model + `telnyx_tts_voice` |
+| `CODEBASE_AUDIT_2026-07-13.md` | Full verified audit the day's work was planned from |
+| `TODAY_BUILD_PLAN.md` | The day's build plan (P0/P1 breakdown) |
+| `backend/INBOUND_CALL_FLOW.md` | Function-by-function inbound call reference |
+
+## New/changed configuration
+
+| Env var | Purpose | Default |
+|---|---|---|
+| `TELNYX_ACCOUNT_SID` | Account sid for the TeXML Recordings API | `""` (recording start skipped if unset) |
+| `TELNYX_SPEECH_MODEL` | Deepgram STT model for ConversationRelay | `nova-3` |
+| `SCHED_MIN_LEAD_DAYS` | Earliest bookable day (business tz) | `2` (day after tomorrow) |
+
+## To do before/at deploy
+
+1. Run the three new migrations: `python manage.py migrate` (crm 0010 + 0011, tenants 0004).
+2. Set `TELNYX_ACCOUNT_SID` in `.env` (grab it from the `AccountSid` field Telnyx POSTs when fetching TeXML).
+3. Optionally run `python manage.py generate_voice_samples --to <your number>` once to populate voice previews.

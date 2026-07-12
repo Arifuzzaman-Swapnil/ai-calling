@@ -113,6 +113,32 @@ class SchedulerTests(TestCase):
         self.assertIsNone(self.lead.next_retry_at)
         self.assertEqual(self.lead.status, "no_answer")
 
+    def test_live_call_not_swept(self):
+        """A >3-min call with an ACTIVE relay session must not be marked no-answer:
+        transcripts arrive only at hangup, so 'ongoing + empty transcript' alone
+        cannot distinguish a live conversation from a never-answered dial."""
+        from datetime import timedelta
+
+        from crm.models import CallLog
+        from crm.services import scheduler
+        from voice import state
+
+        call = CallLog.objects.create(tenant=self.tenant, lead=self.lead, provider="telnyx",
+                                      retell_call_id="telnyx:live1", status="ongoing")
+        CallLog.objects.filter(id=call.id).update(
+            created_at=timezone.now() - timedelta(minutes=10))
+
+        # lead_id as a STRING — exactly how it arrives from TeXML customParameters
+        # (regression: a string lead_id must still protect the live call from the sweep).
+        session = state.get_or_create("relay-sid-live1", lead_id=str(self.lead.id))
+        try:
+            swept = scheduler._sweep_stale_calls(timezone.now())
+            call.refresh_from_db()
+            self.assertEqual(swept, 0)
+            self.assertEqual(call.status, "ongoing")  # live call untouched
+        finally:
+            state.pop("relay-sid-live1")
+
     def test_30min_reminder_sent_once(self):
         from datetime import timedelta
         from unittest.mock import patch
@@ -155,6 +181,207 @@ class ChunkingTests(TestCase):
         text = html_to_text(html)
         self.assertIn("Jahid Khan Realty", text)
         self.assertIn("Queens", text)
+
+
+class CallDirectionTests(TestCase):
+    """Outbound calls must never behave like inbound ones — the agent placed the call,
+    so 'how can I assist you today?' is forbidden and the OUTGOING flow leads."""
+
+    def setUp(self):
+        self.tenant = _tenant("dir")
+        self.lead = _lead(self.tenant, 80)
+
+    def test_outbound_prompt_forbids_receptionist_mode(self):
+        from voice.agent import system_prompt
+
+        p = system_prompt(self.lead, self.tenant, direction="outbound")
+        self.assertIn("## THIS IS AN OUTBOUND CALL", p)
+        self.assertIn("NEVER ask", p)
+        self.assertNotIn("## THIS IS AN INBOUND CALL", p)
+
+    def test_inbound_prompt_marks_inbound(self):
+        from voice.agent import system_prompt
+
+        p = system_prompt(self.lead, self.tenant, direction="inbound")
+        self.assertIn("## THIS IS AN INBOUND CALL", p)
+        self.assertNotIn("## THIS IS AN OUTBOUND CALL", p)
+
+    def test_twiml_carries_direction(self):
+        from voice.relay_server import _twiml
+
+        out = _twiml(self.lead.id, self.tenant.id, provider="telnyx")
+        self.assertIn('name="direction" value="outbound"', out)
+        # Inbound: no lead_id param — lead resolved (or not) from the caller number.
+        inbound = _twiml(None, None, to_number="", provider="telnyx",
+                         from_number=self.lead.phone)
+        self.assertIn('name="direction" value="inbound"', inbound)
+
+
+class BusinessTimezoneTests(TestCase):
+    """Availability, spoken times, and bookings are anchored to the BUSINESS timezone;
+    the lead's own timezone is display-only (a Dhaka caller's '11 AM' must never book
+    a 1 AM Eastern appointment)."""
+
+    def setUp(self):
+        self.tenant = _tenant("btz")
+        self.lead = _lead(self.tenant, 70)
+        self.lead.timezone = "Asia/Dhaka"
+        self.lead.save(update_fields=["timezone"])
+
+    def test_tz_event_returns_business_tz_not_lead_tz(self):
+        from voice.tools import _tz_event
+
+        tz, _ = _tz_event(self.lead)
+        self.assertEqual(tz, "America/New_York")
+
+    def test_booking_stores_business_tz_instant(self):
+        from zoneinfo import ZoneInfo
+
+        slot = _next_business_slot()  # tz-aware, America/New_York
+        appt = booking.book_for_lead(lead=self.lead, start=slot, event_type=EventType.GENERAL,
+                                     tz="America/New_York")
+        self.assertEqual(appt.timezone, "America/New_York")
+        local = appt.start_time.astimezone(ZoneInfo("America/New_York"))
+        self.assertEqual((local.hour, local.minute), (slot.hour, slot.minute))
+
+    def test_speak_when_renders_both_zones(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from voice.tools import _speak_when
+
+        dt = datetime(2026, 7, 17, 11, 0, tzinfo=ZoneInfo("America/New_York"))
+        out = _speak_when(dt, "America/New_York", self.lead)
+        self.assertIn("11:00 AM", out)
+        self.assertIn("caller's local time", out)  # Dhaka equivalent included
+        self.assertIn("9:00 PM", out)              # 11 AM EDT == 9 PM Dhaka
+        # Same-zone lead → single rendering, no suffix.
+        self.lead.timezone = "America/New_York"
+        self.assertNotIn("local time", _speak_when(dt, "America/New_York", self.lead))
+
+    def test_min_lead_days_enforced(self):
+        from datetime import timedelta as td
+        from zoneinfo import ZoneInfo
+
+        # Tomorrow 11 AM ET is inside working hours but violates the day-after-tomorrow rule.
+        ny = ZoneInfo("America/New_York")
+        tomorrow = (timezone.now().astimezone(ny) + td(days=1)).replace(
+            hour=11, minute=0, second=0, microsecond=0)
+        # Skip if tomorrow is a weekend (would be rejected for another reason).
+        if tomorrow.weekday() < 5:
+            self.assertFalse(
+                scheduling.is_free(EventType.GENERAL, tomorrow, "America/New_York",
+                                   tenant=self.tenant))
+            with self.assertRaises(scheduling.BookingError):
+                scheduling.create_booking(lead=self.lead, start=tomorrow,
+                                          event_type=EventType.GENERAL, tz="America/New_York")
+        # get_slots never offers anything before the day after tomorrow.
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", timezone.now(),
+                                     timezone.now() + td(days=10), limit=1, tenant=self.tenant)
+        self.assertTrue(slots)
+        self.assertGreaterEqual(slots[0], scheduling.min_start(self.tenant))
+
+    def test_tenant_hours_override_respected(self):
+        from datetime import timedelta as td
+        from zoneinfo import ZoneInfo
+
+        from tenants.models import TenantConfig
+
+        cfg, _ = TenantConfig.objects.get_or_create(tenant=self.tenant)
+        cfg.open_hour = 13
+        cfg.close_hour = 15
+        cfg.save()
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", timezone.now(),
+                                     timezone.now() + td(days=10), limit=3, tenant=self.tenant)
+        self.assertTrue(slots)
+        for s in slots:
+            local = s.astimezone(ZoneInfo("America/New_York"))
+            self.assertGreaterEqual(local.hour, 13)
+            self.assertLess(local.hour, 15)
+
+
+class PostCallSmsTests(TestCase):
+    """The post-call recap SMS: AI summary + meeting time, sent to the lead after a call."""
+
+    def setUp(self):
+        self.tenant = _tenant("pcs")
+        self.lead = _lead(self.tenant, 60)
+        self.lead.first_name = "Sam"
+        self.lead.sms_consent = True
+        self.lead.save(update_fields=["first_name", "sms_consent"])
+
+    def _session(self, **over):
+        from types import SimpleNamespace
+
+        base = dict(lead_id=self.lead.id, call_sid="cs1", provider="telnyx",
+                    appointment_id=None, is_test=False, summary="",
+                    transcript=[("assistant", "Hi, this is the assistant."),
+                                ("user", "I want to buy a condo in Queens.")])
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    def test_recap_sms_includes_summary_and_meeting_time(self):
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+
+        from crm.models import Message
+        from voice.postcall import save_call
+
+        slot = _next_business_slot()
+        appt = Appointment.objects.create(
+            tenant=self.tenant, lead=self.lead, event_type=EventType.GENERAL,
+            start_time=slot, timezone="America/New_York", status="booked",
+        )
+        with patch("voice.postcall._ai_summary", return_value="Caller wants a condo in Queens."), \
+             patch("crm.tasks.send_sms") as sms:
+            save_call(self._session(appointment_id=appt.id))
+
+        self.assertTrue(sms.called)
+        kwargs = sms.call_args.kwargs
+        self.assertEqual(kwargs["kind"], Message.Kind.POST_CALL)
+        body = kwargs["body"]
+        when = (slot.astimezone(ZoneInfo("America/New_York"))
+                .strftime("%A %b %d, %I:%M %p").replace(" 0", " "))
+        self.assertIn("Caller wants a condo in Queens.", body)
+        self.assertIn(when, body)
+        self.assertIn("STOP", body)
+
+    def test_no_recap_without_sms_consent(self):
+        from unittest.mock import patch
+
+        from voice.postcall import save_call
+
+        self.lead.sms_consent = False
+        self.lead.save(update_fields=["sms_consent"])
+        with patch("voice.postcall._ai_summary", return_value="x"), \
+             patch("crm.tasks.send_sms") as sms:
+            save_call(self._session())
+        self.assertFalse(sms.called)
+
+    def test_no_recap_for_test_session_or_silent_call(self):
+        from unittest.mock import patch
+
+        from voice.postcall import save_call
+
+        with patch("voice.postcall._ai_summary", return_value="x"), \
+             patch("crm.tasks.send_sms") as sms:
+            save_call(self._session(is_test=True))
+            save_call(self._session(transcript=[("assistant", "Hello?")]))
+        self.assertFalse(sms.called)
+
+    def test_post_call_template_renders(self):
+        from templates_sms.messages import render
+
+        body = render("post_call", {"first_name": "Sam", "summary": "Recap here.",
+                                    "when": "Friday Jul 10, 2:00 PM",
+                                    "event_type": "consultation",
+                                    "meet_link": "https://meet.google.com/abc"})
+        self.assertIn("Recap here.", body)
+        self.assertIn("Friday Jul 10, 2:00 PM", body)
+        self.assertIn("https://meet.google.com/abc", body)
+        self.assertIn("Reply STOP to opt out.", body)
+        # Defaults-only render must not raise (no booking on the call).
+        self.assertIn("thanks for speaking", render("post_call", {}))
 
 
 class CallScriptShapeTests(TestCase):

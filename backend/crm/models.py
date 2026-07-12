@@ -251,7 +251,10 @@ class CallLog(models.Model):
 
     transcript = models.TextField(blank=True)
     summary = models.TextField(blank=True)
-    recording_url = models.URLField(blank=True)
+    recording_url = models.URLField(blank=True)  # legacy Retell hot-link
+    recording_file = models.FileField(upload_to="recordings/%Y/%m/", blank=True)
+    recording_status = models.CharField(max_length=20, blank=True)  # pending/ready/failed
+    direction = models.CharField(max_length=8, blank=True)  # inbound/outbound
     collected_fields = models.JSONField(default=dict, blank=True)  # raw structured extraction
     script = models.JSONField(default=dict, blank=True)  # pre-call AI Q&A script snapshot
     sentiment = models.CharField(max_length=40, blank=True)
@@ -324,6 +327,7 @@ class Message(models.Model):
         REMINDER_2H = "reminder_2h", "Reminder 2h"
         REMINDER_30M = "reminder_30m", "Reminder 30m"
         NO_ANSWER = "no_answer", "No-answer follow-up"
+        POST_CALL = "post_call", "Post-call recap"
         MANUAL = "manual", "Manual message"
 
     tenant = _tenant_fk("messages")

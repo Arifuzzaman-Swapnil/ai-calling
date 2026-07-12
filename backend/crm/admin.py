@@ -49,8 +49,12 @@ class CallLogInline(admin.TabularInline):
     readonly_fields = fields
 
     def recording_link(self, obj):
+        if obj.recording_file:
+            return format_html('<a href="{}" target="_blank">▶ recording</a>', obj.recording_file.url)
         if obj.recording_url:
-            return format_html('<a href="{}" target="_blank">▶ recording</a>', obj.recording_url)
+            return format_html('<a href="{}" target="_blank">▶ recording (legacy)</a>', obj.recording_url)
+        if obj.recording_status == "pending":
+            return "processing…"
         return "—"
 
     recording_link.short_description = "Recording"

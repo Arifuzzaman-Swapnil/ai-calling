@@ -1,5 +1,5 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, Search, Users } from "lucide-react";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChevronLeft, ChevronRight, Search, Trash2, Users } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
@@ -9,6 +9,7 @@ import ErrorState from "../components/ErrorState";
 import ScoreBadge from "../components/ScoreBadge";
 import { TableSkeleton } from "../components/Skeleton";
 import StatusBadge from "../components/StatusBadge";
+import { useToast } from "../components/Toast";
 import { initials, timeAgo } from "../lib/format";
 
 const STATUS_OPTIONS = [
@@ -41,11 +42,23 @@ const SCORE_OPTIONS = [
 
 export default function Leads() {
   const [filters, setFilters] = useState<LeadFilters>({ page: 1 });
+  const qc = useQueryClient();
+  const toast = useToast();
 
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["leads", filters],
     queryFn: () => api.getLeads(filters),
     placeholderData: keepPreviousData,
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (id: number) => api.deleteLead(id),
+    onSuccess: () => {
+      toast.success("Lead deleted.");
+      qc.invalidateQueries({ queryKey: ["leads"] });
+      qc.invalidateQueries({ queryKey: ["metrics"] });
+    },
+    onError: () => toast.error("Could not delete lead."),
   });
 
   const set = (patch: Partial<LeadFilters>) =>
@@ -101,6 +114,7 @@ export default function Leads() {
                 <th>Score</th>
                 <th>Status</th>
                 <th>Created</th>
+                <th className="w-px" />
               </tr>
             </thead>
             <tbody>
@@ -128,6 +142,25 @@ export default function Leads() {
                     <StatusBadge status={l.status} label={l.status_display} />
                   </td>
                   <td className="text-faint">{timeAgo(l.created_at)}</td>
+                  <td>
+                    <button
+                      className="btn-ghost btn-sm text-faint hover:text-danger"
+                      title="Delete lead"
+                      aria-label={`Delete ${l.full_name || l.phone}`}
+                      disabled={deleteMut.isPending}
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            `Delete ${l.full_name || l.phone}? This also removes their calls, appointments, and messages.`,
+                          )
+                        ) {
+                          deleteMut.mutate(l.id);
+                        }
+                      }}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>

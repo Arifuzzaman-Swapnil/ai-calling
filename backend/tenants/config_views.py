@@ -10,7 +10,7 @@ from rest_framework.response import Response
 
 from tenants.models import TenantConfig
 from tenants.utils import require_tenant
-from tenants.voices import VALID_IDS, VOICES
+from tenants.voices import TELNYX_VALID_IDS, TELNYX_VOICES, VALID_IDS, VOICES
 
 
 def _config(request) -> TenantConfig:
@@ -24,10 +24,18 @@ def _config(request) -> TenantConfig:
 class AgentConfigSerializer(serializers.ModelSerializer):
     class Meta:
         model = TenantConfig
-        fields = ["agent_name", "business_name", "agent_prompt", "welcome_greeting", "tts_voice"]
+        fields = [
+            "agent_name", "business_name", "agent_prompt", "welcome_greeting",
+            "tts_voice", "telnyx_tts_voice",
+        ]
 
     def validate_tts_voice(self, v):
         if v and v not in VALID_IDS:
+            raise serializers.ValidationError("Unknown voice id.")
+        return v
+
+    def validate_telnyx_tts_voice(self, v):
+        if v and v not in TELNYX_VALID_IDS:
             raise serializers.ValidationError("Unknown voice id.")
         return v
 
@@ -46,7 +54,30 @@ def agent_settings(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def voices(request):
-    return Response({"voices": VOICES})
+    """Curated voice catalog for both providers, plus which one is active for this tenant
+    (drives which list + which TenantConfig field the Settings picker edits)."""
+    from django.conf import settings as dj
+
+    return Response({
+        "twilio": VOICES,
+        "telnyx": TELNYX_VOICES,
+        "active_provider": dj.VOICE.get("PROVIDER", "twilio"),
+    })
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def voice_sample(request, provider, voice_id):
+    """Stream the pre-recorded real-carrier preview clip for one curated voice
+    (see tenants.models.VoiceSample / the `generate_voice_samples` command)."""
+    from django.http import FileResponse
+
+    from tenants.models import VoiceSample
+
+    sample = VoiceSample.objects.filter(provider=provider, voice_id=voice_id).first()
+    if not sample or not sample.audio_file:
+        return Response({"error": "no sample generated for this voice yet"}, status=status.HTTP_404_NOT_FOUND)
+    return FileResponse(sample.audio_file.open("rb"), content_type="audio/mpeg")
 
 
 # ─────────────────────────── telephony (Twilio, secrets) ───────────────────────────

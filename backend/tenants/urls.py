@@ -12,6 +12,7 @@ urlpatterns = [
     # Per-tenant Settings (Part P2-2)
     path("settings/agent", config_views.agent_settings, name="settings-agent"),
     path("settings/voices", config_views.voices, name="settings-voices"),
+    path("settings/voices/<str:provider>/<str:voice_id>/sample", config_views.voice_sample, name="settings-voice-sample"),
     path("settings/telephony", config_views.telephony_settings, name="settings-telephony"),
     path("settings/scheduling", config_views.scheduling_settings, name="settings-scheduling"),
     path("settings/google", config_views.google_settings, name="settings-google"),

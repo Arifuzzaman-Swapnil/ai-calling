@@ -207,6 +207,8 @@ SCHEDULING = {
     "DEFAULT_SLOT_MINUTES": env("SCHED_SLOT_MINUTES", default=30, cast=int),
     "SLOT_STEP_MINUTES": env("SCHED_SLOT_STEP_MINUTES", default=30, cast=int),
     "LEAD_TIME_BUFFER_MINUTES": env("SCHED_BUFFER_MINUTES", default=120, cast=int),
+    # Spec: appointments start no earlier than the day after tomorrow (business tz).
+    "MIN_LEAD_DAYS": env("SCHED_MIN_LEAD_DAYS", default=2, cast=int),
 }
 
 TWILIO = {
@@ -223,9 +225,17 @@ TELNYX = {
     "FROM_NUMBER": env("TELNYX_FROM_NUMBER", default=""),
     # TeXML Application ID — the {connection_id} path param in POST /v2/texml/calls/{id}.
     "TEXML_APP_ID": env("TELNYX_TEXML_APP_ID", default=""),
+    # Telnyx ACCOUNT sid (distinct from TEXML_APP_ID/connection id!) — the {account_sid} path
+    # param the Recordings sub-resource needs (POST/GET /v2/texml/Accounts/{account_sid}/
+    # Calls/{CallSid}/Recordings.json). Not documented clearly anywhere; the reliable way to
+    # get it is the `AccountSid` form field Telnyx sends when it POSTs to fetch your TeXML.
+    "ACCOUNT_SID": env("TELNYX_ACCOUNT_SID", default=""),
     # ConversationRelay TTS voice + STT engine (Telnyx-flavored; NOT Twilio voice ids).
     "TTS_VOICE": env("TELNYX_TTS_VOICE", default="Telnyx.Natural.abbie"),
     "TRANSCRIPTION_PROVIDER": env("TELNYX_TRANSCRIPTION_PROVIDER", default="deepgram"),
+    # Deepgram model for ConversationRelay STT — nova-3 is Telnyx's recommended
+    # highest-accuracy English model (default without this is a legacy model).
+    "SPEECH_MODEL": env("TELNYX_SPEECH_MODEL", default="nova-3"),
     "LANGUAGE": env("TELNYX_LANGUAGE", default="en"),
     # Ed25519 public key (base64) from the Telnyx portal — verifies webhook signatures.
     "PUBLIC_KEY": env("TELNYX_PUBLIC_KEY", default=""),

@@ -35,8 +35,36 @@ _DURATIONS = {
 }
 
 
-def _cfg() -> dict:
-    return getattr(settings, "SCHEDULING", {})
+def _cfg(tenant=None) -> dict:
+    """Scheduling config: settings.SCHEDULING overridden by the tenant's Settings-page
+    values (TenantConfig.open_hour/close_hour) when set."""
+    base = dict(getattr(settings, "SCHEDULING", {}))
+    cfg = getattr(tenant, "config", None) if tenant is not None else None
+    if cfg is not None:
+        if cfg.open_hour is not None:
+            base["OPEN_HOUR"] = cfg.open_hour
+        if cfg.close_hour is not None:
+            base["CLOSE_HOUR"] = cfg.close_hour
+    return base
+
+
+def business_timezone(tenant=None) -> str:
+    """The canonical scheduling timezone: TenantConfig.timezone else settings.TIME_ZONE.
+    ALL availability math, interpretation of spoken times, and stored Appointment.timezone
+    use this zone; a lead's own timezone is for display conversion only."""
+    cfg = getattr(tenant, "config", None) if tenant is not None else None
+    if cfg is not None and getattr(cfg, "timezone", ""):
+        return cfg.timezone
+    return settings.TIME_ZONE
+
+
+def min_start(tenant=None) -> datetime:
+    """Earliest bookable instant (spec: appointments start no earlier than the day after
+    tomorrow, evaluated in the business timezone). Tunable via SCHED_MIN_LEAD_DAYS."""
+    days = _cfg(tenant).get("MIN_LEAD_DAYS", 2)
+    zone = _resolve_tz(business_timezone(tenant))
+    today = dj_tz.now().astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+    return today + timedelta(days=days)
 
 
 def duration_minutes(event_type: str) -> int:
@@ -50,9 +78,9 @@ def _resolve_tz(tz: str) -> ZoneInfo:
         return ZoneInfo(settings.TIME_ZONE)
 
 
-def _working_window(day_local: datetime) -> tuple[datetime, datetime] | None:
+def _working_window(day_local: datetime, cfg: dict | None = None) -> tuple[datetime, datetime] | None:
     """(open, close) datetimes for a given local day, or None if a non-working day."""
-    cfg = _cfg()
+    cfg = cfg if cfg is not None else _cfg()
     workdays = cfg.get("WORKDAYS", [0, 1, 2, 3, 4])  # Mon–Fri (Mon=0)
     if day_local.weekday() not in workdays:
         return None
@@ -109,13 +137,13 @@ def get_slots(event_type: str, tz: str, start_dt: datetime, end_dt: datetime,
     start_dt and end_dt, respecting working hours, a lead-time buffer, existing
     bookings, and day-off (TimeOff) blocks. Tenant-scoped when given (Part P).
     """
-    cfg = _cfg()
+    cfg = _cfg(tenant)
     zone = _resolve_tz(tz)
     dur = duration_minutes(event_type)
     step = cfg.get("SLOT_STEP_MINUTES", dur)
     buffer_min = cfg.get("LEAD_TIME_BUFFER_MINUTES", 120)
 
-    earliest = max(start_dt, dj_tz.now() + timedelta(minutes=buffer_min))
+    earliest = max(start_dt, dj_tz.now() + timedelta(minutes=buffer_min), min_start(tenant))
     booked = _busy_intervals(start_dt, end_dt, tenant=tenant)
 
     slots: list[datetime] = []
@@ -123,7 +151,7 @@ def get_slots(event_type: str, tz: str, start_dt: datetime, end_dt: datetime,
     end_local = end_dt.astimezone(zone)
 
     while day <= end_local and len(slots) < limit:
-        window = _working_window(day)
+        window = _working_window(day, cfg)
         if window:
             open_dt, close_dt = window
             cursor = open_dt
@@ -144,16 +172,19 @@ def is_free(event_type: str, start, tz: str, tenant=None) -> bool:
     start_dt = _parse_dt(start, tz)
     if start_dt is None:
         return False
+    cfg = _cfg(tenant)
     dur = duration_minutes(event_type)
-    buffer_min = _cfg().get("LEAD_TIME_BUFFER_MINUTES", 120)
+    buffer_min = cfg.get("LEAD_TIME_BUFFER_MINUTES", 120)
 
     s_utc = start_dt.astimezone(ZoneInfo("UTC"))
     e_utc = s_utc + timedelta(minutes=dur)
     if s_utc < (dj_tz.now() + timedelta(minutes=buffer_min)).astimezone(ZoneInfo("UTC")):
         return False
+    if s_utc < min_start(tenant).astimezone(ZoneInfo("UTC")):
+        return False  # policy: no same-day / next-day bookings (day-after-tomorrow rule)
 
     local = start_dt.astimezone(_resolve_tz(tz))
-    window = _working_window(local)
+    window = _working_window(local, cfg)
     if not window:
         return False
     open_dt, close_dt = window
@@ -182,6 +213,8 @@ def create_booking(*, lead, start, event_type: str, tz: str, notes: str = "",
     start_utc = start_dt.astimezone(ZoneInfo("UTC"))
     end_utc = start_utc + timedelta(minutes=dur)
     tenant = getattr(lead, "tenant", None)
+    if start_utc < min_start(tenant).astimezone(ZoneInfo("UTC")):
+        raise BookingError("too soon — appointments start no earlier than the day after tomorrow")
 
     with transaction.atomic():
         # Lock real booked rows overlapping this window so concurrent bookings serialize.
