@@ -4,6 +4,35 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Phase 1B slice 2: finish the scheduling loop (both-zone confirmations + resolve_datetime)
+
+Closes the two items deferred from slice 1, folding in the review's must-fixes.
+
+### Both-timezone confirmations & reminders
+- New `crm/utils/tzfmt.format_when()` renders a booking time in the business zone **plus the
+  caller's local time when they're out of zone** — e.g. "Tuesday Jul 15, 2:00 PM Eastern (11:00 AM
+  Pacific your time)". Wired into the confirmation SMS/email (`notify_booking_task`) and the 30-minute
+  and 24-hour reminders. Without this, the on-call timezone confirmation was undone by a
+  business-tz-only message.
+- `set_caller_timezone` now persists the confirmed zone onto the lead so the OFF-CALL messaging layer
+  can read it.
+
+### resolve_datetime (relative dates resolved in code)
+- New `crm/services/datetime_resolver.resolve_datetime(expression, *, tz, now=None)` + OpenAI tool.
+  Anchored in the business timezone (matches the prompt's injected 14-day calendar, which stays
+  authoritative in-range; the resolver adds robustness and phrases beyond 14 days).
+- The review's edge cases are handled and unit-tested (`crm/tests/test_datetime_resolver.py`, 8 tests):
+  "next Monday" is never today and never a week early (correct whether the weekday is still ahead
+  this week, already passed, or is today); DST-week and year-boundary math; "in N days/weeks". A bare
+  "at 2" or a period word ("morning") is flagged **ambiguous → ask AM/PM**, never silently booked.
+
+Files: `crm/utils/tzfmt.py` (new), `crm/services/datetime_resolver.py` (new),
+`crm/tests/test_datetime_resolver.py` (new), `crm/tasks.py`, `crm/services/scheduler.py`,
+`voice/tools.py`. No migration. Deferred: the calendar-sync reconciliation job (needs an upper time
+bound + skipping non-Google tenants).
+
+---
+
 ## 2026-07-13 — Phase 1B slice 1: scheduling accuracy (timezone unification, confirmation gate, constraint memory)
 
 The first slice of "Conversation Intelligence & Scheduling Accuracy," verified against the code and

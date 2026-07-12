@@ -105,16 +105,12 @@ def notify_booking_task(appointment_id: int, kind: str, email_kind: str | None =
         except Exception:
             logger.exception("Google Calendar push failed for appointment %s", appointment.id)
 
-    # Format the time in the APPOINTMENT's timezone (not server UTC).
+    # Booking time in the business zone, plus the caller's local time when they're out of zone
+    # (their confirmed tz is on the lead) — so the message matches what they agreed to on the call.
     when = ""
     if appointment.start_time:
-        try:
-            from zoneinfo import ZoneInfo
-
-            local = appointment.start_time.astimezone(ZoneInfo(appointment.timezone or "America/New_York"))
-        except Exception:
-            local = appointment.start_time
-        when = local.strftime("%A %b %d, %I:%M %p").replace(" 0", " ")
+        from crm.utils.tzfmt import format_when
+        when = format_when(appointment.start_time, appointment.timezone, getattr(lead, "timezone", ""))
 
     ctx = {
         "first_name": lead.first_name,

@@ -151,12 +151,8 @@ def _send_30min_reminders(now):
         # Idempotency: one 30m reminder per appointment, ever.
         if Message.objects.filter(appointment=appt, kind=Message.Kind.REMINDER_30M).exists():
             continue
-        try:
-            from zoneinfo import ZoneInfo
-            local = appt.start_time.astimezone(ZoneInfo(appt.timezone or "America/New_York"))
-            when = local.strftime("%I:%M %p").lstrip("0")
-        except Exception:
-            when = appt.start_time.strftime("%I:%M %p")
+        from crm.utils.tzfmt import format_when
+        when = format_when(appt.start_time, appt.timezone, getattr(appt.lead, "timezone", ""), with_date=False)
         ctx = {
             "first_name": appt.lead.first_name,
             "event_type": appt.get_event_type_display(),
@@ -189,12 +185,8 @@ def _send_24h_reminders(now):
         # Idempotency: one 24h reminder per appointment, ever.
         if Message.objects.filter(appointment=appt, kind=Message.Kind.REMINDER_24H).exists():
             continue
-        try:
-            from zoneinfo import ZoneInfo
-            local = appt.start_time.astimezone(ZoneInfo(appt.timezone or "America/New_York"))
-            when = local.strftime("%A %b %d at %I:%M %p").replace(" 0", " ")
-        except Exception:
-            when = appt.start_time.strftime("%A %b %d at %I:%M %p")
+        from crm.utils.tzfmt import format_when
+        when = format_when(appt.start_time, appt.timezone, getattr(appt.lead, "timezone", ""))
         ctx = {
             "first_name": appt.lead.first_name,
             "event_type": appt.get_event_type_display(),
@@ -204,7 +196,7 @@ def _send_24h_reminders(now):
             "meet_link": appt.meet_link or "",
         }
         # In a real app we might have a separate email template, but for now we reuse.
-        send_email_task(appt.lead_id, "reminder_30m", ctx, appt.id) 
+        send_email_task(appt.lead_id, "reminder_30m", ctx, appt.id)
         send_sms_task(appt.lead_id, Message.Kind.REMINDER_24H, ctx, appt.id)
         sent += 1
     if sent:

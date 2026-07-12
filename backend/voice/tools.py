@@ -93,6 +93,20 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "resolve_datetime",
+            "description": "Turn a spoken date/time phrase ('day after tomorrow at 2', 'next Monday "
+                           "morning') into a concrete date + time. Call this BEFORE check_availability "
+                           "whenever the caller uses a relative phrase instead of an exact date.",
+            "parameters": {
+                "type": "object",
+                "properties": {"expression": {"type": "string", "description": "The caller's date/time phrase."}},
+                "required": ["expression"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "set_caller_timezone",
             "description": "Record the caller's timezone once they tell you it. Only needed when the "
                            "caller is NOT in the business's timezone. Pass their zone or city, e.g. "
@@ -452,6 +466,16 @@ def _set_caller_timezone(session, timezone_or_city="", **_):
     session.tz_confirmed = True
     from voice import state as _state
     _state.save(session)
+    # Persist onto the lead so the OFF-CALL messaging layer (confirmation SMS/email + reminders)
+    # can show the caller's local time next to the business time — otherwise the confirmation we
+    # just did on the call is undone by a business-tz-only message.
+    lead = get_lead(session)
+    if lead and getattr(lead, "timezone", "") != iana:
+        try:
+            lead.timezone = iana
+            lead.save(update_fields=["timezone", "updated_at"])
+        except Exception:
+            pass
     biz = _business_tz(_session_tenant(session))
     return (f"Timezone confirmed: {_tz_label(iana)}. Read the time back in BOTH {_tz_label(biz)} "
             f"(the calendar's zone) and their {_tz_label(iana)} time, then book.")
@@ -490,6 +514,28 @@ def _note_scheduling_constraint(session, exclude_weekday="", allow_weekday="",
     from voice import state as _state
     _state.save(session)
     return "Noted: " + ", ".join(changed) + ". From now on I'll only offer times that fit."
+
+
+def _resolve_datetime(session, expression="", **_):
+    """Turn a spoken date/time phrase into a concrete date (+ time) in the business zone, resolved
+    in code rather than by the model's arithmetic. Call before check_availability for any relative
+    phrase ('day after tomorrow', 'next Monday morning')."""
+    from datetime import datetime as _dt
+
+    from crm.services import datetime_resolver
+    tz = _business_tz(_session_tenant(session))
+    r = datetime_resolver.resolve_datetime(expression, tz=tz)
+    if not r["date"]:
+        return r["note"]
+    out = f"'{expression}' is {r['weekday']} {r['date']}"
+    if r["time_basis"] == "explicit":
+        t12 = _dt.strptime(r["time"], "%H:%M").strftime("%I:%M %p").lstrip("0")
+        out += f" at {t12} {_tz_label(tz)} time. Now check_availability for that date + time."
+    elif r["time_basis"] == "ambiguous":
+        out += ". The time isn't clear — ASK whether they mean AM or PM before checking."
+    else:
+        out += ". No specific time yet — ASK what time works, then check_availability."
+    return out
 
 
 def _send_notification(session, summary="", **_):
@@ -573,6 +619,7 @@ def perform_transfer(session) -> bool:
 
 
 _HANDLERS = {
+    "resolve_datetime": _resolve_datetime,
     "check_availability": _check_availability,
     "book_appointment": _book_appointment,
     "reschedule_appointment": _reschedule_appointment,
