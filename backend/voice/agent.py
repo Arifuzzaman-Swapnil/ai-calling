@@ -162,7 +162,7 @@ def _script_context(script: dict | None) -> str:
         lines.extend(f"  - {q}" for q in questions)
     objections = (script.get("objections") or [])[:6]
     if objections:
-        lines.append("- If the caller pushes back, respond to the point (still NO legal/tax/financial advice):")
+        lines.append("- OBJECTION HANDLING for THIS lead — run each through the reply shape (acknowledge, reflect, one safe next step); these ADD to the baseline playbook. Still NO legal/tax/financial advice, no prices or numbers:")
         for o in objections:
             if isinstance(o, dict):
                 lines.append(f"  - If they say \"{o.get('trigger', '')}\": {o.get('response', '')}")

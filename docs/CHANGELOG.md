@@ -4,6 +4,59 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Live sales-response framework (grounded, non-pushy, feel-special)
+
+Gives the agent a consistent turn-level "next best move" so replies feel human and land on one
+clear step — **without** a per-turn LLM round-trip (zero added latency). Designed then adversarially
+reviewed before building; the review's six blocking must-fixes are folded in (it flagged a DNC
+conflict, a leaky grounding litmus, over-long exemplars, an over-rigid rule, and two
+compliance issues — all fixed below).
+
+### The reply shape (prompt copy)
+- **"How every reply is built"** — when *advancing* the conversation, blend three beats into 1-2
+  short sentences (**under ~30 words, one question, then stop**): react to what they actually said →
+  reflect it back → land on one **safe** next step (consultation, callback, or a single qualifier;
+  any specific time still goes through `check_availability`).
+- **Only when advancing.** Simple confirmations ("yes, that's my email") and direct factual answers
+  are explicitly exempt from the mandatory next-step, so the agent doesn't sound like it's always
+  closing (must-fix: over-rigid "4 beats every turn").
+- **Disengagement carve-out** (must-fix: DNC conflict). On "stop", "not interested", or a second
+  "no", it drops the ask entirely — acknowledge, log via `send_notification`, end the pitch. No
+  rebuttal, no probe. Reconciled with the existing "Do not argue" DNC rule.
+
+### Grounding — insights can't become hallucinated facts
+- The optional "insight" beat is quarantined to **process/opinion only** and enforced by an **INSIGHT
+  LITMUS** that rejects not just numbers/prices/dates/"guarantee" but also **market predictions**
+  ("the market's turning") and **outcome promises** ("you'll…", "definitely", "I promise") —
+  the leak the review caught in the first draft. Folded into the existing approved-facts block.
+
+### Objection playbook (always-on baseline)
+- New "Objection handling" section: ten common objections → short reframes, **every one trimmed
+  under 30 words** and run through the same react/reflect/one-step shape. Never quotes a price,
+  predicts the market, or promises a result.
+- **Compliance fixes:** the feel-special example no longer uses a school district (fair-housing
+  steering) — it uses a neutral must-have; **"already have an agent"** now *backs off* when
+  representation sounds exclusive instead of soliciting (NAR Art. 16); "not interested" is capped
+  at **one** soft probe.
+
+### Feel-special + name discipline
+- Weave back **one** concrete detail the caller actually gave (pulled only from context / history /
+  live transcript — never invented; prior-call summary details are **confirmed, not asserted**).
+- **NAME GUARDRAIL:** first name only at the greeting/identify and the close — never bolted onto a
+  reaction ("Great question, John!"). The inbound greet-by-name is annotated as the one sanctioned use.
+
+### Per-lead objections lifted live
+- `voice/agent.py` `_script_context` — the pre-call script's per-lead objections now carry a strong
+  header telling the model to run them through the reply shape (they *add* to the baseline playbook).
+- `voice/script.py` — the generated `objections` spec + `_SYS` now require acknowledge → reflect →
+  one safe next step, no price/number/date/guarantee, so a per-lead objection matches the baseline tone.
+
+Delivered as **prompt copy + two small string edits** — no schema, model, or migration change, and
+no extra latency. Files: `knowledge/agent_prompt_realestate.md`, `voice/agent.py`, `voice/script.py`.
+Try it live in **Test agent** (in-browser) before a real call.
+
+---
+
 ## 2026-07-13 — Phase 1B slice 2: finish the scheduling loop (both-zone confirmations + resolve_datetime)
 
 Closes the two items deferred from slice 1, folding in the review's must-fixes.
