@@ -93,6 +93,38 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "set_caller_timezone",
+            "description": "Record the caller's timezone once they tell you it. Only needed when the "
+                           "caller is NOT in the business's timezone. Pass their zone or city, e.g. "
+                           "'Pacific', 'London', 'Chicago'. Call this before booking an out-of-zone caller.",
+            "parameters": {
+                "type": "object",
+                "properties": {"timezone_or_city": {"type": "string", "description": "The caller's timezone or city."}},
+                "required": ["timezone_or_city"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "note_scheduling_constraint",
+            "description": "Remember a caller's scheduling preference so every time you offer fits it. "
+                           "Use when they rule a day out ('not Mondays'), restrict to a period of day "
+                           "('mornings only'), set an earliest date, or LIFT a prior exclusion.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "exclude_weekday": {"type": "string", "description": "A weekday to rule out, e.g. 'Monday'."},
+                    "allow_weekday": {"type": "string", "description": "A previously-excluded weekday to allow again."},
+                    "earliest_date": {"type": "string", "description": "Don't offer before this date (YYYY-MM-DD)."},
+                    "time_of_day": {"type": "string", "description": "'morning', 'afternoon', 'evening', or 'any'."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "send_notification",
             "description": "Save a summary/recap of the call for the team. Call once near the end.",
             "parameters": {
@@ -152,10 +184,14 @@ def get_lead(session) -> Lead | None:
             qs = qs.filter(tenant=tenant)
         lead = qs.order_by("-created_at").first()
         if not lead:
+            from crm.utils.validate import infer_timezone
             lead = Lead.objects.create(
                 tenant=tenant, phone=e164,
                 lead_source="test" if getattr(session, "is_test", False) else "manual",
                 voice_consent=True,
+                # Best-effort caller tz from the area code, like the web-intake path — otherwise an
+                # inbound lead's tz is blank and silently treated as Eastern (worst for out-of-zone callers).
+                timezone=infer_timezone(e164) or "",
             )
     if getattr(lead, "is_deleted", False):
         lead.restore()
@@ -171,8 +207,80 @@ def get_lead(session) -> Lead | None:
 
 # ─────────────────────────── handlers ───────────────────────────
 
+def _business_tz(tenant) -> str:
+    """The office/operating timezone — authoritative for working hours AND for what every offered
+    slot MEANS. All times we offer and book are in THIS zone. (Interpreting the chosen time in the
+    lead's area-code-inferred tz previously caused an offered-in-Eastern / booked-in-caller-tz
+    wrong-instant bug when the two zones differed.)"""
+    from django.conf import settings
+
+    from voice import tenancy
+    cfg = tenancy.config_for(tenant)
+    return (cfg.timezone if cfg and getattr(cfg, "timezone", "") else settings.TIME_ZONE) or "America/New_York"
+
+
 def _tz_event(lead):
-    return (lead.timezone or "America/New_York"), _event_type_for_lead(lead)
+    # BUSINESS tz (not the lead's) — the same zone get_slots used to OFFER the slot, so what we
+    # book is the exact instant we offered. The caller's own tz is captured separately (confirmed_tz).
+    return _business_tz(getattr(lead, "tenant", None)), _event_type_for_lead(lead)
+
+
+_TZ_LABELS = {
+    "America/New_York": "Eastern", "America/Chicago": "Central", "America/Denver": "Mountain",
+    "America/Los_Angeles": "Pacific", "America/Phoenix": "Arizona",
+    "America/Anchorage": "Alaska", "Pacific/Honolulu": "Hawaii",
+}
+# Spoken zone/city → IANA name, so the agent can confirm "what timezone are you in?" naturally.
+_TZ_ALIASES = {
+    "eastern": "America/New_York", "et": "America/New_York", "est": "America/New_York",
+    "edt": "America/New_York", "new york": "America/New_York", "nyc": "America/New_York",
+    "central": "America/Chicago", "ct": "America/Chicago", "cst": "America/Chicago",
+    "chicago": "America/Chicago", "texas": "America/Chicago", "dallas": "America/Chicago",
+    "mountain": "America/Denver", "mt": "America/Denver", "denver": "America/Denver",
+    "pacific": "America/Los_Angeles", "pt": "America/Los_Angeles", "pst": "America/Los_Angeles",
+    "california": "America/Los_Angeles", "los angeles": "America/Los_Angeles", "la": "America/Los_Angeles",
+    "seattle": "America/Los_Angeles", "arizona": "America/Phoenix", "phoenix": "America/Phoenix",
+    "alaska": "America/Anchorage", "hawaii": "Pacific/Honolulu",
+}
+
+
+def _tz_label(tz: str) -> str:
+    return _TZ_LABELS.get(tz, (tz or "").split("/")[-1].replace("_", " ") or "local")
+
+
+def _to_iana(spoken: str) -> str:
+    """Map a caller's spoken zone/city to an IANA name; '' if unrecognized."""
+    s = (spoken or "").strip().lower()
+    if s in _TZ_ALIASES:
+        return _TZ_ALIASES[s]
+    try:
+        from zoneinfo import ZoneInfo as _ZI
+        _ZI(spoken)               # already a valid IANA name?
+        return spoken
+    except Exception:
+        return ""
+
+
+def _caller_local(dt, session) -> str:
+    """A ' (…their-local-time…)' suffix when the caller's tz is confirmed, else ''."""
+    ctz = getattr(session, "confirmed_tz", "")
+    if not ctz:
+        return ""
+    try:
+        local = dt.astimezone(ZoneInfo(ctz)).strftime("%I:%M %p").lstrip("0")
+        return f" ({local} {_tz_label(ctz)} your time)"
+    except Exception:
+        return ""
+
+
+_PERIOD_WINDOWS = {"morning": (0, 12), "afternoon": (12, 17), "evening": (17, 23)}
+
+
+def _session_constraints(session):
+    """(exclude_weekdays set | None, time_window tuple | None) from the caller's stated preferences."""
+    ex = [int(d) for d in (getattr(session, "excluded_weekdays", []) or []) if isinstance(d, int) or str(d).isdigit()]
+    tw = _PERIOD_WINDOWS.get((getattr(session, "time_of_day", "") or "").lower())
+    return (set(ex) if ex else None), tw
 
 
 def _check_availability(session, date="", time="", **_):
@@ -186,13 +294,21 @@ def _check_availability(session, date="", time="", **_):
     hm = _norm_time(time or "")
     now = djtz.now()
 
+    ex_wd, tw = _session_constraints(session)
+
     def _two_nearest(on_date=None):
-        """The 2 closest openings — same day first if a date is given, else the soonest overall."""
+        """The 2 closest openings — same day first if a date is given, else the soonest overall,
+        honoring the caller's stated constraints (excluded weekdays / time of day). Falls back to
+        UNCONSTRAINED if the constraints leave nothing, so we never say 'nothing available' wrongly."""
         if on_date:
             day = _day_slots(event_type, tz, on_date, tenant=tenant)
             if day:
                 return day[:2]
-        return scheduling.get_slots(event_type, tz, now, now + timedelta(days=10), limit=2, tenant=tenant)
+        slots = scheduling.get_slots(event_type, tz, now, now + timedelta(days=10), limit=2,
+                                     tenant=tenant, exclude_weekdays=ex_wd, time_window=tw)
+        if not slots and (ex_wd or tw):
+            slots = scheduling.get_slots(event_type, tz, now, now + timedelta(days=10), limit=2, tenant=tenant)
+        return slots
 
     def _offer(slots):
         return " or ".join(f"{s.strftime('%A %b %d')} at {_fmt_time(s)}" for s in slots)
@@ -225,10 +341,20 @@ def _spoken(slots):
 
 def _book_appointment(session, date="", time="", name="", email="", summary="", **_):
     is_test = getattr(session, "is_test", False)
-    start = _compose_start_iso({"date": date, "time": time})
     lead = get_lead(session)
     if not lead:
         return "I need the customer's phone number before booking."
+    # Timezone gate — ONLY when the caller is demonstrably in a different zone than the business
+    # (area-code tz differs). Local callers (blank/same-zone) never hit it, so booking completion is
+    # never reduced for the common case. Test sessions bypass.
+    biz_tz = _business_tz(getattr(lead, "tenant", None))
+    caller_tz = (getattr(lead, "timezone", "") or "").strip()
+    out_of_zone = bool(caller_tz) and caller_tz != biz_tz
+    if not is_test and out_of_zone and not getattr(session, "tz_confirmed", False):
+        return (f"Do NOT book yet — the caller's number suggests {_tz_label(caller_tz)} time but the "
+                f"calendar runs on {_tz_label(biz_tz)} time. Say the time in {_tz_label(biz_tz)} time, "
+                f"ask which timezone they're in, then call set_caller_timezone. Only book after that.")
+    start = _compose_start_iso({"date": date, "time": time})
     if not start:
         return "I need both a date and a time to book."
 
@@ -253,10 +379,14 @@ def _book_appointment(session, date="", time="", name="", email="", summary="", 
         return "The booking didn't go through. Offer to try another time."
 
     session.appointment_id = appt.id
-    when = appt.start_time.astimezone(ZoneInfo(tz)).strftime("%A %b %d at %I:%M %p")
+    when = appt.start_time.astimezone(ZoneInfo(tz)).strftime("%A %b %d at %I:%M %p") + f" {_tz_label(tz)}"
     if is_test:
-        return f"BOOKED for {when} (test appointment saved; no real text/email is sent in test mode)."
-    return f"BOOKED for {when}. Tell the customer it's confirmed and they'll get a text and email."
+        return f"RESERVED for {when} (test appointment saved; no real text/email is sent in test mode)."
+    # RESERVED, not "booked/confirmed": the Google Calendar invite + Meet link are created off-call
+    # (a moment later), so the agent must not claim the invite/Meet already exists.
+    return (f"RESERVED for {when}{_caller_local(appt.start_time, session)}. Tell them they're all set "
+            f"and a calendar invite plus a text and email confirmation are on the way. Do NOT say the "
+            f"Google invite or Meet link exists yet.")
 
 
 def _reschedule_appointment(session, date="", time="", **_):
@@ -274,7 +404,7 @@ def _reschedule_appointment(session, date="", time="", **_):
     if not start:
         return "I need the new date and time to reschedule."
 
-    tz = appt.timezone or (lead.timezone or "America/New_York")
+    tz = appt.timezone or _business_tz(getattr(lead, "tenant", None))
     try:
         scheduling.reschedule_booking(appt, start, tz)
     except scheduling.BookingError:
@@ -310,6 +440,56 @@ def _confirm_booking(session, **_):
 
     notify_booking(appt, kind="confirmation")
     return "Confirmation sent by text and email."
+
+
+def _set_caller_timezone(session, timezone_or_city="", **_):
+    """Record the caller's timezone (satisfies the booking gate for out-of-zone callers)."""
+    iana = _to_iana(timezone_or_city)
+    if not iana:
+        return (f"I didn't recognize '{timezone_or_city}'. Ask for a US timezone or major city "
+                f"(Eastern, Central, Mountain, Pacific, Arizona, Alaska, or Hawaii).")
+    session.confirmed_tz = iana
+    session.tz_confirmed = True
+    from voice import state as _state
+    _state.save(session)
+    biz = _business_tz(_session_tenant(session))
+    return (f"Timezone confirmed: {_tz_label(iana)}. Read the time back in BOTH {_tz_label(biz)} "
+            f"(the calendar's zone) and their {_tz_label(iana)} time, then book.")
+
+
+_WEEKDAY_NUM = {"monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+                "friday": 4, "saturday": 5, "sunday": 6}
+
+
+def _note_scheduling_constraint(session, exclude_weekday="", allow_weekday="",
+                                earliest_date="", time_of_day="", **_):
+    """Persist a caller's scheduling preference so every offered slot fits it (and lift it on change)."""
+    changed = []
+    ex = list(getattr(session, "excluded_weekdays", []) or [])
+    wd = _WEEKDAY_NUM.get((exclude_weekday or "").strip().lower())
+    if wd is not None and wd not in ex:
+        ex.append(wd)
+        changed.append(f"no {exclude_weekday.strip().title()}s")
+    aw = _WEEKDAY_NUM.get((allow_weekday or "").strip().lower())
+    if aw is not None and aw in ex:
+        ex = [d for d in ex if d != aw]
+        changed.append(f"{allow_weekday.strip().title()} is okay again")
+    session.excluded_weekdays = ex
+    if earliest_date.strip():
+        session.earliest_date = earliest_date.strip()
+        changed.append(f"not before {earliest_date.strip()}")
+    tod = (time_of_day or "").strip().lower()
+    if tod in _PERIOD_WINDOWS:
+        session.time_of_day = tod
+        changed.append(f"{tod} only")
+    elif tod in ("any", "anytime", "none"):
+        session.time_of_day = ""
+        changed.append("any time of day")
+    if not changed:
+        return "No new constraint understood — ask them to clarify their scheduling preference."
+    from voice import state as _state
+    _state.save(session)
+    return "Noted: " + ", ".join(changed) + ". From now on I'll only offer times that fit."
 
 
 def _send_notification(session, summary="", **_):
@@ -397,6 +577,8 @@ _HANDLERS = {
     "book_appointment": _book_appointment,
     "reschedule_appointment": _reschedule_appointment,
     "confirm_booking": _confirm_booking,
+    "set_caller_timezone": _set_caller_timezone,
+    "note_scheduling_constraint": _note_scheduling_constraint,
     "send_notification": _send_notification,
     "lookup_info": _lookup_info,
     "transfer_to_agent": _transfer_to_agent,

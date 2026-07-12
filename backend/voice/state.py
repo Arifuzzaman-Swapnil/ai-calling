@@ -12,7 +12,7 @@ write-back for Redis). `pop()` finalizes and removes it.
 """
 import json
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 
 from django.conf import settings
 
@@ -35,6 +35,12 @@ class Session:
     is_test: bool = False   # browser "Test your agent" — sandbox (no real Appointment/CallLog writes)
     pending_transfer: bool = False  # transfer_to_agent armed; transport redirects after the handoff line
     transferred: bool = False       # a live-agent handoff actually fired → disposition TRANSFERRED
+    # ── Phase 1B: in-call scheduling / timezone state (JSON-safe; defaults keep old blobs loadable) ──
+    tz_confirmed: bool = False       # caller's timezone confirmed out loud → the booking gate is satisfied
+    confirmed_tz: str = ""           # caller's IANA zone (for reading the time back in their local time)
+    excluded_weekdays: list = field(default_factory=list)  # Mon=0..Sun=6 the caller has ruled out
+    earliest_date: str = ""          # ISO floor, e.g. "not until next week"
+    time_of_day: str = ""            # 'morning' | 'afternoon' | 'evening' | ''
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))
@@ -44,7 +50,10 @@ class Session:
         data = json.loads(raw)
         # JSON turns transcript tuples into lists — normalize back to tuples.
         data["transcript"] = [tuple(t) for t in data.get("transcript", [])]
-        return cls(**data)
+        # Forward/backward-compat: ignore any unknown keys (e.g. a blob written by a different
+        # deploy) so a rolling deploy can't crash session-load mid-call with an unexpected kwarg.
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in known})
 
 
 # ─────────────────────── backend selection ───────────────────────

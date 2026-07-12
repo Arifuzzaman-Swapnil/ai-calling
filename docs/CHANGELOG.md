@@ -4,6 +4,54 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Phase 1B slice 1: scheduling accuracy (timezone unification, confirmation gate, constraint memory)
+
+The first slice of "Conversation Intelligence & Scheduling Accuracy," verified against the code and
+adversarially reviewed before building (the review caught a hard-gate that would have tanked booking
+completion — fixed below). Fixes a real correctness bug and adds in-call scheduling memory.
+
+### The correctness bug (highest value)
+- **Unified the booking timezone to the BUSINESS zone.** The agent *offered* slots in the business
+  timezone but *booked* them in the lead's area-code-inferred zone — when they differed, "Tuesday
+  9 AM" was written as a **different UTC instant**. Now the whole offer → check → book → reschedule
+  chain uses the one business tz (`_tz_event` → `_business_tz`), and the prompt's mislabeled
+  "caller timezone" is corrected to "BUSINESS timezone".
+  Files: `voice/tools.py`, `voice/agent.py` (also added the missing `tenant=` to `_next_slots_line`
+  — it could leak another tenant's calendar into the offered slots).
+
+### Timezone confirmation (out-of-zone callers only)
+- New **`set_caller_timezone`** tool + `Session.tz_confirmed/confirmed_tz`. `book_appointment` refuses
+  to write **only when the caller is demonstrably in a different zone** than the business (area-code
+  tz differs) and hasn't confirmed — local/inbound callers pass straight through, so booking
+  completion is never reduced. Zone labels are derived from the tenant's tz (no hardcoded "Eastern").
+  Times are read back in both zones. Prompt gains step 5b + timezone rules.
+- Inbound-created leads now get a best-effort tz (`infer_timezone`) instead of silently defaulting.
+
+### Scheduling-constraint memory ("I don't want Monday" now sticks)
+- New **`note_scheduling_constraint`** tool persists `excluded_weekdays` / `time_of_day` /
+  `earliest_date` on the Session (and lifts a constraint when the caller changes their mind).
+- `scheduling.get_slots` gained optional `exclude_weekdays` / `time_window`; the voice layer feeds
+  the caller's constraints into every offer, with an **unconstrained fallback** so we never say
+  "nothing available" merely because of a constraint.
+
+### Booking honesty
+- The agent now says a slot is **RESERVED** (not "booked/confirmed") — the Google Calendar invite +
+  Meet link are created off-call a moment later, so it must not claim they already exist.
+
+### Safety
+- `Session.from_json` now ignores unknown keys (rolling-deploy forward-compat).
+
+### Deferred to the next slice (per the review)
+- `resolve_datetime` backend tool (relative-date edge cases: "next Monday" when today is Monday, DST,
+  year boundary — needs unit tests); calendar-sync reconciliation job (needs an upper time bound +
+  skip tenants without Google); rendering both timezones in the SMS/email confirmation + reminders.
+
+Files: `voice/tools.py`, `voice/state.py`, `voice/agent.py`, `crm/services/scheduling.py`,
+`knowledge/agent_prompt_realestate.md`. No migration. Unit + integration tested (constraint capture,
+weekday exclusion, gate blocks out-of-zone only, agent offers a fitting slot).
+
+---
+
 ## 2026-07-13 — Lead bin & audit, screenshot/text knowledge, voice thinking-filler
 
 Three feature sets, each designed and adversarially reviewed before implementation.

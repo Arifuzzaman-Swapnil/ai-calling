@@ -103,17 +103,22 @@ def _overlaps(s: datetime, e: datetime, intervals: list[tuple[datetime, datetime
 
 
 def get_slots(event_type: str, tz: str, start_dt: datetime, end_dt: datetime,
-              limit: int = 3, tenant=None) -> list[datetime]:
+              limit: int = 3, tenant=None, exclude_weekdays=None, time_window=None) -> list[datetime]:
     """
-    Return up to `limit` free start datetimes (tz-aware, in the lead's tz) between
+    Return up to `limit` free start datetimes (tz-aware, in the business tz) between
     start_dt and end_dt, respecting working hours, a lead-time buffer, existing
     bookings, and day-off (TimeOff) blocks. Tenant-scoped when given (Part P).
+
+    Optional in-call constraints (Phase 1B): `exclude_weekdays` = set of Mon=0..Sun=6 to skip
+    (e.g. the caller can't do Mondays); `time_window` = (open_hour, close_hour) to narrow to a
+    period of the day (morning/afternoon/evening). Both default to no constraint.
     """
     cfg = _cfg()
     zone = _resolve_tz(tz)
     dur = duration_minutes(event_type)
     step = cfg.get("SLOT_STEP_MINUTES", dur)
     buffer_min = cfg.get("LEAD_TIME_BUFFER_MINUTES", 120)
+    exclude = set(exclude_weekdays or ())
 
     earliest = max(start_dt, dj_tz.now() + timedelta(minutes=buffer_min))
     booked = _busy_intervals(start_dt, end_dt, tenant=tenant)
@@ -123,9 +128,16 @@ def get_slots(event_type: str, tz: str, start_dt: datetime, end_dt: datetime,
     end_local = end_dt.astimezone(zone)
 
     while day <= end_local and len(slots) < limit:
+        if exclude and day.weekday() in exclude:  # caller ruled this weekday out
+            day += timedelta(days=1)
+            continue
         window = _working_window(day)
         if window:
             open_dt, close_dt = window
+            if time_window:  # narrow to a period of the day; if it falls outside hours, 0 slots that day
+                lo, hi = time_window
+                open_dt = open_dt.replace(hour=max(open_dt.hour, lo), minute=0)
+                close_dt = close_dt.replace(hour=min(close_dt.hour, hi), minute=0)
             cursor = open_dt
             while cursor + timedelta(minutes=dur) <= close_dt and len(slots) < limit:
                 cursor_utc = cursor.astimezone(ZoneInfo("UTC"))

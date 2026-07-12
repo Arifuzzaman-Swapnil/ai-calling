@@ -113,7 +113,8 @@ def _next_slots_line(lead, tenant, tz) -> str:
 
         event_type = _event_type_for_lead(lead)
         now = djtz.now()
-        slots = scheduling.get_slots(event_type, tz, now, now + timedelta(days=14), limit=3)
+        # tenant= is required — without it the offered openings can leak another tenant's calendar.
+        slots = scheduling.get_slots(event_type, tz, now, now + timedelta(days=14), limit=3, tenant=tenant)
         if slots:
             pretty = ", ".join(s.strftime("%a %b %d at %I:%M %p").replace(" 0", " ") for s in slots)
             return f"- The next real openings are: {pretty}. Offer these (or call check_availability for more)."
@@ -133,7 +134,8 @@ def _date_context(lead, tenant) -> str:
         rows.append(f"  - {d.strftime('%A %Y-%m-%d')}{tag}")  # e.g. "Thursday 2026-06-25"
     calendar = "\n".join(rows)
     return (
-        f"## Date & time reference — caller timezone: {tz}\n"
+        f"## Date & time reference — BUSINESS timezone (every time you offer or book is in THIS "
+        f"zone; always say the zone out loud, e.g. \"2 PM Eastern\"): {tz}\n"
         f"- Right now it is {now.strftime('%A, %B %d, %Y, %I:%M %p')} ({tz}).\n"
         f"- Use ONLY these exact weekday↔date pairs. NEVER work out a day of the week yourself:\n"
         f"{calendar}\n"
