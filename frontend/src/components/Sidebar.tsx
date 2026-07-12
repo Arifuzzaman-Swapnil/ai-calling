@@ -5,6 +5,7 @@ import {
   LayoutDashboard,
   Mic,
   PhoneCall,
+  ScrollText,
   Settings,
   ShieldCheck,
   Users,
@@ -28,6 +29,7 @@ const NAV: NavItem[] = [
   { to: "/appointments", label: "Appointments", icon: CalendarCheck },
   { to: "/calendar", label: "Calendar", icon: CalendarDays },
   { to: "/test-agent", label: "Test agent", icon: Mic },
+  { to: "/logs", label: "Logs", icon: ScrollText },
   { to: "/settings", label: "Settings", icon: Settings },
 ];
 

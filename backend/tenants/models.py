@@ -79,7 +79,7 @@ class TenantConfig(models.Model):
     tenant = models.OneToOneField(Tenant, on_delete=models.CASCADE, related_name="config")
 
     # Agent
-    agent_name = models.CharField(max_length=120, default="Hailey")
+    agent_name = models.CharField(max_length=120, default="Alex")
     business_name = models.CharField(max_length=160, blank=True)
     agent_prompt = models.TextField(blank=True)
     welcome_greeting = models.CharField(max_length=500, blank=True)
@@ -132,6 +132,10 @@ class TenantConfig(models.Model):
     # Knowledge base
     kb_website_url = models.URLField(blank=True)
     kb_last_ingested = models.DateTimeField(null=True, blank=True)
+    # Manually-entered / onboarding-captured business facts (services, service area, hours, FAQ).
+    # Ingested as TOP-priority approved knowledge so the agent is informed from day one, even with
+    # no website or uploaded docs. Editable in Settings; re-ingested on save/rebuild.
+    business_facts = models.TextField(blank=True, default="")
 
     # Google OAuth app credentials (per-tenant; falls back to settings.GOOGLE_OAUTH env).
     # The tenant pastes their own Google Cloud OAuth client here from the Settings page.
@@ -285,6 +289,39 @@ class AuditLog(models.Model):
 
     def __str__(self):
         return f"{self.action} by {self.actor_id} @ {self.created_at:%Y-%m-%d %H:%M}"
+
+
+class SystemLog(models.Model):
+    """Persisted application log records (WARNING+ by default) captured from Python logging
+    via tenants.log_handler.DBLogHandler, so operators can see errors/warnings in-app.
+    Tenant is best-effort: request-scoped logs carry the request's tenant; background/relay
+    logs have tenant=None (visible only to platform admins)."""
+
+    class Level(models.TextChoices):
+        DEBUG = "DEBUG", "Debug"
+        INFO = "INFO", "Info"
+        WARNING = "WARNING", "Warning"
+        ERROR = "ERROR", "Error"
+        CRITICAL = "CRITICAL", "Critical"
+
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="system_logs"
+    )
+    level = models.CharField(max_length=10, choices=Level.choices, db_index=True)
+    logger_name = models.CharField(max_length=120, blank=True)
+    message = models.TextField()
+    traceback = models.TextField(blank=True)
+    module = models.CharField(max_length=120, blank=True)
+    func = models.CharField(max_length=120, blank=True)
+    line = models.PositiveIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["level", "-created_at"])]
+
+    def __str__(self):
+        return f"[{self.level}] {self.logger_name}: {self.message[:60]}"
 
 
 class PlatformSetting(models.Model):

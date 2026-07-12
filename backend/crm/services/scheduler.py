@@ -94,14 +94,27 @@ def _no_answer_followup(lead):
 
 def _run_due_retries(now):
     """Re-dial leads whose retry window has arrived."""
+    from django.db import transaction
     from crm.models import Lead
     from crm.services.retell import trigger_outbound_call
 
-    due = Lead.objects.filter(next_retry_at__lte=now, is_dnc=False, voice_consent=True)
     dialed = 0
-    for lead in due[:10]:  # safety cap per tick
-        lead.next_retry_at = None
-        lead.save(update_fields=["next_retry_at", "updated_at"])
+    # Process one at a time to keep transactions very short and prevent deadlocks
+    # between multiple scheduler workers grabbing the same slice.
+    while True:
+        with transaction.atomic():
+            lead = Lead.objects.filter(
+                next_retry_at__lte=now, is_dnc=False, voice_consent=True
+            ).select_for_update(skip_locked=True).first()
+            
+            if not lead or dialed >= 10:  # safety cap per tick
+                break
+                
+            lead.next_retry_at = None
+            lead.save(update_fields=["next_retry_at", "updated_at"])
+            
+        # Execute dial outside the DB transaction to avoid blocking other workers
+        # during the API request.
         try:
             result = trigger_outbound_call(lead, call_type="follow-up")
             logger.info("scheduler: retry dial lead %s → %s", lead.id, result.get("reason"))
@@ -118,6 +131,7 @@ def _run_due_retries(now):
             dialed += 1
         except Exception:
             logger.exception("scheduler: retry dial failed for lead %s", lead.id)
+            
     return dialed
 
 

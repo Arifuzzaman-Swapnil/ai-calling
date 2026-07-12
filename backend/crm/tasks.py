@@ -66,9 +66,18 @@ def notify_booking(appointment, *, kind="confirmation", email_kind=None):
     """
     Fire the SMS + email for a booking event (confirmation / reschedule / cancel).
     Dispatches to a Celery task to avoid blocking the live voice path during the
-    Google Calendar API calls.
+    Google Calendar API calls. If Celery is disabled (eager), spawns a thread.
     """
-    notify_booking_task.delay(appointment.id, kind, email_kind)
+    from django.conf import settings
+    if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
+        import threading
+        threading.Thread(
+            target=notify_booking_task, 
+            args=(appointment.id, kind, email_kind),
+            daemon=True
+        ).start()
+    else:
+        notify_booking_task.delay(appointment.id, kind, email_kind)
 
 
 @shared_task

@@ -15,6 +15,19 @@ from voice import agent, state, tenancy, tools
 
 logger = logging.getLogger("voice.realtime")
 
+# ── temporary: mirror realtime diagnostics to a file (SQLite log contention drops DB logs) ──
+try:
+    import os as _os
+    if not any(isinstance(h, logging.FileHandler) for h in logger.handlers):
+        _dbg = logging.FileHandler(_os.path.join(settings.BASE_DIR, "realtime_debug.log"))
+        _dbg.setLevel(logging.WARNING)
+        _dbg.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logger.addHandler(_dbg)
+        logger.setLevel(logging.WARNING)
+        logger.propagate = True
+except Exception:
+    pass
+
 REALTIME_URL_TEMPLATE = "wss://api.openai.com/v1/realtime?model={model}"
 
 # The transfer redirect fires when Twilio confirms the handoff line finished PLAYING (a "mark"
@@ -53,6 +66,8 @@ async def handle_stream(ws: WebSocket):
     
     # We will build the transcript by collecting conversation.item.created events
     transcript_builder = []
+    # ── temporary audio-flow diagnostics (remove once realtime-over-Telnyx is confirmed) ──
+    stats = {"in": 0, "out": 0, "in_types": set(), "oai_types": set()}
 
     try:
         # 1. Wait for the initial connection message from Twilio/Telnyx
@@ -70,12 +85,28 @@ async def handle_stream(ws: WebSocket):
             return
             
         start_data = data.get("start", {})
-        stream_sid = start_data.get("streamSid")
-        custom_params = start_data.get("customParameters", {})
-        
+        # Telnyx uses snake_case (custom_parameters, call_control_id, stream_id); Twilio uses
+        # camelCase (customParameters, callSid, streamSid). Handle both or the lead/tenant context
+        # (and thus the whole per-tenant prompt) is silently lost on Telnyx calls.
+        stream_sid = start_data.get("streamSid") or start_data.get("stream_id") or data.get("stream_id")
+        custom_params = start_data.get("customParameters") or start_data.get("custom_parameters") or {}
+
         # Determine identifiers
-        call_sid = start_data.get("callSid", data.get("streamSid"))
-        
+        call_sid = (start_data.get("callSid") or start_data.get("call_control_id")
+                    or stream_sid or data.get("streamSid"))
+
+        media_format = start_data.get("mediaFormat") or start_data.get("media_format") or {}
+        logger.warning(
+            "REALTIME start: provider=%s streamSid=%r callSid=%r media_format=%s params=%s raw=%.700s",
+            custom_params.get("provider"), stream_sid, call_sid, media_format, dict(custom_params), json.dumps(data),
+        )
+        # Match OpenAI's audio codec to whatever the carrier actually negotiated: µ-law (PCMU, North
+        # America) vs a-law (PCMA, Bangladesh/Asia/EU). A mismatch = garbled audio both directions.
+        _enc = str(media_format.get("encoding") or "").upper()
+        oai_format = {"PCMU": {"type": "audio/pcmu"}, "PCMA": {"type": "audio/pcma"}}.get(_enc, {"type": "audio/pcmu"})
+        if _enc and _enc not in ("PCMU", "PCMA"):
+            logger.warning("REALTIME: stream codec %r isn't a G.711 variant OpenAI supports — audio will be garbled.", _enc)
+
         # 2. Init session
         session = state.get_or_create(
             call_sid,
@@ -92,40 +123,53 @@ async def handle_stream(ws: WebSocket):
         system_instructions = await asyncio.to_thread(agent.system_prompt, lead, tenant, script)
         
         api_key = tenancy.openai_key()
-        model = settings.VOICE.get("OPENAI_REALTIME_MODEL", "gpt-4o-realtime-preview-2024-10-01")
+        model = settings.VOICE.get("OPENAI_REALTIME_MODEL", "gpt-realtime-2.1")
+        voice = tenancy.realtime_voice(tenant)
         url = REALTIME_URL_TEMPLATE.format(model=model)
-        
-        # 3. Connect to OpenAI Realtime
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "OpenAI-Beta": "realtime=v1"
-        }
-        
+
+        # 3. Connect to OpenAI Realtime — GA /v1/realtime. The 2024 beta shape (OpenAI-Beta header
+        #    + flat session fields) was retired by OpenAI ("beta_api_shape_disabled"), so we use the
+        #    GA schema: no beta header, session.type=realtime, nested session.audio.*.
+        headers = {"Authorization": f"Bearer {api_key}"}
+
         async with websockets.connect(url, extra_headers=headers, ping_interval=None) as oai_ws:
             openai_ws = oai_ws
-            
-            # Fetch custom silence threshold
+
+            # Custom VAD silence threshold (tenant override), default 500ms.
             vad_silence_ms = 500
-            if hasattr(tenant, 'config') and hasattr(tenant.config, 'vad_silence_ms'):
+            if hasattr(tenant, 'config') and getattr(tenant.config, 'vad_silence_ms', None):
                 vad_silence_ms = tenant.config.vad_silence_ms
-            
-            # Send session configuration
+
+            # GA session config. Telephony audio is G.711 u-law = {"type":"audio/pcmu"}; audio-only
+            # output (GA can't do audio+text together); voice is per-tenant (Marin/Cedar recommended).
             session_update = {
                 "type": "session.update",
                 "session": {
-                    "modalities": ["audio", "text"],
+                    "type": "realtime",
+                    "output_modalities": ["audio"],
                     "instructions": system_instructions,
-                    "voice": "alloy",
-                    "input_audio_format": "g711_ulaw",
-                    "output_audio_format": "g711_ulaw",
-                    "turn_detection": {
-                        "type": "server_vad",
-                        "silence_duration_ms": vad_silence_ms
+                    "audio": {
+                        "input": {
+                            "format": oai_format,
+                            "turn_detection": {"type": "server_vad", "silence_duration_ms": vad_silence_ms},
+                            "transcription": {"model": "gpt-4o-mini-transcribe"},
+                        },
+                        "output": {
+                            "format": oai_format,
+                            "voice": voice,
+                        },
                     },
                     "tools": _build_tools_config(),
                 }
             }
             await oai_ws.send(json.dumps(session_update))
+
+            # Make the agent speak first so the caller immediately hears the (Marin) voice, and to
+            # exercise the OUTBOUND audio path for diagnostics.
+            await oai_ws.send(json.dumps({
+                "type": "response.create",
+                "response": {"instructions": "Greet the caller warmly in one short sentence, then ask how you can help."},
+            }))
 
             # ── deferred live-agent transfer ──
             # transfer_to_agent only ARMS session.pending_transfer; we redirect the call to the
@@ -177,18 +221,30 @@ async def handle_stream(ws: WebSocket):
                     while True:
                         msg_str = await ws.receive_text()
                         data = json.loads(msg_str)
-                        if data["event"] == "media":
-                            audio_chunk = {
-                                "type": "input_audio_buffer.append",
-                                "audio": data["media"]["payload"]
-                            }
-                            await oai_ws.send(json.dumps(audio_chunk))
-                        elif data["event"] == "mark":
+                        ev = data.get("event")
+                        stats["in_types"].add(ev)
+                        if ev == "media":
+                            payload = (data.get("media") or {}).get("payload")
+                            if payload:
+                                if stats["in"] == 0:
+                                    import base64 as _b64
+                                    try:
+                                        _dec = len(_b64.b64decode(payload))
+                                    except Exception:
+                                        _dec = -1
+                                    logger.warning("REALTIME first IN frame: b64_len=%s decoded_bytes=%s media_keys=%s",
+                                                   len(payload), _dec, list((data.get("media") or {}).keys()))
+                                stats["in"] += 1
+                                await oai_ws.send(json.dumps({
+                                    "type": "input_audio_buffer.append",
+                                    "audio": payload,
+                                }))
+                        elif ev == "mark":
                             # Twilio finished playing our handoff line → now redirect the call.
                             if data.get("mark", {}).get("name") == "handoff":
                                 await _do_transfer_once()
                                 break
-                        elif data["event"] == "stop":
+                        elif ev == "stop":
                             break
                 except WebSocketDisconnect:
                     pass
@@ -202,7 +258,14 @@ async def handle_stream(ws: WebSocket):
                         msg_str = await oai_ws.recv()
                         evt = json.loads(msg_str)
                         evt_type = evt.get("type")
-                        
+                        stats["oai_types"].add(evt_type)
+
+                        if evt_type == "error":
+                            # Surface API errors (e.g. a retired model / bad schema) instead of
+                            # failing silently into a dropped call — this is what caught today's outage.
+                            logger.error("OpenAI realtime error: %s", evt.get("error"))
+                            continue
+
                         if evt_type == "input_audio_buffer.speech_started":
                             # Caller started talking. Tell Twilio to clear its playback buffer
                             # so the AI stops talking immediately (barge-in).
@@ -211,8 +274,17 @@ async def handle_stream(ws: WebSocket):
                                 "streamSid": stream_sid
                             })
 
-                        elif evt_type == "response.audio.delta":
-                            # Send audio back to Twilio
+                        elif evt_type == "response.output_audio.delta":
+                            # Send audio back to Twilio/Telnyx
+                            if stats["out"] == 0:
+                                import base64 as _b64
+                                _d = evt.get("delta") or ""
+                                try:
+                                    _dec = len(_b64.b64decode(_d))
+                                except Exception:
+                                    _dec = -1
+                                logger.warning("REALTIME first OUT delta: b64_len=%s decoded_bytes=%s", len(_d), _dec)
+                            stats["out"] += 1
                             media_msg = {
                                 "event": "media",
                                 "streamSid": stream_sid,
@@ -225,7 +297,7 @@ async def handle_stream(ws: WebSocket):
                         elif evt_type == "conversation.item.input_audio_transcription.completed":
                             transcript_builder.append(("user", evt.get("transcript", "")))
                             
-                        elif evt_type == "response.audio_transcript.done":
+                        elif evt_type == "response.output_audio_transcript.done":
                             transcript_builder.append(("assistant", evt.get("transcript", "")))
                             turn_count += 1
                             if turn_count > 0 and turn_count % 30 == 0:
@@ -314,6 +386,12 @@ async def handle_stream(ws: WebSocket):
     except Exception as e:
         logger.exception("Realtime stream error")
     finally:
+        logger.warning(
+            "REALTIME summary: caller_frames_in=%s ai_frames_out=%s stream_evt_types=%s openai_evt_types=%s",
+            stats["in"], stats["out"],
+            sorted(x for x in stats["in_types"] if x),
+            sorted(x for x in stats["oai_types"] if x),
+        )
         # Wrap up the session and save the call
         if session:
             # Inject the collected transcript into the session

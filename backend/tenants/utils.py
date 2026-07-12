@@ -37,6 +37,10 @@ def require_tenant(request) -> Tenant:
     if tenant is None:
         raise PermissionDenied("No tenant for this account.")
     request._tenant = tenant
+    # Tag subsequent logs in this request with the tenant (see tenants.logctx / log_handler).
+    from tenants.logctx import set_current_tenant_id
+
+    set_current_tenant_id(tenant.id)
     return tenant
 
 

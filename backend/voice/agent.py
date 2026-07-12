@@ -18,7 +18,13 @@ from voice import tenancy, tools
 logger = logging.getLogger(__name__)
 
 _PROMPT_PATH = Path(settings.BASE_DIR) / "knowledge" / "agent_prompt_realestate.md"
-_MAX_TOOL_HOPS = 5
+# Cap the tool-call chain per turn. Normal turns use 1–2; a lower cap keeps a confused model from
+# stacking several slow round-trips on a live call (latency), while still allowing lookup→answer.
+_MAX_TOOL_HOPS = 3
+# Hard backstop on spoken reply length so a turn can't become a rambling paragraph on a phone
+# call. Brevity is driven mainly by the prompt; this just prevents runaway output. Generous
+# enough not to truncate normal replies or tool-call arguments.
+_MAX_REPLY_TOKENS = 300
 
 
 @lru_cache(maxsize=1)
@@ -32,20 +38,40 @@ def _default_prompt() -> str:
 
 
 def _base_prompt(tenant=None) -> str:
-    """Per-tenant agent prompt (TenantConfig.agent_prompt), else the bundled default."""
+    """Base prompt for the LIVE call, most-specific first:
+      tenant's active AgentPrompt (A/B-selected)  →  TenantConfig.agent_prompt  →  bundled default.
+    Wiring active_prompt() in here is what makes a tenant's own prompt actually reach the
+    realtime/relay conversation — previously it was only consulted for provider dial config."""
+    prompt_obj = tenancy.active_prompt(tenant)
+    if prompt_obj and getattr(prompt_obj, "content", ""):
+        return prompt_obj.content
     cfg = tenancy.config_for(tenant)
     if cfg and cfg.agent_prompt:
         return cfg.agent_prompt
     return _default_prompt()
 
 
-def _client():
+@lru_cache(maxsize=4)
+def _client_for_key(key: str):
+    """One reusable OpenAI client per key. Reusing it keeps the HTTPS connection pool warm so we
+    do a TLS handshake once (not every turn) — critical on a flaky network where a fresh handshake
+    per turn intermittently times out and drops the call. Generous connect/read budgets + extra
+    retries ride out transient blips; the SDK is thread-safe so the threadpool can share it."""
+    import httpx
     from openai import OpenAI
 
+    return OpenAI(
+        api_key=key,
+        timeout=httpx.Timeout(25.0, connect=10.0),  # was ~5s connect default → too tight on slow TLS
+        max_retries=4,                                # was 2
+    )
+
+
+def _client():
     key = tenancy.openai_key()
     if not key:
         raise RuntimeError("OPENAI_API_KEY is not configured")
-    return OpenAI(api_key=key)
+    return _client_for_key(key)
 
 
 def _tz_for(tenant) -> str:
@@ -146,23 +172,35 @@ def _script_context(script: dict | None) -> str:
 
 
 def _kb_facts(tenant, limit_chars: int = 3200) -> str:
-    """Approved KB facts to inline in the prompt. Bypasses similarity scoring (a broad query can fall
-    below min_score) — for a small KB we just include the curated FAQ/compliance chunks directly so
-    the agent can always answer service-area / services / contact questions."""
+    """Approved facts to inline directly in the prompt so the agent answers common questions
+    WITHOUT a slow lookup_info round-trip. Pulls from ALL of the tenant's good sources — the
+    onboarding business facts + curated FAQ first, then uploaded docs / website text — skipping
+    bot-check junk and the compliance guardrails (which already live in the prompt), and
+    de-duplicating. Bypasses similarity scoring: a broad query can fall below min_score, so for a
+    small curated KB we just give the agent the facts up front."""
     if tenant is None:
         return ""
     try:
         from crm.models import KnowledgeChunk
+        from voice.rag import is_low_value_text
 
-        # Only the curated FAQ chunks — NOT compliance guardrails, and NOT noisy website crawl text
-        # (SPA sites yield near-empty chunks). Core facts also live in the prompt's "About" block.
-        qs = KnowledgeChunk.objects.filter(tenant=tenant)
-        rows = list(qs.filter(source="faq.md").values_list("text", flat=True))
-        out, total = [], 0
-        for txt in rows:
+        # Priority: the tenant's OWN business facts + curated FAQ lead, then everything else.
+        priority = {"business_facts": 0, "faq.md": 1}
+        rows = list(
+            KnowledgeChunk.objects.filter(tenant=tenant)
+            .exclude(source="compliance.md")   # guardrails are already in the prompt
+            .values_list("source", "text")
+        )
+        rows.sort(key=lambda r: priority.get(r[0], 5))
+        out, total, seen = [], 0, set()
+        for _source, txt in rows:
             t = (txt or "").strip()
-            if not t:
+            if not t or is_low_value_text(t):   # skip empty / bot-check interstitial text
                 continue
+            key = " ".join(t.split()).lower()
+            if key in seen:
+                continue
+            seen.add(key)
             out.append(t)
             total += len(t)
             if total >= limit_chars:
@@ -238,8 +276,15 @@ def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None) ->
                    "(do NOT say you don't know if the answer is here):")
         ctx.append(facts)
         ctx.append("")
-    ctx.append("Speak in short, clear, natural spoken sentences — one idea per sentence (this is a "
-               "phone call). Never invent availability; use the scheduling tools.")
+    ctx.append("## How to speak (this is a live phone call — CRITICAL)\n"
+               "- Keep EVERY reply to 1–2 short sentences. Aim for under 30 words. Never deliver a "
+               "paragraph.\n"
+               "- Ask ONE question at a time, then stop and let them answer.\n"
+               "- Sound like a warm human on the phone — contractions, plain words, no bullet points "
+               "or lists read aloud, no markdown.\n"
+               "- If you didn't understand, say a brief natural line like \"Sorry, could you say that "
+               "again?\" — don't over-explain.\n"
+               "- Never invent availability; use the scheduling tools.")
     ctx.append("For factual questions, answer from the Approved facts above. If something isn't "
                "covered there, call `lookup_info` and answer only from what it returns. Give NO "
                "legal, tax, mortgage, valuation, or price advice; offer to have the team confirm.")
@@ -274,6 +319,18 @@ def init_session(session):
     if hasattr(session, "script"):
         session.script = script
     session.messages = [{"role": "system", "content": system_prompt(lead, tenant, script=script)}]
+    # The caller ALREADY heard the welcome greeting (the provider speaks welcomeGreeting before
+    # the WS opens). Seed it as the assistant's first turn so the model KNOWS it has greeted and
+    # continues the conversation — instead of opening with a second greeting/introduction, which
+    # made the first two lines both greetings. It also keeps the saved transcript complete.
+    try:
+        greet = tenancy.greeting(tenant, lead)
+        if greet:
+            session.messages.append({"role": "assistant", "content": greet})
+            if hasattr(session, "transcript") and isinstance(session.transcript, list):
+                session.transcript.append(("assistant", greet))
+    except Exception:
+        logger.exception("greeting seed failed")
 
 
 def _meter_tokens(session, resp):
@@ -311,6 +368,7 @@ def respond(session, user_text: str) -> str:
             messages=session.messages,
             tools=tools.OPENAI_TOOLS,
             temperature=0.5,
+            max_tokens=_MAX_REPLY_TOKENS,  # concise-reply backstop (provider-independent)
         )
         _meter_tokens(session, resp)
         msg = resp.choices[0].message

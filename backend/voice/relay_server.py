@@ -8,8 +8,10 @@ Expose with: ngrok http 8001  →  set VOICE_PUBLIC_BASE to the https URL.
 Twilio voice handles STT + TTS; this server only does text ↔ LLM ↔ booking tools.
 """
 import asyncio
+import json
 import logging
 import os
+from urllib.parse import urlencode
 
 import django
 
@@ -24,6 +26,21 @@ from voice import agent, state, tenancy, tools  # noqa: E402
 
 logger = logging.getLogger("voice.relay")
 app = FastAPI()
+
+# Cross-process-safe debug log for the text/ConversationRelay path. DB (SQLite) log writes
+# from the relay process race with Django and get silently dropped, so we mirror the raw WS
+# protocol frames to a file — this is how we learn the exact event shape Telnyx sends
+# (Twilio camelCase `setup`/`customParameters` vs Telnyx's variant) without guessing.
+_dbg = logging.getLogger("voice.relay.debug")
+if not _dbg.handlers:
+    try:
+        _h = logging.FileHandler(os.path.join(settings.BASE_DIR, "relay_text_debug.log"))
+        _h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        _dbg.addHandler(_h)
+        _dbg.setLevel(logging.INFO)
+        _dbg.propagate = False
+    except Exception:
+        pass
 
 
 def _speech_seconds(text: str) -> float:
@@ -110,7 +127,11 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
                 )
                 lead_id = lead.id
 
-    greeting = tenancy.greeting(tenant, lead).replace('"', "'")
+    # XML-escape the greeting: an unescaped & / < / > in the welcomeGreeting (e.g. a business
+    # name like "Smith & Co") makes the TeXML malformed and Telnyx rejects the whole document.
+    from xml.sax.saxutils import escape as _xml_escape
+
+    greeting = _xml_escape(tenancy.greeting(tenant, lead).replace('"', "'"))
     params = f'<Parameter name="provider" value="{provider}"/>'
     if lead_id:
         params += f'<Parameter name="lead_id" value="{lead_id}"/>'
@@ -145,9 +166,20 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
             f' interruptSensitivity="{cfg.get("INTERRUPT_SENSITIVITY", "high")}"'
         )
 
+    # This product runs ONE path: Telnyx ConversationRelay (text — Telnyx does STT + TTS, we
+    # exchange text). The raw-audio Realtime path depends on per-route codec negotiation we don't
+    # control and produced noisy / dead-air calls, so it is disabled by default via
+    # settings.VOICE["ALLOW_REALTIME"]. This guard keeps calls on the clean text path even if a
+    # tenant's voice_mode is flipped to "realtime" in the dashboard.
     voice_mode = tenancy.voice_mode(tenant)
-    if voice_mode == "realtime":
+    if voice_mode == "realtime" and settings.VOICE.get("ALLOW_REALTIME", False):
         stream_url = _wss_url().replace("/voice/relay", "/voice/stream")
+        # Telnyx negotiates the CALL codec per-route and often picks G.729 (or a-law), which the
+        # OpenAI Realtime API can't decode → garbled audio + dropped calls. Force the media STREAM
+        # to G.711 µ-law both directions so Telnyx transcodes for us regardless of the call codec.
+        # (Twilio streams µ-law by default and doesn't accept these attributes.)
+        stream_attrs = (' codec="PCMU" bidirectionalMode="rtp" bidirectionalCodec="PCMU"'
+                        if provider == "telnyx" else "")
         return (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<Response>\n'
@@ -155,17 +187,31 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
             # while the Realtime API WebSocket is connecting in the background.
             f'  <Say>{greeting}</Say>\n'
             '  <Connect>\n'
-            f'    <Stream url="{stream_url}">\n'
+            f'    <Stream url="{stream_url}"{stream_attrs}>\n'
             f'      {params}\n'
             '    </Stream>\n'
             '  </Connect>\n'
             '</Response>'
         )
 
+    # Belt-and-suspenders: also carry the routing context on the WS URL query string, not just
+    # the <Parameter> tags. Twilio delivers <Parameter> values in the `setup` frame's
+    # customParameters; if Telnyx omits/renames that frame, the query string still lets the
+    # handler resolve tenant + lead from ws.query_params. Harmless for Twilio (it just ignores them).
+    q = {"provider": provider}
+    if lead_id:
+        q["lead_id"] = lead_id
+    if tenant is not None:
+        q["tenant_id"] = tenant.id
+    # CRITICAL: urlencode joins params with raw '&', which is illegal inside an XML attribute —
+    # Telnyx's TeXML parser rejects the whole document ("application error" + hangup). Escape it
+    # so '&' becomes '&amp;' (Telnyx decodes it back to a valid ws:// query string).
+    relay_url = _xml_escape(f"{_wss_url()}?{urlencode(q)}")
+
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response><Connect>"
-        f'<ConversationRelay url="{_wss_url()}" welcomeGreeting="{greeting}"{relay_attrs}>'
+        f'<ConversationRelay url="{relay_url}" welcomeGreeting="{greeting}"{relay_attrs}>'
         f"{params}"
         "</ConversationRelay>"
         "</Connect></Response>"
@@ -271,32 +317,58 @@ async def recording_callback(request: Request):
     return Response(status_code=200)
 
 
+def _open_session(ws: WebSocket, msg: dict):
+    """Create/find the call session from a ConversationRelay control frame.
+
+    Tolerant of provider differences: Twilio sends a `setup` frame with camelCase
+    `customParameters`/`callSid`/`from`; Telnyx's shape may differ or omit the frame. We read
+    the routing context (lead_id/tenant_id/provider) from the frame's parameters if present,
+    else fall back to the WS URL query string (which _twiml always appends). This guarantees
+    the right tenant/lead even when the `setup` frame is missing or uses different field names.
+    """
+    params = (msg.get("customParameters") or msg.get("custom_parameters")
+              or msg.get("parameters") or {})
+    qp = ws.query_params
+    call_id = (msg.get("callSid") or msg.get("call_control_id") or msg.get("call_sid")
+               or msg.get("sessionId") or msg.get("session_id")
+               or qp.get("call_control_id") or "unknown")
+    return state.get_or_create(
+        call_id,
+        lead_id=params.get("lead_id") or qp.get("lead_id") or None,
+        tenant_id=params.get("tenant_id") or qp.get("tenant_id") or None,
+        phone=msg.get("from") or msg.get("From") or qp.get("from") or "",
+        provider=(params.get("provider") or qp.get("provider")
+                  or settings.VOICE.get("PROVIDER", "twilio")),
+    )
+
+
 @app.websocket("/voice/relay")
 async def relay(ws: WebSocket):
     await ws.accept()
     session = None
     partial = ""  # most complete interim transcript while last=false (per-connection buffer)
+    _seen = 0  # raw frames mirrored to relay_text_debug.log for protocol diagnosis
     try:
         while True:
             msg = await ws.receive_json()
             mtype = msg.get("type")
+            if _seen < 8:
+                _seen += 1
+                _dbg.info("relay<< #%d %s", _seen, json.dumps(msg)[:600])
 
             if mtype == "setup":
-                params = msg.get("customParameters") or {}
-                session = state.get_or_create(
-                    msg.get("callSid", msg.get("sessionId", "unknown")),
-                    lead_id=params.get("lead_id") or None,
-                    tenant_id=params.get("tenant_id") or None,
-                    phone=msg.get("from", ""),
-                    provider=params.get("provider") or settings.VOICE.get("PROVIDER", "twilio"),
-                )
+                session = _open_session(ws, msg)
                 await asyncio.to_thread(agent.init_session, session)
                 await asyncio.to_thread(state.save, session)
 
             elif mtype == "prompt":
                 if session is None:
-                    logger.warning("prompt before setup — ignoring (no session)")
-                    continue
+                    # Telnyx may not emit a Twilio-style `setup`; don't drop the caller —
+                    # lazily open a session from this frame + the WS query string.
+                    _dbg.info("relay<< prompt before setup — lazily opening session")
+                    session = _open_session(ws, msg)
+                    await asyncio.to_thread(agent.init_session, session)
+                    await asyncio.to_thread(state.save, session)
                 text = msg.get("voicePrompt", "") or ""
                 if not msg.get("last", True):
                     # Interim transcript: keep the most complete partial and wait for the final.
@@ -308,7 +380,19 @@ async def relay(ws: WebSocket):
                 partial = ""
                 if not user_text:
                     continue
-                reply = await asyncio.to_thread(agent.respond, session, user_text)
+                # A per-turn brain failure (e.g. a transient OpenAI TLS/connect timeout) must NOT
+                # end the call. Catch it, speak a short recovery line, and keep the WS open so the
+                # caller can simply repeat themselves instead of the whole call dropping.
+                try:
+                    reply = await asyncio.to_thread(agent.respond, session, user_text)
+                except Exception:
+                    logger.exception("respond failed — recovering, keeping call alive")
+                    await ws.send_json({
+                        "type": "text",
+                        "token": "Sorry, I didn't catch that — could you say it again?",
+                        "last": True, "interruptible": True,
+                    })
+                    continue
                 await asyncio.to_thread(state.save, session)
                 # If the agent armed a live-agent handoff this turn, speak the handoff line
                 # UN-interruptibly, wait for it to play, then redirect — so the caller isn't cut off.

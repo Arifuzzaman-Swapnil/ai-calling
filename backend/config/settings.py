@@ -72,6 +72,9 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    # Clears the per-request tenant log-context so SystemLog attribution never leaks
+    # between requests on the same worker thread.
+    "tenants.logctx.TenantLogContextMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -278,9 +281,14 @@ GOOGLE_OAUTH = {
 VOICE = {
     "PROVIDER": env("VOICE_PROVIDER", default="twilio"),       # twilio | telnyx | retell
     "MODE": env("VOICE_MODE", default="text"),                 # text | realtime
+    # Master switch for the raw-audio Realtime (speech-to-speech) path. OFF by default: this
+    # product uses only Telnyx ConversationRelay (text). Realtime depends on codec negotiation we
+    # don't control and produced noisy/dead-air calls. Set VOICE_ALLOW_REALTIME=true to re-enable.
+    "ALLOW_REALTIME": env("VOICE_ALLOW_REALTIME", default="false").lower() in ("1", "true", "yes"),
     "OPENAI_API_KEY": env("OPENAI_API_KEY", default=""),
     "OPENAI_MODEL": env("OPENAI_MODEL", default="gpt-4o-mini"),
-    "OPENAI_REALTIME_MODEL": env("OPENAI_REALTIME_MODEL", default="gpt-4o-realtime-preview-2024-10-01"),
+    "OPENAI_REALTIME_MODEL": env("OPENAI_REALTIME_MODEL", default="gpt-realtime-2.1"),
+    "REALTIME_VOICE": env("OPENAI_REALTIME_VOICE", default="marin"),  # GA voices: marin, cedar, alloy, ash, ballad, coral, echo, sage, shimmer, verse
     # Public base of the FastAPI relay server (ngrok). https:// for TwiML, wss:// derived.
     "PUBLIC_BASE": env("VOICE_PUBLIC_BASE", default=""),       # e.g. https://abc.ngrok-free.dev
     "TTS_VOICE": env("VOICE_TTS_VOICE", default="en-US-Journey-O"),  # ConversationRelay voice
@@ -337,9 +345,14 @@ LOGGING = {
         "console": {
             "class": "logging.StreamHandler",
             "formatter": "json" if not DEBUG else "simple",
-        }
+        },
+        # Persist WARNING+ (configurable) to the SystemLog table for the in-app Logs viewer.
+        "db": {
+            "class": "tenants.log_handler.DBLogHandler",
+            "level": env("SYSTEM_LOG_LEVEL", default="WARNING"),
+        },
     },
-    "root": {"handlers": ["console"], "level": "INFO"},
+    "root": {"handlers": ["console", "db"], "level": "INFO"},
 }
 
 # ─── Sentry (optional, enabled when SENTRY_DSN is set) ───

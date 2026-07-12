@@ -93,8 +93,16 @@ def greeting(tenant, lead) -> str:
         return cfg.welcome_greeting.replace("{name}", name.strip())
     agent = (cfg.agent_name if cfg and cfg.agent_name else settings.VOICE.get("DEFAULT_AGENT_NAME", "Alex"))
     biz = (cfg.business_name if cfg and cfg.business_name else settings.VOICE.get("DEFAULT_BUSINESS_NAME", "our office"))
-    return (f"Hi{name}, this is {agent} calling on behalf of {biz}. "
-            f"Is now a good time for a quick chat?")
+    # Warmer, more engaging opener: acknowledge WHY we're calling (their inquiry) and ask a light,
+    # easy-to-answer opener — not a stiff "calling on behalf of". Reference the lead's interest if known.
+    interest = ""
+    if lead and getattr(lead, "service_interest", ""):
+        try:
+            interest = f" about {lead.get_service_interest_display().lower()}"
+        except Exception:
+            interest = ""
+    return (f"Hi{name}, it's {agent} from {biz} — thanks for reaching out{interest}! "
+            f"Do you have a quick minute?")
 
 def active_prompt(tenant):
     """Return the currently selected active AgentPrompt for A/B testing."""
@@ -150,6 +158,14 @@ def telnyx_creds(tenant):
         )
     t = settings.TELNYX
     return t.get("API_KEY", ""), t.get("FROM_NUMBER", ""), t.get("TEXML_APP_ID", "")
+
+
+def realtime_voice(tenant) -> str:
+    """OpenAI Realtime (speech-to-speech) voice, tenant override else platform default (Marin).
+    GA voices: marin, cedar (recommended), alloy, ash, ballad, coral, echo, sage, shimmer, verse."""
+    cfg = config_for(tenant)
+    val = getattr(cfg, "realtime_voice", "") if cfg else ""
+    return val or settings.VOICE.get("REALTIME_VOICE", "marin")
 
 
 def telnyx_account_sid(tenant) -> str:

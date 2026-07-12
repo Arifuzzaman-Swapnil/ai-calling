@@ -205,6 +205,63 @@ export interface OpenAiKeyStatus {
   updated_at: string;
 }
 
+export interface LogParams {
+  scope?: "all";
+  tenant_id?: number;
+  q?: string;
+  level?: string;
+  status?: string;
+  disposition?: string;
+  since_hours?: number;
+  limit?: number;
+  offset?: number;
+}
+export interface LogPage<T> {
+  results: T[];
+  count: number;
+  limit: number;
+  offset: number;
+}
+export interface LogTenant {
+  id: number;
+  name: string;
+}
+export interface SystemLogRow {
+  id: number;
+  level: "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+  logger_name: string;
+  message: string;
+  traceback: string;
+  module: string;
+  func: string;
+  line: number | null;
+  created_at: string;
+  tenant: LogTenant | null;
+}
+export interface ActivityLogRow {
+  id: number;
+  action: string;
+  actor: string | null;
+  target_type: string;
+  target_id: string;
+  ip: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  tenant: LogTenant | null;
+}
+export interface CallLogRow {
+  id: number;
+  provider: string;
+  call_type: string;
+  status: string;
+  disposition: string;
+  duration_seconds: number | null;
+  summary: string;
+  lead: { id: number; name: string; phone: string } | null;
+  created_at: string;
+  tenant: LogTenant | null;
+}
+
 export const api = {
   // ── auth ──
   signup: (email: string, password: string, business_name: string) =>
@@ -294,6 +351,21 @@ export const api = {
   getMetrics: () => http.get<Metrics>("/metrics").then((r) => r.data),
   getFunnelMetrics: () => http.get("/metrics/funnel").then((r) => r.data),
   getLiveCalls: () => http.get("/calls/live").then((r) => r.data),
+
+  // ── logs viewer ──
+  getSystemLogs: (params: LogParams = {}) =>
+    http.get<LogPage<SystemLogRow>>("/logs/system", { params }).then((r) => r.data),
+  getActivityLogs: (params: LogParams = {}) =>
+    http.get<LogPage<ActivityLogRow>>("/logs/activity", { params }).then((r) => r.data),
+  getCallLogs: (params: LogParams = {}) =>
+    http.get<LogPage<CallLogRow>>("/logs/calls", { params }).then((r) => r.data),
+
+  // Fetch a call recording through the authed proxy and return a playable object URL.
+  // (A raw <audio src> can't send the Bearer token, so we fetch bytes and wrap them.)
+  getCallRecording: (id: number) =>
+    http
+      .get(`/calls/${id}/recording`, { responseType: "blob" })
+      .then((r) => URL.createObjectURL(r.data)),
 
   getLeads: (filters: LeadFilters = {}) =>
     http

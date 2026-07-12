@@ -24,7 +24,7 @@ def _config(request) -> TenantConfig:
 class AgentConfigSerializer(serializers.ModelSerializer):
     class Meta:
         model = TenantConfig
-        fields = ["agent_name", "business_name", "agent_prompt", "welcome_greeting", "tts_voice", "voice_mode", "vad_silence_ms"]
+        fields = ["agent_name", "business_name", "agent_prompt", "welcome_greeting", "tts_voice", "voice_mode", "vad_silence_ms", "business_facts"]
 
     def validate_tts_voice(self, v):
         if v and v not in VALID_IDS:
@@ -37,9 +37,20 @@ class AgentConfigSerializer(serializers.ModelSerializer):
 def agent_settings(request):
     cfg = _config(request)
     if request.method == "PATCH":
+        before_facts = cfg.business_facts
         s = AgentConfigSerializer(cfg, data=request.data, partial=True)
         s.is_valid(raise_exception=True)
         s.save()
+        cfg.refresh_from_db()
+        # Keep the agent's knowledge in sync: if the business facts changed, re-ingest them
+        # (chunk + embed) so the next call reflects the edit. Best-effort — never block the save.
+        if "business_facts" in request.data and cfg.business_facts != before_facts:
+            try:
+                from voice.ingest import rebuild_knowledge
+                rebuild_knowledge(cfg.tenant, include_default_files=False)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("KB re-ingest after settings change failed")
     return Response(AgentConfigSerializer(cfg).data)
 
 

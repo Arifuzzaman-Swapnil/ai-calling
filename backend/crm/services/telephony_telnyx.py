@@ -60,11 +60,20 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
 
     tenant_q = f"&tenant_id={tenant.id}" if tenant else ""
     texml_url = f"{base}/voice/twiml?lead_id={lead.id}{tenant_q}&provider=telnyx"
+    # Text mode (ConversationRelay) is our only path: Telnyx does ALL the audio (STT + TTS), so
+    # there is NO raw media stream that needs a specific codec. We therefore do NOT force
+    # PreferredCodecs — forcing µ-law (PCMU) on international routes (e.g. Bangladesh) that natively
+    # use a-law/G.729 makes Telnyx transcode the leg, which muffles the audio and adds noise.
+    # Letting Telnyx negotiate the best codec for the route gives the clearest call. (Only re-add a
+    # forced codec if the raw-audio Realtime path is ever re-enabled — see VOICE.ALLOW_REALTIME.)
+    dial = {"From": from_number, "To": lead.phone, "Url": texml_url}
+    if settings.VOICE.get("ALLOW_REALTIME"):
+        dial["PreferredCodecs"] = "PCMU"  # Realtime API needs µ-law/a-law/PCM16, never G.729
     try:
         resp = requests.post(
             _TEXML_CALLS_URL.format(app_id=app_id),
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={"From": from_number, "To": lead.phone, "Url": texml_url},
+            json=dial,
             timeout=15,
         )
         resp.raise_for_status()

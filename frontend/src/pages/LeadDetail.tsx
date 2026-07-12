@@ -20,7 +20,7 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
@@ -60,7 +60,8 @@ export default function LeadDetail() {
       refresh();
     },
     onError: (err: any) => {
-      const msg = err?.response?.data?.detail || err?.response?.data?.error || "Call failed — check telephony configuration.";
+      const d = err?.response?.data;
+      const msg = d?.detail || d?.error || d?.reason || "Call failed — check telephony configuration.";
       toast.error(msg);
     },
   });
@@ -789,6 +790,41 @@ function MessageItem({ message }: { message: Message }) {
 
 // ── Call history ────────────────────────────────────────────────────────────
 
+function fmtDuration(s: number | null): string {
+  if (s == null) return "";
+  return `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+/** Loads the recording through the authed proxy on demand (a raw <audio src> can't send the
+ *  Bearer token, and Twilio recording URLs are private), then plays it. */
+function RecordingPlayer({ callId }: { callId: number }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [state, setState] = useState<"idle" | "loading" | "error">("idle");
+
+  // Free the object URL when it changes or the row unmounts.
+  useEffect(() => () => { if (src) URL.revokeObjectURL(src); }, [src]);
+
+  if (src) {
+    return <audio controls autoPlay src={src} className="h-8 w-56" title="Call recording" />;
+  }
+  if (state === "loading") return <span className="text-faint">Loading recording…</span>;
+  if (state === "error") return <span className="text-faint">Recording unavailable</span>;
+  return (
+    <button
+      onClick={() => {
+        setState("loading");
+        api
+          .getCallRecording(callId)
+          .then((url) => { setSrc(url); setState("idle"); })
+          .catch(() => setState("error"));
+      }}
+      className="inline-flex items-center gap-1 text-muted transition hover:text-ink"
+    >
+      <Play className="h-3.5 w-3.5" /> Play recording
+    </button>
+  );
+}
+
 function CallItem({ call }: { call: CallLog }) {
   const [open, setOpen] = useState(false);
   return (
@@ -799,20 +835,14 @@ function CallItem({ call }: { call: CallLog }) {
           <span className="text-sm font-medium text-ink">{call.call_type}</span>
           {call.disposition_display && <span className="chip">{call.disposition_display}</span>}
         </div>
-        <span className="text-xs text-faint">{formatDate(call.created_at)}</span>
+        <div className="flex items-center gap-2 text-xs text-faint">
+          {call.duration_seconds != null && <span>{fmtDuration(call.duration_seconds)}</span>}
+          <span>{formatDate(call.created_at)}</span>
+        </div>
       </div>
       {call.summary && <p className="mt-2 text-sm text-muted">{call.summary}</p>}
       <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
-        {call.recording_url && (
-          <audio 
-            controls 
-            src={call.recording_url} 
-            className="h-8 w-48 mt-1" 
-            title="Call Recording"
-          >
-            Your browser does not support the audio element.
-          </audio>
-        )}
+        {call.recording_url && <RecordingPlayer callId={call.id} />}
         {call.transcript && (
           <button
             onClick={() => setOpen((o) => !o)}
