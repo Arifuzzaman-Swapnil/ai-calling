@@ -3,6 +3,7 @@ import axios from "axios";
 import type {
   Appointment,
   AvailabilitySlots,
+  BinnedLead,
   CalendarFeed,
   CallScript,
   GoogleStatus,
@@ -75,6 +76,7 @@ export interface AuthResult {
 export interface Me {
   email: string;
   is_staff: boolean;
+  role: "owner" | "admin" | "member" | null;
   tenant: { name: string; slug: string } | null;
 }
 
@@ -323,6 +325,11 @@ export const api = {
     fd.append("file", file);
     return http.post("/settings/knowledge", fd).then((r) => r.data);
   },
+  addKnowledgeText: (text: string) => {
+    const fd = new FormData();
+    fd.append("text", text);
+    return http.post("/settings/knowledge", fd).then((r) => r.data);
+  },
   deleteKnowledge: (id: number) =>
     http.delete(`/settings/knowledge/${id}`).then((r) => r.data),
   rebuildKnowledge: () =>
@@ -374,6 +381,18 @@ export const api = {
 
   getLead: (id: number | string) =>
     http.get<LeadDetail>(`/leads/${id}`).then((r) => r.data),
+  updateLead: (id: number | string, payload: Partial<LeadDetail>) =>
+    http.patch<LeadDetail>(`/leads/${id}`, payload).then((r) => r.data),
+  deleteLead: (id: number | string) =>
+    http.delete(`/leads/${id}`).then((r) => r.data),
+
+  // ── bin / trash (admin only) ──
+  getBinnedLeads: () =>
+    http.get<Paginated<BinnedLead>>("/leads/bin").then((r) => r.data),
+  restoreLead: (id: number | string) =>
+    http.post(`/leads/bin/${id}/restore`, {}).then((r) => r.data),
+  permanentDeleteLead: (id: number | string) =>
+    http.delete(`/leads/bin/${id}`).then((r) => r.data),
 
   getAppointments: (when?: "upcoming" | "past") =>
     http

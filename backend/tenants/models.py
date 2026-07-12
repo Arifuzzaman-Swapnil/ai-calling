@@ -164,11 +164,16 @@ class KnowledgeSource(models.Model):
         PDF = "pdf", "PDF"
         DOCX = "docx", "DOCX"
         MARKDOWN = "markdown", "Markdown"
+        TEXT = "text", "Pasted text"
+        SCREENSHOT = "screenshot", "Website screenshot"
 
     tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="kb_sources")
-    kind = models.CharField(max_length=10, choices=Kind.choices)
+    kind = models.CharField(max_length=20, choices=Kind.choices)
     url = models.URLField(blank=True)
     file = models.FileField(upload_to="kb/", blank=True, null=True)
+    # Pasted raw text (kind=text), and the CACHED vision/OCR transcription of an uploaded
+    # screenshot (kind=screenshot) — cached so we don't re-run (and re-bill) vision on every rebuild.
+    content = models.TextField(blank=True, default="")
     title = models.CharField(max_length=255, blank=True)
     chunks = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=40, default="pending")  # pending/ingested/error

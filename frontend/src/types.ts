@@ -24,6 +24,11 @@ export interface LeadListItem {
   created_at: string;
 }
 
+export interface BinnedLead extends LeadListItem {
+  deleted_at: string | null;
+  deleted_by_email: string | null;
+}
+
 export interface CallScriptObjection {
   trigger: string;
   response: string;

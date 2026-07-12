@@ -135,25 +135,36 @@ def _session_tenant(session):
 
 
 def get_lead(session) -> Lead | None:
-    """Resolve the session's lead by id, else by phone (create if needed), tenant-scoped."""
+    """Resolve the session's lead by id, else by phone (create if needed), tenant-scoped.
+
+    A binned (soft-deleted) lead reached on a live call is auto-restored: an actual conversation
+    belongs on a visible record, not a hidden one that would silently keep receiving calls."""
     tenant = _session_tenant(session)
+    lead = None
     if session.lead_id:
         lead = Lead.objects.filter(id=session.lead_id).first()
-        if lead:
-            return lead
-    e164 = normalize_phone(session.phone) if session.phone else None
-    if not e164:
-        return None
-    qs = Lead.objects.filter(phone=e164)
-    if tenant is not None:
-        qs = qs.filter(tenant=tenant)
-    lead = qs.order_by("-created_at").first()
-    if not lead:
-        lead = Lead.objects.create(
-            tenant=tenant, phone=e164,
-            lead_source="test" if getattr(session, "is_test", False) else "manual",
-            voice_consent=True,
-        )
+    if lead is None:
+        e164 = normalize_phone(session.phone) if session.phone else None
+        if not e164:
+            return None
+        qs = Lead.objects.filter(phone=e164)
+        if tenant is not None:
+            qs = qs.filter(tenant=tenant)
+        lead = qs.order_by("-created_at").first()
+        if not lead:
+            lead = Lead.objects.create(
+                tenant=tenant, phone=e164,
+                lead_source="test" if getattr(session, "is_test", False) else "manual",
+                voice_consent=True,
+            )
+    if getattr(lead, "is_deleted", False):
+        lead.restore()
+        try:
+            from tenants import audit
+            audit.log("lead.restored", tenant=lead.tenant, target_type="lead",
+                      target_id=lead.id, reason="auto: reached on a live call")
+        except Exception:
+            pass
     session.lead_id = lead.id
     return lead
 

@@ -7,6 +7,7 @@ import Appointments from "./pages/Appointments";
 import Calendar from "./pages/Calendar";
 import LeadDetail from "./pages/LeadDetail";
 import Leads from "./pages/Leads";
+import LeadsBin from "./pages/LeadsBin";
 import Logs from "./pages/Logs";
 import Login from "./pages/Login";
 import ManageAppointment from "./pages/ManageAppointment";
@@ -37,6 +38,7 @@ export default function App() {
         <Route path="/" element={<Overview />} />
         <Route path="/calls/live" element={<LiveCalls />} />
         <Route path="/leads" element={<Leads />} />
+        <Route path="/leads/bin" element={<LeadsBin />} />
         <Route path="/leads/:id" element={<LeadDetail />} />
         <Route path="/logs" element={<Logs />} />
         <Route path="/appointments" element={<Appointments />} />

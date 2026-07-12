@@ -46,14 +46,27 @@ def knowledge(request):
     if request.method == "POST":
         upload = request.FILES.get("file")
         url = (request.data.get("url") or "").strip()
+        paste = (request.data.get("text") or "").strip()
 
-        if upload:
+        if paste:
+            # Raw text copied from a website — becomes an editable, individually-deletable source.
+            if len(paste) < 20:
+                return Response({"error": "Please paste a bit more text."},
+                                status=status.HTTP_400_BAD_REQUEST)
+            paste = paste[:100_000]
+            title = (paste[:57] + "…") if len(paste) > 60 else paste
+            src = KnowledgeSource.objects.create(
+                tenant=tenant, kind="text", content=paste, title=title, status="pending",
+            )
+        elif upload:
             kind = extract.kind_for_filename(upload.name)
             if not kind:
-                return Response({"error": "Unsupported file type. Use PDF, DOCX, MD, or TXT."},
+                return Response({"error": "Unsupported file type. Use PDF, DOCX, MD, TXT, or a "
+                                          "website screenshot (PNG, JPG, WebP, GIF)."},
                                 status=status.HTTP_400_BAD_REQUEST)
-            if upload.size > extract.MAX_FILE_BYTES:
-                return Response({"error": "File too large (max 10 MB)."},
+            limit = extract.MAX_IMAGE_BYTES if kind == "screenshot" else extract.MAX_FILE_BYTES
+            if upload.size > limit:
+                return Response({"error": f"File too large (max {limit // (1024 * 1024)} MB)."},
                                 status=status.HTTP_400_BAD_REQUEST)
             try:
                 extract.validate_file_magic(upload, kind)
@@ -71,7 +84,7 @@ def knowledge(request):
                 tenant=tenant, kind="website", url=url, title=url, status="pending",
             )
         else:
-            return Response({"error": "Provide a website URL or a file."},
+            return Response({"error": "Provide a website URL, a file/screenshot, or pasted text."},
                             status=status.HTTP_400_BAD_REQUEST)
         return Response(KnowledgeSourceSerializer(src).data, status=status.HTTP_201_CREATED)
 

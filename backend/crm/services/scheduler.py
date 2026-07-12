@@ -104,7 +104,7 @@ def _run_due_retries(now):
     while True:
         with transaction.atomic():
             lead = Lead.objects.filter(
-                next_retry_at__lte=now, is_dnc=False, voice_consent=True
+                next_retry_at__lte=now, is_dnc=False, voice_consent=True, is_deleted=False
             ).select_for_update(skip_locked=True).first()
             
             if not lead or dialed >= 10:  # safety cap per tick
@@ -144,7 +144,7 @@ def _send_30min_reminders(now):
     upcoming = Appointment.objects.filter(
         status="booked", is_test=False,
         start_time__gt=now, start_time__lte=window_end,
-    ).select_related("lead")
+    ).exclude(lead__is_deleted=True).select_related("lead")  # no reminders for binned leads
 
     sent = 0
     for appt in upcoming:
@@ -182,7 +182,7 @@ def _send_24h_reminders(now):
     upcoming = Appointment.objects.filter(
         status="booked", is_test=False,
         start_time__gt=now + timedelta(hours=23, minutes=30), start_time__lte=window_end,
-    ).select_related("lead")
+    ).exclude(lead__is_deleted=True).select_related("lead")  # no reminders for binned leads
 
     sent = 0
     for appt in upcoming:

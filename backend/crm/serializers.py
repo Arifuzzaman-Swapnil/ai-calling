@@ -69,6 +69,32 @@ class LeadListSerializer(serializers.ModelSerializer):
         )
 
 
+class LeadEditSerializer(serializers.ModelSerializer):
+    """Editable whitelist for the lead-edit form. EXCLUDES system/derived fields, `call_script`
+    (its own PATCH endpoint) and `is_dnc` (only via lead_dnc + Consent audit) so a raw edit can
+    never bypass those trails. Used with partial=True → every field optional."""
+    class Meta:
+        model = Lead
+        fields = (
+            "first_name", "last_name", "phone", "email",
+            "service_interest", "message", "lead_source", "source_page",
+            "property_id", "listing_url", "utm_source", "utm_campaign",
+            "target_locations", "property_type", "budget_min", "budget_max",
+            "timeline", "financing_status",
+            "voice_consent", "sms_consent", "email_consent",
+            "status", "urgency_score", "disposition", "next_action",
+            "callback_datetime", "timezone",
+        )
+
+
+class LeadBinSerializer(LeadListSerializer):
+    """Bin (trash) table row = the list row + who/when it was binned."""
+    deleted_by_email = serializers.CharField(source="deleted_by.email", read_only=True)
+
+    class Meta(LeadListSerializer.Meta):
+        fields = LeadListSerializer.Meta.fields + ("deleted_at", "deleted_by_email")
+
+
 class CallLogSerializer(serializers.ModelSerializer):
     disposition_display = serializers.CharField(source="get_disposition_display", read_only=True)
 

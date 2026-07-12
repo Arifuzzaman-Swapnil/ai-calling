@@ -306,6 +306,9 @@ SCRIPT_MODEL = env("SCRIPT_MODEL", default="")
 # ─── Knowledge base RAG (Part N) ───
 KB = {
     "EMBED_MODEL": env("KB_EMBED_MODEL", default="text-embedding-3-small"),
+    # Vision model for reading uploaded website screenshots into business facts. Must be a
+    # vision-capable, non-reasoning model (takes an image_url part + temperature): gpt-4.1 fits.
+    "VISION_MODEL": env("KB_VISION_MODEL", default="gpt-4.1"),
     # Markdown files under knowledge/ ingested by default.
     "FILES": ["faq.md", "compliance.md"],
     # Website pages crawled with `ingest_knowledge --website` (spec §21).

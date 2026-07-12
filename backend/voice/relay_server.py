@@ -317,6 +317,29 @@ async def recording_callback(request: Request):
     return Response(status_code=200)
 
 
+# ── Thinking-filler: mask LLM latency with a short spoken backchannel so the caller hears a
+#    person thinking, not dead air. NEUTRAL phrases only — they precede the REAL reply, which may
+#    itself be an apology/fallback ("Sorry, I didn't catch that"), so a "let me check…" would
+#    contradict it. Each ends in terminal punctuation so the provider's TTS flushes it immediately.
+_FILLER_DELAY = 0.5  # seconds to wait for a fast reply before bothering to speak a filler
+_FILLERS = ["Okay.", "Sure.", "Alright.", "Got it.", "One moment.", "Let me see.", "Mm-hmm.", "Right."]
+
+
+def _next_filler(session) -> str:
+    """Pick a filler avoiding recent repeats (per-session rolling window of 4) so it never sounds
+    like a verbal tic across a call."""
+    import random
+
+    recent = list(getattr(session, "_recent_fillers", []))
+    pool = [f for f in _FILLERS if f not in recent] or _FILLERS
+    choice = random.choice(pool)
+    try:
+        session._recent_fillers = (recent + [choice])[-4:]
+    except Exception:
+        pass
+    return choice
+
+
 def _open_session(ws: WebSocket, msg: dict):
     """Create/find the call session from a ConversationRelay control frame.
 
@@ -380,11 +403,24 @@ async def relay(ws: WebSocket):
                 partial = ""
                 if not user_text:
                     continue
+                # Fire the LLM turn as a task. If it's slow (> _FILLER_DELAY) — the common case with
+                # a reasoning model — cover the dead air with ONE short, neutral, UN-interruptible
+                # "thinking" filler so the caller hears a person thinking, not silence. Fast/trivial
+                # turns (a bare "yes") finish before the timer and skip the filler entirely.
+                resp_task = asyncio.ensure_future(asyncio.to_thread(agent.respond, session, user_text))
+                filler = ""
+                done, _pending = await asyncio.wait({resp_task}, timeout=_FILLER_DELAY)
+                if not done:
+                    filler = _next_filler(session)
+                    # interruptible:False — the caller can't talk over the filler. This also closes a
+                    # corruption window: a barge-over-filler `interrupt` frame (a filler fragment)
+                    # would otherwise be processed AFTER the real reply and overwrite its history.
+                    # The filler is deliberately NOT added to session.messages / transcript.
+                    await ws.send_json({"type": "text", "token": filler, "last": True, "interruptible": False})
                 # A per-turn brain failure (e.g. a transient OpenAI TLS/connect timeout) must NOT
-                # end the call. Catch it, speak a short recovery line, and keep the WS open so the
-                # caller can simply repeat themselves instead of the whole call dropping.
+                # end the call. Catch it, speak a short recovery line, and keep the WS open.
                 try:
-                    reply = await asyncio.to_thread(agent.respond, session, user_text)
+                    reply = await resp_task
                 except Exception:
                     logger.exception("respond failed — recovering, keeping call alive")
                     await ws.send_json({
@@ -403,7 +439,9 @@ async def relay(ws: WebSocket):
                     {"type": "text", "token": reply, "last": True, "interruptible": not is_transfer}
                 )
                 if is_transfer:
-                    await asyncio.sleep(_speech_seconds(reply))
+                    # Wait out BOTH the filler (queued ahead of the handoff line) and the handoff
+                    # line before redirecting, or we'd cut the caller off mid-sentence.
+                    await asyncio.sleep((_speech_seconds(filler) if filler else 0.0) + _speech_seconds(reply))
                     await asyncio.to_thread(tools.perform_transfer, session)
                     break
 

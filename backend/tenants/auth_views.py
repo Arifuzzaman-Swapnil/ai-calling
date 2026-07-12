@@ -41,9 +41,13 @@ def me(request):
     except Exception:
         tenant = None
         
+    membership = request.user.memberships.first()
     return Response({
         "email": request.user.email,
         "is_staff": request.user.is_staff,
+        # Tenant role (owner/admin/member) — the frontend gates the admin-only Bin on this,
+        # matching the backend IsTenantAdmin guard (NOT platform is_staff).
+        "role": membership.role if membership else None,
         "tenant": {"name": tenant.name, "slug": tenant.slug} if tenant else None,
     })
 

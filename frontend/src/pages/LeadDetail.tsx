@@ -16,12 +16,13 @@ import {
   RefreshCw,
   Send,
   Sparkles,
+  Trash2,
   User,
   Video,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useEffect, useState, type ReactNode } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
 import EmptyState from "../components/EmptyState";
@@ -33,7 +34,7 @@ import Spinner from "../components/Spinner";
 import StatusBadge from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
 import { budgetRange, formatDate, formatInTz, timeAgo } from "../lib/format";
-import type { CallLog, CallScript, CallScriptObjection, Message } from "../types";
+import type { CallLog, CallScript, CallScriptObjection, LeadDetail as LeadDetailT, Message } from "../types";
 
 export default function LeadDetail() {
   const { id } = useParams();
@@ -73,6 +74,19 @@ export default function LeadDetail() {
       refresh();
     },
     onError: () => toast.error("Could not mark do-not-contact."),
+  });
+
+  const navigate = useNavigate();
+  const [editOpen, setEditOpen] = useState(false);
+
+  const deleteMut = useMutation({
+    mutationFn: () => api.deleteLead(Number(id)),
+    onSuccess: () => {
+      toast.success("Lead moved to bin.");
+      refresh();
+      navigate("/leads");
+    },
+    onError: () => toast.error("Could not delete lead."),
   });
 
   if (isLoading) return <Spinner />;
@@ -156,6 +170,10 @@ export default function LeadDetail() {
               </>
             )}
           </button>
+          <button className="btn-outline" onClick={() => setEditOpen(true)}>
+            <Pencil className="h-4 w-4" />
+            Edit
+          </button>
           <button
             className="btn-danger"
             onClick={() => dncMut.mutate()}
@@ -164,8 +182,21 @@ export default function LeadDetail() {
             <Ban className="h-4 w-4" />
             Mark DNC
           </button>
+          <button
+            className="btn-ghost text-danger hover:text-danger"
+            onClick={() => {
+              if (window.confirm("Move this lead to the bin? Its call history is kept, and an admin can restore it."))
+                deleteMut.mutate();
+            }}
+            disabled={deleteMut.isPending}
+          >
+            <Trash2 className="h-4 w-4" />
+            Delete
+          </button>
         </div>
       </div>
+
+      {editOpen && <LeadEditModal lead={lead} onClose={() => setEditOpen(false)} />}
 
       <div className="grid gap-6 lg:grid-cols-3">
         {/* Left: qualification + source */}
@@ -907,5 +938,108 @@ function Consent({ ok, label }: { ok: boolean; label: string }) {
       {ok ? <Check className="h-3 w-3 text-success" /> : <X className="h-3 w-3 text-faint" />}
       {label}
     </span>
+  );
+}
+
+const STATUS_OPTS = ["new", "calling", "contacted", "booked", "transferred", "callback", "no_answer", "nurture", "closed", "dnc"];
+const URGENCY_OPTS = ["hot", "warm", "nurture", "unqualified", "unknown"];
+const SERVICE_OPTS = ["buying", "selling", "rental", "investor", "mortgage", "insurance", "foreclosure", "career", "general"];
+
+function LeadEditModal({ lead, onClose }: { lead: LeadDetailT; onClose: () => void }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [form, setForm] = useState({
+    first_name: lead.first_name ?? "",
+    last_name: lead.last_name ?? "",
+    phone: lead.phone ?? "",
+    email: lead.email ?? "",
+    service_interest: lead.service_interest ?? "general",
+    status: lead.status ?? "new",
+    urgency_score: lead.urgency_score ?? "unknown",
+    target_locations: lead.target_locations ?? "",
+    property_type: lead.property_type ?? "",
+    budget_min: lead.budget_min ?? "",
+    budget_max: lead.budget_max ?? "",
+    timeline: lead.timeline ?? "",
+    financing_status: lead.financing_status ?? "",
+    next_action: lead.next_action ?? "",
+    message: lead.message ?? "",
+  });
+  const upd = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
+
+  const saveMut = useMutation({
+    mutationFn: () => {
+      const payload: Record<string, unknown> = { ...form };
+      // send numbers (or null) for budget, not "" strings
+      payload.budget_min = form.budget_min === "" ? null : Number(form.budget_min);
+      payload.budget_max = form.budget_max === "" ? null : Number(form.budget_max);
+      return api.updateLead(lead.id, payload as Partial<LeadDetailT>);
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["lead", String(lead.id)] });
+      qc.invalidateQueries({ queryKey: ["leads"] });
+      qc.invalidateQueries({ queryKey: ["metrics"] });
+      toast.success("Lead updated.");
+      onClose();
+    },
+    onError: () => toast.error("Couldn’t update lead."),
+  });
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="Edit lead"
+      wide
+      footer={
+        <>
+          <button className="btn-ghost" onClick={onClose} disabled={saveMut.isPending}>Cancel</button>
+          <button className="btn-primary" onClick={() => saveMut.mutate()} disabled={saveMut.isPending}>
+            {saveMut.isPending ? (<><RefreshCw className="h-4 w-4 animate-spin" /> Saving…</>) : (<><Check className="h-4 w-4" /> Save</>)}
+          </button>
+        </>
+      }
+    >
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <EditField label="First name"><input className="input" value={form.first_name} onChange={(e) => upd({ first_name: e.target.value })} /></EditField>
+        <EditField label="Last name"><input className="input" value={form.last_name} onChange={(e) => upd({ last_name: e.target.value })} /></EditField>
+        <EditField label="Phone"><input className="input" value={form.phone} onChange={(e) => upd({ phone: e.target.value })} /></EditField>
+        <EditField label="Email"><input className="input" value={form.email} onChange={(e) => upd({ email: e.target.value })} /></EditField>
+        <EditField label="Status">
+          <select className="input" value={form.status} onChange={(e) => upd({ status: e.target.value })}>
+            {STATUS_OPTS.map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </EditField>
+        <EditField label="Urgency">
+          <select className="input" value={form.urgency_score} onChange={(e) => upd({ urgency_score: e.target.value as typeof form.urgency_score })}>
+            {URGENCY_OPTS.map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </EditField>
+        <EditField label="Service interest">
+          <select className="input" value={form.service_interest} onChange={(e) => upd({ service_interest: e.target.value })}>
+            {SERVICE_OPTS.map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </EditField>
+        <EditField label="Target locations"><input className="input" value={form.target_locations} onChange={(e) => upd({ target_locations: e.target.value })} /></EditField>
+        <EditField label="Property type"><input className="input" value={form.property_type} onChange={(e) => upd({ property_type: e.target.value })} /></EditField>
+        <EditField label="Timeline"><input className="input" value={form.timeline} onChange={(e) => upd({ timeline: e.target.value })} /></EditField>
+        <EditField label="Budget min"><input className="input" type="number" value={form.budget_min} onChange={(e) => upd({ budget_min: e.target.value })} /></EditField>
+        <EditField label="Budget max"><input className="input" type="number" value={form.budget_max} onChange={(e) => upd({ budget_max: e.target.value })} /></EditField>
+        <EditField label="Financing"><input className="input" value={form.financing_status} onChange={(e) => upd({ financing_status: e.target.value })} /></EditField>
+        <EditField label="Next action"><input className="input" value={form.next_action} onChange={(e) => upd({ next_action: e.target.value })} /></EditField>
+        <div className="sm:col-span-2">
+          <EditField label="Message / notes"><textarea className="textarea min-h-[80px]" value={form.message} onChange={(e) => upd({ message: e.target.value })} /></EditField>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function EditField({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-xs font-medium text-faint">{label}</span>
+      {children}
+    </label>
   );
 }

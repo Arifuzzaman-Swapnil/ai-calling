@@ -39,6 +39,7 @@ function KnowledgeCard() {
   const toast = useToast();
   const { data, isLoading } = useQuery({ queryKey: ["knowledge"], queryFn: api.getKnowledge });
   const [url, setUrl] = useState("");
+  const [text, setText] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: ["knowledge"] });
 
@@ -51,6 +52,11 @@ function KnowledgeCard() {
     mutationFn: (f: File) => api.addKnowledgeFile(f),
     onSuccess: () => { refresh(); toast.success("File uploaded"); },
     onError: () => toast.error("Couldn’t upload file"),
+  });
+  const addText = useMutation({
+    mutationFn: () => api.addKnowledgeText(text),
+    onSuccess: () => { setText(""); refresh(); toast.success("Text added"); },
+    onError: () => toast.error("Couldn’t add text"),
   });
   const del = useMutation({
     mutationFn: (id: number) => api.deleteKnowledge(id),
@@ -80,7 +86,7 @@ function KnowledgeCard() {
   return (
     <Card
       title="Knowledge base"
-      subtitle="Your agent answers only from these sources (website + PDF/DOCX)."
+      subtitle="Your agent answers only from these sources — website, PDF/DOCX, pasted text, or website screenshots (read on Rebuild). Click Rebuild after adding."
       icon={<BookOpen className="h-5 w-5" />}
     >
       <div className="flex flex-wrap items-center gap-3 text-sm">
@@ -101,10 +107,22 @@ function KnowledgeCard() {
         </button>
       </div>
       <div>
-        <input ref={fileRef} type="file" accept=".pdf,.docx,.md,.txt" className="hidden"
-          onChange={(e) => { const f = e.target.files?.[0]; if (f) addFile.mutate(f); e.target.value = ""; }} />
+        <input ref={fileRef} type="file" multiple accept=".pdf,.docx,.md,.txt,.png,.jpg,.jpeg,.webp,.gif" className="hidden"
+          onChange={(e) => { Array.from(e.target.files ?? []).forEach((f) => addFile.mutate(f)); e.target.value = ""; }} />
         <button className="btn-outline" disabled={addFile.isPending} onClick={() => fileRef.current?.click()}>
-          <Upload className="h-4 w-4" /> {addFile.isPending ? "Uploading…" : "Upload PDF / DOCX"}
+          <Upload className="h-4 w-4" /> {addFile.isPending ? "Uploading…" : "Upload PDF / DOCX / screenshot"}
+        </button>
+      </div>
+      <div>
+        <textarea
+          className="textarea min-h-[90px] w-full"
+          placeholder="Or paste text copied from your website — services, service area, hours, contact, FAQ…"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+        />
+        <button className="btn-outline mt-2" disabled={text.trim().length < 20 || addText.isPending}
+          onClick={() => addText.mutate()}>
+          <Plus className="h-4 w-4" /> {addText.isPending ? "Adding…" : "Add pasted text"}
         </button>
       </div>
 

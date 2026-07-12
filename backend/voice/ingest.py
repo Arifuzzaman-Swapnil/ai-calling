@@ -80,11 +80,25 @@ def _gather_for_tenant(tenant, include_default_files=False) -> tuple[list[tuple[
                 else:
                     src.status = "error: little text — JS-rendered site? Add a PDF/FAQ instead"
                 src.chunks = total
+            elif src.kind == "text":
+                # Pasted raw text — the content IS the extracted text (no file, no network).
+                text = (src.content or "").strip()
+                good = [ch for ch in rag.chunk_text(text) if not rag.is_low_value_text(ch)]
+                for ch in good:
+                    items.append((label, src.title or label, ch))
+                src.status = "ingested" if good else "error: not enough text"
+                src.chunks = len(good)
             else:
-                fileobj = src.file.open("rb") if src.file else None
-                text = extract.extract_source(kind=src.kind, fileobj=fileobj, url=src.url)
-                if fileobj:
-                    fileobj.close()
+                if src.kind == "screenshot" and (src.content or "").strip():
+                    # Cached vision transcription — don't re-run (re-bill) OCR every rebuild.
+                    text = src.content
+                else:
+                    fileobj = src.file.open("rb") if src.file else None
+                    text = extract.extract_source(kind=src.kind, fileobj=fileobj, url=src.url, tenant=tenant)
+                    if fileobj:
+                        fileobj.close()
+                    if src.kind == "screenshot":
+                        src.content = text  # cache the OCR so future rebuilds skip the vision call
                 good = [ch for ch in rag.chunk_text(text) if not rag.is_low_value_text(ch)]
                 for ch in good:
                     items.append((label, src.title or label, ch))
@@ -136,7 +150,7 @@ def rebuild_knowledge(tenant, include_default_files=False) -> dict:
             ])
 
     for s in touched:
-        s.save(update_fields=["status", "chunks"])
+        s.save(update_fields=["status", "chunks", "content"])  # content persists cached screenshot OCR
 
     cfg = getattr(tenant, "config", None)
     if cfg:

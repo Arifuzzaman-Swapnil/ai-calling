@@ -25,7 +25,11 @@ urlpatterns = [
 
     # ── Frontend read / action API (Part C-1) ──
     path("leads", views.LeadListView.as_view(), name="leads-list"),
-    path("leads/<int:pk>", views.LeadDetailView.as_view(), name="lead-detail"),
+    # Bin (admin-only) — declared before <int:pk> for clarity (the int converter won't match "bin").
+    path("leads/bin", views.LeadBinView.as_view(), name="leads-bin"),
+    path("leads/bin/<int:pk>/restore", views.lead_restore, name="lead-restore"),
+    path("leads/bin/<int:pk>", views.lead_purge, name="lead-purge"),
+    path("leads/<int:pk>", views.LeadDetailView.as_view(), name="lead-detail"),  # GET/PATCH/DELETE
     path("leads/<int:pk>/call", views.lead_call, name="lead-call"),
     path("leads/<int:pk>/dnc", views.lead_dnc, name="lead-dnc"),
     path("leads/<int:pk>/script", views.lead_script, name="lead-script"),

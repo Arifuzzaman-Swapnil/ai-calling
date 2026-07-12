@@ -44,12 +44,15 @@ from crm.serializers import (
     AppointmentSerializer,
     GoogleEventSerializer,
     IntakeSerializer,
+    LeadBinSerializer,
     LeadDetailSerializer,
+    LeadEditSerializer,
     LeadListSerializer,
     LeadSummarySerializer,
     TaskSerializer,
     TimeOffSerializer,
 )
+from tenants.permissions import IsTenantAdmin
 from crm.services import booking, google_calendar, scheduling
 from crm.services.lead_score import score_lead
 from crm.services.retell import trigger_outbound_call
@@ -707,7 +710,8 @@ class LeadListView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        qs = Lead.objects.filter(tenant=require_tenant(self.request)).order_by("-created_at")
+        # is_deleted=False hides binned leads from the normal list (they live in the admin bin).
+        qs = Lead.objects.filter(tenant=require_tenant(self.request), is_deleted=False).order_by("-created_at")
         p = self.request.query_params
         if p.get("status"):
             qs = qs.filter(status=p["status"])
@@ -732,20 +736,122 @@ class LeadListView(generics.ListAPIView):
         return qs
 
 
-class LeadDetailView(generics.RetrieveAPIView):
-    """GET /api/leads/<id> — full record with nested calls/appointments/messages."""
-    serializer_class = LeadDetailSerializer
+def _lead_diff(before: dict, after: dict) -> dict:
+    """{field: [old, new]} for changed fields only, JSON-normalized for the AuditLog metadata."""
+    from datetime import date, datetime
+
+    def norm(v):
+        if isinstance(v, (datetime, date)):
+            return v.isoformat()
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            return v
+        return str(v)
+
+    out = {}
+    for f in before:
+        b, a = norm(before[f]), norm(after.get(f))
+        if b != a:
+            if isinstance(b, str) and len(b) > 500:
+                b = b[:500] + "…"
+            if isinstance(a, str) and len(a) > 500:
+                a = a[:500] + "…"
+            out[f] = [b, a]
+    return out
+
+
+class LeadDetailView(generics.RetrieveUpdateDestroyAPIView):
+    """GET /api/leads/<id> — full record; PATCH — edit; DELETE — soft-delete to the bin.
+
+    DELETE never hard-deletes (that would CASCADE away calls/consent/appointments) — it flips the
+    soft-delete flag so an admin can restore or purge from the bin. Every edit/delete is audited.
+    """
     permission_classes = [IsAuthenticated]
+    http_method_names = ["get", "patch", "delete"]  # drop PUT — avoid a full-replace update
 
     def get_queryset(self):
-        return Lead.objects.filter(tenant=require_tenant(self.request))
+        # is_deleted=False → a lead already in the bin can't be viewed/edited/re-deleted here.
+        return Lead.objects.filter(tenant=require_tenant(self.request), is_deleted=False)
+
+    def get_serializer_class(self):
+        return LeadEditSerializer if self.request.method == "PATCH" else LeadDetailSerializer
+
+    def perform_update(self, serializer):
+        lead = serializer.instance
+        fields = LeadEditSerializer.Meta.fields
+        before = {f: getattr(lead, f) for f in fields}
+        phone_before = lead.phone
+        lead = serializer.save()
+        # phone changed → clear phone_hash so save() recomputes it (dedupe/intake rely on the hash).
+        if lead.phone != phone_before:
+            lead.phone_hash = ""
+            lead.save(update_fields=["phone_hash", "updated_at"])
+        after = {f: getattr(lead, f) for f in fields}
+        changes = _lead_diff(before, after)
+        if changes:
+            from tenants import audit
+            audit.log("lead.updated", request=self.request, tenant=lead.tenant,
+                      target_type="lead", target_id=lead.id, changes=changes)
+
+    def perform_destroy(self, instance):
+        instance.soft_delete(self.request.user)
+        from tenants import audit
+        audit.log("lead.deleted", request=self.request, tenant=instance.tenant,
+                  target_type="lead", target_id=instance.id,
+                  snapshot={"first_name": instance.first_name, "last_name": instance.last_name,
+                            "phone": instance.phone, "email": instance.email, "status": instance.status})
+
+
+class LeadBinView(generics.ListAPIView):
+    """GET /api/leads/bin — admin-only list of binned leads for THIS tenant (never cross-tenant)."""
+    serializer_class = LeadBinSerializer
+    permission_classes = [IsTenantAdmin]
+
+    def get_queryset(self):
+        return (Lead.objects
+                .filter(tenant=require_tenant(self.request), is_deleted=True)
+                .order_by("-deleted_at"))
+
+
+@api_view(["POST"])
+@permission_classes([IsTenantAdmin])
+def lead_restore(request, pk):
+    """POST /api/leads/bin/<id>/restore — admin restores a binned lead."""
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request), is_deleted=True).first()
+    if not lead:
+        return Response({"error": "lead not found in bin"}, status=status.HTTP_404_NOT_FOUND)
+    lead.restore()
+    from tenants import audit
+    audit.log("lead.restored", request=request, tenant=lead.tenant, target_type="lead", target_id=lead.id)
+    return Response({"ok": True})
+
+
+@api_view(["DELETE"])
+@permission_classes([IsTenantAdmin])
+def lead_purge(request, pk):
+    """DELETE /api/leads/bin/<id> — admin PERMANENTLY deletes a binned lead (hard delete + cascade).
+
+    Only reachable for leads already in the bin (is_deleted=True), so an active lead can never be
+    hard-deleted by mistake. A snapshot is audited BEFORE deletion (the AuditLog row outlives the
+    cascade), but the call transcripts / consent trail are gone for good — hence admin-only + bin-only.
+    """
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request), is_deleted=True).first()
+    if not lead:
+        return Response({"error": "lead not found in bin"}, status=status.HTTP_404_NOT_FOUND)
+    from tenants import audit
+    snapshot = {"first_name": lead.first_name, "last_name": lead.last_name,
+                "phone": lead.phone, "email": lead.email, "status": lead.status}
+    audit.log("lead.purged", request=request, tenant=lead.tenant, target_type="lead",
+              target_id=lead.id, snapshot=snapshot)
+    lead.delete()
+    return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def lead_call(request, pk):
     """POST /api/leads/<id>/call — manual "Call now" (spec §3)."""
-    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request)).first()
+    # is_deleted=False: never dial a binned lead (a stale tab or direct API call must 404).
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request), is_deleted=False).first()
     if not lead:
         return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
     result = trigger_outbound_call(lead, call_type=request.data.get("call_type", "re-engage"))
@@ -813,7 +919,8 @@ def lead_send_message(request, pk):
     from crm.serializers import MessageSerializer
     from crm.utils.consent import can_email, can_sms
 
-    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request)).first()
+    # is_deleted=False: never message a binned lead.
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request), is_deleted=False).first()
     if not lead:
         return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
     channel = (request.data.get("channel") or "sms").lower()
@@ -1020,7 +1127,7 @@ def metrics(request):
     from crm.models import LeadStatus, UrgencyScore
 
     tenant = require_tenant(request)
-    leads = Lead.objects.filter(tenant=tenant)
+    leads = Lead.objects.filter(tenant=tenant, is_deleted=False)  # metrics exclude binned leads
     total = leads.count()
     by_status = {s: leads.filter(status=s).count() for s, _ in LeadStatus.choices}
     by_score = {s: leads.filter(urgency_score=s).count() for s, _ in UrgencyScore.choices}

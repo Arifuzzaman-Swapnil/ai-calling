@@ -182,7 +182,7 @@ def retry_call_task(lead_id: int, attempt: int):
     from crm.services.retell import trigger_outbound_call
 
     lead = Lead.objects.filter(id=lead_id).first()
-    if not lead or lead.is_dnc:
+    if not lead or lead.is_dnc or lead.is_deleted:  # never auto-dial a binned lead
         return
     if attempt > 3:
         # Exhausted voice attempts → switch to SMS follow-up.

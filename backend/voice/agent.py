@@ -362,14 +362,26 @@ def respond(session, user_text: str) -> str:
     client = _client()
     model = tenancy.openai_model()
 
+    # Newer OpenAI "reasoning" models (gpt-5.x, o-series) speak a different dialect: they reject
+    # `temperature` and `max_tokens`, use `max_completion_tokens`, and take a `reasoning_effort`.
+    # Keep reasoning minimal so a live phone call stays responsive (thinking = latency + tokens).
+    is_reasoning = model.startswith(("gpt-5", "o1", "o3", "o4"))
+    create_kwargs = dict(
+        model=model,
+        messages=session.messages,  # same list object — tool-hop appends are picked up
+        tools=tools.OPENAI_TOOLS,
+    )
+    if is_reasoning:
+        # gpt-5.x uses max_completion_tokens (not max_tokens) and rejects `temperature`. It also
+        # rejects `reasoning_effort` alongside function tools in /chat/completions ("use the
+        # Responses API"), so we omit it and let the model use its default reasoning.
+        create_kwargs["max_completion_tokens"] = _MAX_REPLY_TOKENS
+    else:
+        create_kwargs["temperature"] = 0.5
+        create_kwargs["max_tokens"] = _MAX_REPLY_TOKENS  # concise-reply backstop
+
     for _ in range(_MAX_TOOL_HOPS):
-        resp = client.chat.completions.create(
-            model=model,
-            messages=session.messages,
-            tools=tools.OPENAI_TOOLS,
-            temperature=0.5,
-            max_tokens=_MAX_REPLY_TOKENS,  # concise-reply backstop (provider-independent)
-        )
+        resp = client.chat.completions.create(**create_kwargs)
         _meter_tokens(session, resp)
         msg = resp.choices[0].message
 
@@ -424,8 +436,14 @@ def apply_interrupt(session, utterance_until_interrupt: str) -> None:
         return
 
     full = (session.messages[idx].get("content") or "").strip()
-    if spoken == full:
+    if not spoken or spoken == full:
         return  # caller barged in after the agent had finished — nothing was cut off
+    # Only trim if what was heard is an actual PREFIX of this reply (the caller barged in partway
+    # through IT). A non-prefix `spoken` came from a different utterance — e.g. an un-interruptible
+    # "thinking" filler the provider still reported — and must NEVER overwrite the real reply's
+    # content/transcript (that would make the model think it said the filler and repeat the turn).
+    if not full.lower().startswith(spoken.lower()):
+        return
     session.messages[idx]["content"] = spoken
 
     # Keep the saved transcript faithful too: the trailing assistant line is this same turn.
