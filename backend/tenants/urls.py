@@ -1,7 +1,7 @@
 from django.urls import path
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from tenants import admin_views, auth_views, config_views, kb_views, sheets_views, test_views, team_views, onboarding_views, template_views, campaign_views
+from tenants import admin_views, auth_views, config_views, kb_views, sheets_views, test_views, team_views, onboarding_views, template_views, campaign_views, prompt_views
 
 urlpatterns = [
     path("auth/signup", auth_views.signup, name="signup"),
@@ -58,6 +58,12 @@ urlpatterns = [
     path("settings/templates/preview", template_views.preview_template, name="template-preview"),
     path("settings/templates/test", template_views.test_send_template, name="template-test"),
     
+    # Prompt versioning + A/B (admin only)
+    path("settings/prompts", prompt_views.AgentPromptListCreate.as_view(), name="prompts"),
+    path("settings/prompts/<int:pk>", prompt_views.AgentPromptDetail.as_view(), name="prompt-detail"),
+    path("settings/prompts/<int:pk>/activate", prompt_views.activate_prompt, name="prompt-activate"),
+    path("settings/prompts/<int:pk>/deactivate", prompt_views.deactivate_prompt, name="prompt-deactivate"),
+
     # Campaigns
     path("settings/campaigns", campaign_views.CampaignListCreate.as_view(), name="campaign-list"),
     path("settings/campaigns/<int:pk>", campaign_views.CampaignDetail.as_view(), name="campaign-detail"),

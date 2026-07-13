@@ -4,6 +4,34 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Prompt versioning + A/B management (admin UI + API)
+
+The `AgentPrompt` model (versioned prompts, weighted A/B selection via `active_prompt`) existed, but
+there was no way to author, activate, or A/B-manage versions from the app — only industry templates
+ever created them. Now there's a full admin UI + API.
+
+- **Backend** (`tenants/prompt_views.py`, admin-only `IsTenantAdmin`, tenant-scoped): list + create
+  (`GET`/`POST /settings/prompts` — new versions auto-increment and start **inactive** as drafts, so
+  authoring never disrupts live calls); edit/delete (`GET`/`PATCH`/`DELETE /settings/prompts/<id>`);
+  **activate** (`POST …/activate` — **exclusive by default** = the sole live prompt; `{exclusive:
+  false, weight}` adds it to a weighted A/B pool); **deactivate** (falls back to the tenant base
+  prompt / bundled default). Selection is read fresh from the DB per call, so activation takes effect
+  on the **next call, no restart**. 6 API tests (auto-version, exclusive activate, A/B pool,
+  deactivate fallback, member-forbidden 403, tenant-isolation 404).
+- **Frontend**: a new admin-only **Prompts** page (Layers nav, gated like the Bin) — version list with
+  live/weight badges + char counts, a full-height editor, and Create / Save / Make live / Add to A/B /
+  Take offline / Delete actions, plus a banner showing exactly what's live. Client + types + route +
+  nav wired; `tsc` clean.
+
+This closes the loop with the eval harness: author a version here, then measure it with
+`eval_agent --prompt-id <id>` before making it live.
+
+Files: `tenants/prompt_views.py` (new), `tenants/urls.py`, `tenants/tests/test_prompts.py` (new),
+`frontend/src/pages/Prompts.tsx` (new), `frontend/src/{api/client,types,App}.tsx`,
+`frontend/src/components/Sidebar.tsx`. No migration.
+
+---
+
 ## 2026-07-13 — Turn-taking / silence policy (no more dead air)
 
 ConversationRelay emits no "caller went quiet" event, so a silent caller left the agent waiting in

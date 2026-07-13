@@ -60,6 +60,18 @@ export interface CallLog {
   analysis?: CallAnalysis | null;
 }
 
+export interface AgentPrompt {
+  id: number;
+  name: string;
+  content: string;
+  version: number;
+  is_active: boolean;
+  weight: number;
+  char_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface CallAnalysis {
   ai_score: number | null;
   hallucination_detected: boolean;

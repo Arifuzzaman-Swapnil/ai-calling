@@ -1,6 +1,7 @@
 import axios from "axios";
 
 import type {
+  AgentPrompt,
   Appointment,
   AvailabilitySlots,
   BinnedLead,
@@ -342,6 +343,18 @@ export const api = {
     http.post<{ reply: string }>("/agent/test/turn", { session_id, text }).then((r) => r.data),
   testEnd: (session_id: string) =>
     http.post("/agent/test/end", { session_id }).then((r) => r.data),
+
+  // ── prompt versions + A/B (tenant admin) ──
+  listPrompts: () => http.get<AgentPrompt[]>("/settings/prompts").then((r) => r.data),
+  createPrompt: (p: { name: string; content: string }) =>
+    http.post<AgentPrompt>("/settings/prompts", p).then((r) => r.data),
+  updatePrompt: (id: number, p: Partial<Pick<AgentPrompt, "name" | "content" | "weight">>) =>
+    http.patch<AgentPrompt>(`/settings/prompts/${id}`, p).then((r) => r.data),
+  deletePrompt: (id: number) => http.delete(`/settings/prompts/${id}`).then((r) => r.data),
+  activatePrompt: (id: number, opts?: { exclusive?: boolean; weight?: number }) =>
+    http.post<AgentPrompt>(`/settings/prompts/${id}/activate`, opts ?? {}).then((r) => r.data),
+  deactivatePrompt: (id: number) =>
+    http.post<AgentPrompt>(`/settings/prompts/${id}/deactivate`, {}).then((r) => r.data),
 
   // ── platform admin (staff only) ──
   adminTenants: () =>

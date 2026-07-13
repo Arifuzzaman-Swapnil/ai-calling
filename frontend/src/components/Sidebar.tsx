@@ -2,6 +2,7 @@ import {
   CalendarCheck,
   CalendarDays,
   ExternalLink,
+  Layers,
   LayoutDashboard,
   Mic,
   PhoneCall,
@@ -39,7 +40,8 @@ export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const isTenantAdmin = user?.role === "owner" || user?.role === "admin";
   const items: NavItem[] = [
     ...NAV,
-    // Admin-only bin — visible to tenant owner/admin (matches the backend IsTenantAdmin guard).
+    // Admin-only pages — visible to tenant owner/admin (matches the backend IsTenantAdmin guard).
+    ...(isTenantAdmin ? [{ to: "/prompts", label: "Prompts", icon: Layers } as NavItem] : []),
     ...(isTenantAdmin ? [{ to: "/leads/bin", label: "Bin", icon: Trash2 } as NavItem] : []),
     ...(user?.is_staff ? [{ to: "/admin", label: "Platform admin", icon: ShieldCheck } as NavItem] : []),
   ];
