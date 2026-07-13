@@ -41,6 +41,7 @@ class Session:
     excluded_weekdays: list = field(default_factory=list)  # Mon=0..Sun=6 the caller has ruled out
     earliest_date: str = ""          # ISO floor, e.g. "not until next week"
     time_of_day: str = ""            # 'morning' | 'afternoon' | 'evening' | ''
+    prompt_id: int | None = None     # which AgentPrompt version drove this call (A/B outcome reporting)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))

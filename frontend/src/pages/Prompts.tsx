@@ -8,6 +8,8 @@ import type { AgentPrompt } from "../types";
 export default function Prompts() {
   const qc = useQueryClient();
   const { data: prompts = [], isLoading } = useQuery({ queryKey: ["prompts"], queryFn: api.listPrompts });
+  const { data: report = [] } = useQuery({ queryKey: ["prompt-report"], queryFn: api.promptReport });
+  const stats = new Map(report.map((r) => [r.prompt_id, r]));
 
   const [sel, setSel] = useState<number | "new" | null>(null);
   const [name, setName] = useState("");
@@ -104,6 +106,20 @@ export default function Prompts() {
                   <span>·</span>
                   <span>{p.char_count.toLocaleString()} chars</span>
                 </div>
+                {(() => {
+                  const s = stats.get(p.id);
+                  if (!s || s.calls === 0) return null;
+                  return (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted">
+                      <span>{s.calls} call{s.calls === 1 ? "" : "s"}</span>
+                      <span className="font-medium text-ink">{Math.round(s.booking_rate * 100)}% booked</span>
+                      {s.avg_ai_score != null && <span>QA {s.avg_ai_score}</span>}
+                      {s.hallucination_rate > 0 && (
+                        <span className="text-red-600">{Math.round(s.hallucination_rate * 100)}% halluc.</span>
+                      )}
+                    </div>
+                  );
+                })()}
               </button>
             </li>
           ))}

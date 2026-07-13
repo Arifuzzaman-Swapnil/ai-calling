@@ -4,6 +4,28 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — A/B outcome reporting on real calls (per prompt version)
+
+The `AgentPrompt` A/B split could be measured **offline** (eval harness) but never on **real
+outcomes** — because `CallLog.prompt` was never populated. Now every call records the version that
+drove it, and the Prompts page shows how each performed live.
+
+- **Recording**: `agent.init_session` selects the A/B prompt **once**, stamps `session.prompt_id`, and
+  passes the object down so `_base_prompt` doesn't re-roll the weighted choice and record a mismatch;
+  `postcall.save_call` writes it to `CallLog.prompt`.
+- **Report**: `GET /settings/prompts/report` (admin) aggregates per version — call volume, **booking
+  rate**, avg **AI QA score**, avg objection score, and **hallucination rate**.
+- **Prompts page**: each version card shows "N calls · X% booked · QA Y · Z% halluc.", so an A/B
+  winner is visible on **real** results, not just the offline eval.
+- 3 new tests (init_session records the version; report aggregates rate/score/hallucination) + the
+  existing 6. `tsc` clean.
+
+Files: `voice/agent.py`, `voice/state.py`, `voice/postcall.py`, `tenants/prompt_views.py`,
+`tenants/urls.py`, `tenants/tests/test_prompts.py`, `frontend/src/pages/Prompts.tsx`,
+`frontend/src/{api/client,types}.ts`. No migration.
+
+---
+
 ## 2026-07-13 — Scheduling respects the owner's real Google Calendar (no double-booking)
 
 Availability was computed from our own DB only (booked Appointments + TimeOff) — it **ignored the

@@ -72,6 +72,19 @@ export interface AgentPrompt {
   updated_at: string;
 }
 
+export interface PromptReportRow {
+  prompt_id: number;
+  name: string;
+  version: number | null;
+  is_active: boolean;
+  calls: number;
+  booked: number;
+  booking_rate: number;
+  avg_ai_score: number | null;
+  avg_objection_score: number | null;
+  hallucination_rate: number;
+}
+
 export interface CallAnalysis {
   ai_score: number | null;
   hallucination_detected: boolean;

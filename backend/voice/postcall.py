@@ -61,6 +61,10 @@ def save_call(session):
         "transcript": transcript,
         "summary": _ai_summary(session, transcript),
     }
+    # Record which prompt VERSION drove this call, for per-version A/B outcome reporting. Only when
+    # set (don't null a version already stamped on the dial-time row).
+    if getattr(session, "prompt_id", None):
+        defaults["prompt_id"] = session.prompt_id
     call_log = (
         CallLog.objects.filter(retell_call_id=key).first()
         or CallLog.objects.filter(lead=lead, provider=prefix)

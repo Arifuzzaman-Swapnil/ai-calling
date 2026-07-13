@@ -2,6 +2,7 @@ import axios from "axios";
 
 import type {
   AgentPrompt,
+  PromptReportRow,
   Appointment,
   AvailabilitySlots,
   BinnedLead,
@@ -346,6 +347,8 @@ export const api = {
 
   // ── prompt versions + A/B (tenant admin) ──
   listPrompts: () => http.get<AgentPrompt[]>("/settings/prompts").then((r) => r.data),
+  promptReport: () =>
+    http.get<{ report: PromptReportRow[] }>("/settings/prompts/report").then((r) => r.data.report),
   createPrompt: (p: { name: string; content: string }) =>
     http.post<AgentPrompt>("/settings/prompts", p).then((r) => r.data),
   updatePrompt: (id: number, p: Partial<Pick<AgentPrompt, "name" | "content" | "weight">>) =>

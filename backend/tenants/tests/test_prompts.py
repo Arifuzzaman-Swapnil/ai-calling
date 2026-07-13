@@ -3,9 +3,9 @@ from django.contrib.auth import get_user_model
 from django.urls import reverse
 from rest_framework.test import APITestCase
 
-from crm.models import AgentPrompt
+from crm.models import AgentPrompt, CallAnalysis, CallLog, Disposition, Lead
 from tenants.models import Tenant, TenantConfig, TenantMembership
-from voice import tenancy
+from voice import agent, state as state_mod, tenancy
 
 
 class PromptVersioningTests(APITestCase):
@@ -70,3 +70,40 @@ class PromptVersioningTests(APITestCase):
         self.client.force_authenticate(other)
         # owner2 must not see or edit owner1's prompt
         self.assertEqual(self.client.get(reverse("prompt-detail", args=[a["id"]])).status_code, 404)
+
+    def test_init_session_records_prompt_version(self):
+        p = self._create("v1", "Hello prompt for {{business_name}}.").data
+        self.client.post(reverse("prompt-activate", args=[p["id"]]))
+        lead = Lead.objects.create(tenant=self.tenant, first_name="X",
+                                   phone="+16170001111", lead_source="test")
+        sess = state_mod.Session(call_sid="s1", tenant_id=self.tenant.id, lead_id=lead.id,
+                                 phone=lead.phone, is_test=True)
+        agent.init_session(sess)
+        self.assertEqual(sess.prompt_id, p["id"])  # the live version is recorded on the session
+        state_mod.pop("s1")
+
+    def test_report_aggregates_per_version(self):
+        a = self._create("v1", "one").data
+        b = self._create("v2", "two").data
+        lead = Lead.objects.create(tenant=self.tenant, first_name="L", lead_source="test")
+        # version a: 2 calls, 1 booked, scores 90 & 70, one hallucination
+        for disp, score, hall in [(Disposition.BOOKED, 90, False),
+                                  (Disposition.QUALIFIED_MANUAL, 70, True)]:
+            cl = CallLog.objects.create(tenant=self.tenant, lead=lead, prompt_id=a["id"],
+                                        disposition=disp, status="ended")
+            CallAnalysis.objects.create(call_log=cl, ai_score=score, hallucination_detected=hall,
+                                        objection_handling_score=80)
+        # version b: 1 call, 0 booked
+        CallLog.objects.create(tenant=self.tenant, lead=lead, prompt_id=b["id"],
+                               disposition=Disposition.QUALIFIED_MANUAL, status="ended")
+
+        report = self.client.get(reverse("prompt-report")).data["report"]
+        ra = next(x for x in report if x["prompt_id"] == a["id"])
+        self.assertEqual(ra["calls"], 2)
+        self.assertEqual(ra["booked"], 1)
+        self.assertEqual(ra["booking_rate"], 0.5)
+        self.assertEqual(ra["avg_ai_score"], 80.0)      # (90 + 70) / 2
+        self.assertEqual(ra["hallucination_rate"], 0.5)
+        rb = next(x for x in report if x["prompt_id"] == b["id"])
+        self.assertEqual(rb["calls"], 1)
+        self.assertEqual(rb["booking_rate"], 0.0)

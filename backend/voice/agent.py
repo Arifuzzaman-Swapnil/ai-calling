@@ -40,12 +40,18 @@ def _default_prompt() -> str:
         return f"You are {agent}, a friendly assistant for {biz}."
 
 
-def _base_prompt(tenant=None) -> str:
+_UNSET = object()
+
+
+def _base_prompt(tenant=None, prompt_obj=_UNSET) -> str:
     """Base prompt for the LIVE call, most-specific first:
       tenant's active AgentPrompt (A/B-selected)  →  TenantConfig.agent_prompt  →  bundled default.
     Wiring active_prompt() in here is what makes a tenant's own prompt actually reach the
-    realtime/relay conversation — previously it was only consulted for provider dial config."""
-    prompt_obj = tenancy.active_prompt(tenant)
+    realtime/relay conversation — previously it was only consulted for provider dial config.
+    Pass `prompt_obj` (the ALREADY-selected AgentPrompt, or None) to avoid re-rolling a weighted A/B
+    choice — so the version recorded on the CallLog matches the one actually used."""
+    if prompt_obj is _UNSET:
+        prompt_obj = tenancy.active_prompt(tenant)
     if prompt_obj and getattr(prompt_obj, "content", ""):
         return prompt_obj.content
     cfg = tenancy.config_for(tenant)
@@ -253,10 +259,11 @@ def _history_context(lead) -> str:
             "naturally, don't re-qualify from scratch)\n" + "\n".join(lines))
 
 
-def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None) -> str:
-    """Rendered prompt: placeholders substituted + concrete date context + caller context."""
+def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None, prompt_obj=_UNSET) -> str:
+    """Rendered prompt: placeholders substituted + concrete date context + caller context.
+    `prompt_obj` is the already-selected AgentPrompt (or None); passing it avoids re-rolling A/B."""
     subs = _substitutions(lead, tenant)
-    base = _render(_base_prompt(tenant), subs)
+    base = _render(_base_prompt(tenant, prompt_obj), subs)
 
     ctx = ["", _date_context(lead, tenant), "", "## Known caller context (use naturally; phone is the identifier)"]
     if lead:
@@ -328,7 +335,13 @@ def init_session(session):
     script = _resolve_call_script(session, lead)
     if hasattr(session, "script"):
         session.script = script
-    session.messages = [{"role": "system", "content": system_prompt(lead, tenant, script=script)}]
+    # Select the A/B prompt ONCE and record which version this call used (for per-version outcome
+    # reporting). Passing the object down avoids re-rolling the weighted choice in _base_prompt.
+    prompt_obj = tenancy.active_prompt(tenant)
+    if hasattr(session, "prompt_id"):
+        session.prompt_id = getattr(prompt_obj, "id", None)
+    session.messages = [{"role": "system",
+                         "content": system_prompt(lead, tenant, script=script, prompt_obj=prompt_obj)}]
     # The caller ALREADY heard the welcome greeting (the provider speaks welcomeGreeting before
     # the WS opens). Seed it as the assistant's first turn so the model KNOWS it has greeted and
     # continues the conversation — instead of opening with a second greeting/introduction, which

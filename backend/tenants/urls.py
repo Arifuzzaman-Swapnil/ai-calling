@@ -60,6 +60,7 @@ urlpatterns = [
     
     # Prompt versioning + A/B (admin only)
     path("settings/prompts", prompt_views.AgentPromptListCreate.as_view(), name="prompts"),
+    path("settings/prompts/report", prompt_views.prompt_report, name="prompt-report"),
     path("settings/prompts/<int:pk>", prompt_views.AgentPromptDetail.as_view(), name="prompt-detail"),
     path("settings/prompts/<int:pk>/activate", prompt_views.activate_prompt, name="prompt-activate"),
     path("settings/prompts/<int:pk>/deactivate", prompt_views.deactivate_prompt, name="prompt-deactivate"),

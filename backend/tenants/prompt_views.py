@@ -6,13 +6,13 @@ active ones (single active = always that prompt; several active = weighted A/B).
 version never disrupts live calls until it is explicitly activated. When NO version is active the
 agent falls back to TenantConfig.agent_prompt, then the bundled default (voice.agent._base_prompt).
 """
-from django.db.models import Max
+from django.db.models import Avg, Count, Max, Q
 from rest_framework import generics, serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from crm.models import AgentPrompt
+from crm.models import AgentPrompt, CallLog, Disposition
 from tenants.permissions import IsTenantAdmin
 from tenants.utils import require_tenant
 
@@ -79,6 +79,43 @@ def activate_prompt(request, pk):
             pass
     prompt.save(update_fields=["is_active", "weight", "updated_at"])
     return Response(AgentPromptSerializer(prompt).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated, IsTenantAdmin])
+def prompt_report(request):
+    """Per-version outcome report on REAL calls: how each prompt version actually performed —
+    call volume, booking rate, and the AI QA scores. Lets an A/B test be judged on live results,
+    not just the offline eval. Only calls stamped with a version (post this feature) are counted."""
+    tenant = require_tenant(request)
+    rows = (CallLog.objects.filter(tenant=tenant, prompt__isnull=False)
+            .values("prompt")
+            .annotate(
+                calls=Count("id"),
+                booked=Count("id", filter=Q(disposition=Disposition.BOOKED)),
+                avg_ai_score=Avg("analysis__ai_score"),
+                avg_objection=Avg("analysis__objection_handling_score"),
+                hallucinations=Count("analysis", filter=Q(analysis__hallucination_detected=True)),
+            ))
+    by_id = {p.id: p for p in AgentPrompt.objects.filter(tenant=tenant)}
+    report = []
+    for r in rows:
+        p = by_id.get(r["prompt"])
+        calls = r["calls"] or 0
+        report.append({
+            "prompt_id": r["prompt"],
+            "name": p.name if p else "(deleted version)",
+            "version": p.version if p else None,
+            "is_active": p.is_active if p else False,
+            "calls": calls,
+            "booked": r["booked"] or 0,
+            "booking_rate": round((r["booked"] or 0) / calls, 3) if calls else 0.0,
+            "avg_ai_score": round(r["avg_ai_score"], 1) if r["avg_ai_score"] is not None else None,
+            "avg_objection_score": round(r["avg_objection"], 1) if r["avg_objection"] is not None else None,
+            "hallucination_rate": round((r["hallucinations"] or 0) / calls, 3) if calls else 0.0,
+        })
+    report.sort(key=lambda x: (not x["is_active"], -(x["version"] or 0)))
+    return Response({"report": report})
 
 
 @api_view(["POST"])
