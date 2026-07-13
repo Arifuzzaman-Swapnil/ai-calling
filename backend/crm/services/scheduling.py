@@ -90,11 +90,30 @@ def _timeoff_intervals(start_utc: datetime, end_utc: datetime, tenant=None) -> l
     return [(t.start, t.end) for t in qs]
 
 
+def _google_intervals(start_utc: datetime, end_utc: datetime, tenant=None) -> list[tuple[datetime, datetime]]:
+    """Busy windows from the tenant's SYNCED Google Calendar (the owner's real calendar) overlapping
+    [start, end). This is what stops the AI from booking over an externally-created meeting — without
+    it, availability is computed from our own DB only. Timed events only: all-day events are usually
+    informational (birthdays/reminders), and genuine time off is modelled via TimeOff. Tenant-scoped;
+    a no-op for tenants with no Google account connected (their event cache is empty)."""
+    if tenant is None:
+        return []
+    from crm.models import GoogleCalendarEvent
+
+    qs = (GoogleCalendarEvent.objects
+          .filter(tenant=tenant, all_day=False, start__lt=end_utc, end__gt=start_utc)
+          .exclude(status="cancelled")
+          .only("start", "end"))
+    return [(e.start, e.end) for e in qs if e.start and e.end]
+
+
 def _busy_intervals(start_utc: datetime, end_utc: datetime, tenant=None) -> list[tuple[datetime, datetime]]:
-    """All windows that make a slot unavailable: booked appointments + day-offs."""
+    """All windows that make a slot unavailable: our booked appointments + day-offs + the tenant's
+    synced Google Calendar events (so we never double-book over the owner's real calendar)."""
     return (
         _booked_intervals(start_utc, end_utc, tenant=tenant)
         + _timeoff_intervals(start_utc, end_utc, tenant=tenant)
+        + _google_intervals(start_utc, end_utc, tenant=tenant)
     )
 
 

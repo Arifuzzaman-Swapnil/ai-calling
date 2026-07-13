@@ -4,6 +4,25 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Scheduling respects the owner's real Google Calendar (no double-booking)
+
+Availability was computed from our own DB only (booked Appointments + TimeOff) — it **ignored the
+tenant's synced Google Calendar**, so the AI could confidently offer and book "Thursday 2 PM" right
+on top of a real meeting already on the owner's calendar.
+
+- `crm/services/scheduling._google_intervals()` folds the tenant's synced `GoogleCalendarEvent`
+  windows into `_busy_intervals`, so `get_slots`, `is_free`, and `create_booking`'s conflict re-check
+  all avoid the owner's real commitments. **Timed events only** (all-day events are usually
+  informational — birthdays/reminders — and genuine time off is modelled via `TimeOff`);
+  **cancelled** events excluded; **tenant-scoped**; a **no-op** when no Google account is connected
+  (the event cache is empty).
+- 4 tests (`crm/tests/test_scheduling_google.py`): a timed event blocks the slot (both the offer and
+  `is_free`), all-day doesn't, cancelled doesn't, another tenant's calendar doesn't.
+
+Files: `crm/services/scheduling.py`, `crm/tests/test_scheduling_google.py`. No migration.
+
+---
+
 ## 2026-07-13 — Prompt versioning + A/B management (admin UI + API)
 
 The `AgentPrompt` model (versioned prompts, weighted A/B selection via `active_prompt`) existed, but
