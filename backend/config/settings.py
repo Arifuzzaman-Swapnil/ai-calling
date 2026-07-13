@@ -326,6 +326,9 @@ KB = {
 CALL_WINDOW_START_HOUR = env("CALL_WINDOW_START_HOUR")
 CALL_WINDOW_END_HOUR = env("CALL_WINDOW_END_HOUR")
 
+# Post-call QA: fire a `call.quality_alert` (webhook + Logs warning) when a call scores below this.
+QUALITY_ALERT_MIN_SCORE = env.int("QUALITY_ALERT_MIN_SCORE", default=50)
+
 # ─── Celery (optional in MVP) ───
 CELERY_ENABLED = env("CELERY_ENABLED")
 CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="redis://localhost:6379/0")

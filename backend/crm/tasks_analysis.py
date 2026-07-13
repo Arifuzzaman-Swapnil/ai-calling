@@ -33,6 +33,46 @@ def run_call_analysis(call_log_id: int, *, extract: bool = False) -> None:
             extract_lead_fields.delay(call_log_id)
 
 
+def _maybe_quality_alert(call_log, data: dict) -> None:
+    """Proactively flag a bad call so the team doesn't have to open every lead: fire a
+    `call.quality_alert` webhook + a tenant-tagged WARNING (surfaced on the Logs page) when the QA
+    score is below the threshold or a hallucination was detected. Never raises."""
+    from django.conf import settings
+
+    score = data.get("ai_score")
+    hallucination = bool(data.get("hallucination_detected"))
+    min_score = getattr(settings, "QUALITY_ALERT_MIN_SCORE", 50)
+    low = isinstance(score, (int, float)) and score < min_score
+    if not (low or hallucination):
+        return
+
+    tenant = call_log.tenant
+    reasons = ([f"low QA score {score}"] if low else []) + (["possible hallucination"] if hallucination else [])
+    reason = " + ".join(reasons)
+    try:
+        from tenants.logctx import set_current_tenant_id
+        if tenant is not None:
+            set_current_tenant_id(tenant.id)  # so this warning is attributed on the Logs page
+        logger.warning("Call quality alert — call %s (lead %s): %s. %s",
+                       call_log.id, call_log.lead_id, reason,
+                       data.get("improvement_suggestions") or "")
+    except Exception:
+        pass
+    try:
+        from tenants.webhooks import fire_webhook
+        if tenant is not None:
+            fire_webhook(tenant, "call.quality_alert", {
+                "call_id": call_log.id,
+                "lead_id": call_log.lead_id,
+                "ai_score": score,
+                "hallucination_detected": hallucination,
+                "reason": reason,
+                "improvement_suggestions": data.get("improvement_suggestions") or "",
+            })
+    except Exception:
+        logger.exception("quality-alert webhook failed for call %s", call_log.id)
+
+
 def _analysis_worker(call_log_id: int, extract: bool) -> None:
     from django.db import connection
     try:
@@ -100,6 +140,7 @@ def analyze_call_quality(self, call_log_id: int):
             objection_handling_score=data.get("objection_handling_score"),
             improvement_suggestions=str(data.get("improvement_suggestions") or "")
         )
+        _maybe_quality_alert(call_log, data)
         return "Success"
         
     except CallLog.DoesNotExist:

@@ -63,3 +63,29 @@ class CallAnalysisWireTests(TestCase):
         self.assertTrue(Thread.called)
         self.assertTrue(Thread.call_args.kwargs.get("daemon"))
         Thread.return_value.start.assert_called_once()
+
+    def _score(self, ai_score, hallucination=False):
+        fake_resp = MagicMock()
+        fake_resp.choices[0].message.content = json.dumps({
+            "ai_score": ai_score, "hallucination_detected": hallucination,
+            "objection_handling_score": 60, "improvement_suggestions": "..."})
+        fake_client = MagicMock()
+        fake_client.chat.completions.create.return_value = fake_resp
+        with patch("openai.OpenAI", return_value=fake_client), \
+             patch("crm.tasks_analysis.openai_key", return_value="sk-test"), \
+             patch("tenants.webhooks.fire_webhook") as wh:
+            analyze_call_quality.apply(args=[self.call.id])
+        return wh
+
+    def test_low_score_fires_quality_alert(self):
+        wh = self._score(ai_score=35)
+        wh.assert_called_once()
+        self.assertEqual(wh.call_args.args[1], "call.quality_alert")
+
+    def test_hallucination_fires_quality_alert_even_if_score_ok(self):
+        wh = self._score(ai_score=85, hallucination=True)
+        wh.assert_called_once()
+
+    def test_good_score_no_alert(self):
+        wh = self._score(ai_score=90)
+        wh.assert_not_called()

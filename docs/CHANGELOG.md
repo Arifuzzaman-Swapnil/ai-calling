@@ -4,6 +4,23 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Low-score / hallucination alerting on real calls
+
+Post-call QA scores every call now, but nobody was **notified** when a call went badly — you'd have
+to open each lead to notice. A bad call now proactively alerts the team.
+
+- `crm/tasks_analysis._maybe_quality_alert()` — after scoring, if the AI QA score is below
+  `QUALITY_ALERT_MIN_SCORE` (default 50, env-configurable) **or** a hallucination was detected, it
+  fires a **`call.quality_alert` webhook** (`call_id`, `lead_id`, `ai_score`, `reason`,
+  `improvement_suggestions`) **and** logs a **tenant-tagged WARNING** that surfaces on the Logs page.
+  Never raises.
+- 3 tests (`crm/tests/test_call_analysis.py`): low score fires, a hallucination fires even with an OK
+  score, a good score stays silent.
+
+Files: `crm/tasks_analysis.py`, `config/settings.py`, `crm/tests/test_call_analysis.py`. No migration.
+
+---
+
 ## 2026-07-13 — A/B outcome reporting on real calls (per prompt version)
 
 The `AgentPrompt` A/B split could be measured **offline** (eval harness) but never on **real
