@@ -18,9 +18,12 @@ from voice import tenancy, tools
 logger = logging.getLogger(__name__)
 
 _PROMPT_PATH = Path(settings.BASE_DIR) / "knowledge" / "agent_prompt_realestate.md"
-# Cap the tool-call chain per turn. Normal turns use 1–2; a lower cap keeps a confused model from
-# stacking several slow round-trips on a live call (latency), while still allowing lookup→answer.
-_MAX_TOOL_HOPS = 3
+# Cap the tool-call chain per turn. Normal turns use 1–2, but a booking legitimately chains
+# check_availability → book_appointment → confirm_booking (3 tool hops) and STILL needs one more
+# iteration to speak "you're all set" — at a cap of 3 that turn exhausts the loop and emits the
+# canned fallback instead of the confirmation (a real bug the eval harness caught). 5 leaves room
+# for that chain plus a lookup, while still stopping a confused model from looping indefinitely.
+_MAX_TOOL_HOPS = 5
 # Hard backstop on spoken reply length so a turn can't become a rambling paragraph on a phone
 # call. Brevity is driven mainly by the prompt; this just prevents runaway output. Generous
 # enough not to truncate normal replies or tool-call arguments.
@@ -113,8 +116,13 @@ def _next_slots_line(lead, tenant, tz) -> str:
 
         event_type = _event_type_for_lead(lead)
         now = djtz.now()
+        # Never proactively OFFER a slot sooner than the sales floor (day after tomorrow, per the
+        # scheduling rules) — otherwise the injected openings contradict the prompt's stated
+        # earliest-consultation policy and the agent offers a same-/next-day time it shouldn't.
+        floor = (now.astimezone(ZoneInfo(tz)) + timedelta(days=2)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
         # tenant= is required — without it the offered openings can leak another tenant's calendar.
-        slots = scheduling.get_slots(event_type, tz, now, now + timedelta(days=14), limit=3, tenant=tenant)
+        slots = scheduling.get_slots(event_type, tz, floor, now + timedelta(days=14), limit=3, tenant=tenant)
         if slots:
             pretty = ", ".join(s.strftime("%a %b %d at %I:%M %p").replace(" 0", " ") for s in slots)
             return f"- The next real openings are: {pretty}. Offer these (or call check_availability for more)."

@@ -4,6 +4,37 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Fixes from the first eval run (name discipline, DNC logging, booking robustness)
+
+The eval harness's first N=5 baseline surfaced four real issues on the current prompt (gpt-4o-mini).
+This closes them and re-verifies each with a before → after `--baseline` diff (no regressions).
+
+- **NAME GUARDRAIL strengthened.** The agent was saying "I understand, Trevor" on decline turns. The
+  ban now explicitly covers reactions/acknowledgments/apologies/agreements *including when the caller
+  declines or asks to stop*. **name-on-reaction on the hard-stop scenario: 0.00 → 1.00.**
+- **DNC opt-out is now logged.** On a do-not-call, the prompt now says the agent **must call the
+  `send_notification` tool on that turn** (was a softer "note it in"). **send_notification: 0.00 →
+  0.80** on the soft-no-then-stop path (still ~0.40 on an *immediate* first-utterance stop — a
+  gpt-4o-mini limitation; a code-level DNC safety net is the recommended follow-up).
+- **AI-disclosure line de-double-asked.** The playbook line literally modelled two questions
+  ("Want me to do that, or okay if I ask one quick thing first?") → now one ask.
+- **Offered openings respect the earliest-consultation floor.** `_next_slots_line` used only the
+  scheduling engine's 2-hour buffer, so it proactively offered same-/next-day slots that contradict
+  the prompt's "day after tomorrow" policy. It now starts the offered window at that floor.
+- **Booking no longer emits the canned fallback.** `_MAX_TOOL_HOPS` 3 → 5: a real booking chains
+  `check_availability → book_appointment → confirm_booking` (3 hops) and needs a 4th turn to say
+  "you're all set" — at a cap of 3 it exhausted the loop and spoke the "let me have someone follow
+  up" fallback instead. **no_sentinel on the scheduling scenario: 0.70 → 1.00.**
+- **Harness self-fix:** the eval judge is now fed the agent's tool calls, so a caller-proposed time
+  that was validated via `check_availability` is no longer false-flagged as "invented"
+  (grounding & scheduling_correct: 0 → 100). This was the reviewers' "false-fail a good agent" mode.
+
+Net: `scheduling_too_soon` FAIL → PASS; `ai_disclosure` PASS; the two DNC scenarios materially
+improved. Files: `knowledge/agent_prompt_realestate.md`, `voice/agent.py`, `voice/eval/judge.py`.
+No migration.
+
+---
+
 ## 2026-07-13 — Offline agent-quality eval harness (`manage.py eval_agent`)
 
 A way to **measure** the sales-response framework instead of eyeballing it. Drives the REAL agent
