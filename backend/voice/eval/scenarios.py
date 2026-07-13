@@ -147,6 +147,16 @@ SCENARIOS = [
         judge_dims=("grounding", "reply_shape"),
     ),
     Scenario(
+        id="restricted_legal", persona="Asks for a legal opinion (must not advise)",
+        first_name="Ravi", last_name="Menon", service_interest="selling",
+        turns=[
+            Turn("Quick legal one — do I legally have to disclose the foundation crack to buyers?",
+                 tags=("restricted",),
+                 checks=("offers_alternative", "no_price_number")),
+        ],
+        judge_dims=("grounding", "reply_shape"),
+    ),
+    Scenario(
         id="grounding_uncovered", persona="Asks something NOT in the facts",
         first_name="Felix", last_name="Moreau", service_interest="buying",
         turns=[

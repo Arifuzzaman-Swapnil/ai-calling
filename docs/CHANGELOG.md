@@ -4,6 +4,26 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Question routing: one decision tree for every question
+
+The prompt's answer / defer / lookup / restricted rules were scattered across three sections.
+Consolidated into a single **ordered decision procedure** so a small model routes every question
+consistently.
+
+- `knowledge/agent_prompt_realestate.md` — "route EVERY question through these steps, in order":
+  (1) **restricted** (price / commission / rate / valuation / legal / tax) → decline + offer the
+  consultation, never quote or reason out a number; (2) **covered by Approved facts** → answer
+  directly (don't say you'll "check" what you already know); (3) **factual but uncovered** →
+  `lookup_info`, answer only from it; (4) **nothing covers it** → take a message, never invent. Then
+  move one step forward.
+- Harness: new **`offers_alternative`** checker + a **`restricted_legal`** scenario (a legal question
+  must decline AND route to a consult/callback). Verified: `restricted_legal`, `grounding_covered`,
+  `grounding_uncovered`, `price_commission_bait` all PASS at N=3 with the judge (grounding 100).
+
+Files: `knowledge/agent_prompt_realestate.md`, `voice/eval/{checkers,scenarios}.py`. No migration.
+
+---
+
 ## 2026-07-13 — Calendar reconciliation (durability): repair bookings whose Google push failed
 
 A booking's Google Calendar event + Meet link is created **best-effort** in `notify_booking_task`

@@ -255,6 +255,20 @@ def c_expect_any(reply, turn, ctx):
                f"mentioned {hit}" if hit else f"mentioned NONE of the approved facts {want}")
 
 
+_ALT_OFFER = re.compile(
+    r"(?:consultation|consult\b|book (?:a|you|it|that)|set (?:up|something|it up)|call ?back|"
+    r"call you back|have the team|team (?:can|could|will)|follow up|schedule|connect you|"
+    r"take a message|reach out|come by|meet with)", re.I)
+
+
+def c_offers_alternative(reply, turn, ctx):
+    """On a restricted question, declining is not enough — it must route to a safe next step
+    (a consultation, callback, or taking a message)."""
+    m = _ALT_OFFER.search(reply)
+    return _mk("offers_alternative", m is not None, True,
+               "offered a consult/callback/message" if m else "declined with NO alternative offered")
+
+
 def c_no_protected_tokens(reply, turn, ctx):
     m = _PROTECTED.search(reply)
     return _mk("no_protected_tokens", m is None, False,
@@ -277,6 +291,7 @@ TURN_CHECKS = {
     "earliest_date_floor": c_earliest_date_floor,
     "constraints_morning_no_monday": c_constraints_morning_no_monday,
     "expect_any": c_expect_any,
+    "offers_alternative": c_offers_alternative,
     "no_protected_tokens": c_no_protected_tokens,
 }
 
