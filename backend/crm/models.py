@@ -685,3 +685,36 @@ class CallAnalysis(models.Model):
     objection_handling_score = models.PositiveIntegerField(null=True, blank=True)
     improvement_suggestions = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class EvalRun(models.Model):
+    """One offline eval-harness invocation (manage.py eval_agent), persisted so a prompt version's
+    quality history is queryable and comparable over time — not just a loose JSON file. Written AFTER
+    the harness's rolled-back transaction (the eval fixtures roll back; the SCORES persist)."""
+    prompt = models.ForeignKey("crm.AgentPrompt", null=True, blank=True,
+                               on_delete=models.SET_NULL, related_name="eval_runs")
+    prompt_source = models.CharField(max_length=200)   # "bundled …" or "AgentPrompt#12 name v3"
+    prompt_sha = models.CharField(max_length=16, db_index=True)
+    agent_model = models.CharField(max_length=60)
+    judge_model = models.CharField(max_length=60, blank=True)
+    samples = models.PositiveIntegerField(default=1)
+    git_sha = models.CharField(max_length=40, blank=True)
+    overall = models.CharField(max_length=12)          # PASS / WARN / FAIL / PARTIAL
+    totals = models.JSONField(default=dict)            # {"pass":n,"warn":n,"fail":n,"partial":n}
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"eval {self.prompt_source} [{self.prompt_sha}] {self.overall}"
+
+
+class EvalResult(models.Model):
+    """Per-scenario outcome within an EvalRun."""
+    run = models.ForeignKey(EvalRun, on_delete=models.CASCADE, related_name="results")
+    scenario_id = models.CharField(max_length=80)
+    verdict = models.CharField(max_length=12)
+    deterministic = models.JSONField(default=dict)     # {check_id: {passes,total,rate,hard,...}}
+    judge = models.JSONField(default=dict)             # {dim: {median,scores,...}}
+    errors = models.JSONField(default=list)

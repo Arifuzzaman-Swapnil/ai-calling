@@ -4,6 +4,27 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Harness v2: persisted eval runs + run-on-production-model
+
+The eval harness wrote JSON files only — results weren't queryable and a prompt version's A/B history
+lived on disk. And it always pinned gpt-4o-mini, so you couldn't check the actual production model.
+
+- **Persisted `EvalRun` + `EvalResult`** (migration `0012`): each `eval_agent` run writes one
+  `EvalRun` (prompt source/sha, agent + judge models, samples, git sha, overall verdict,
+  pass/warn/fail/partial totals, and an optional FK to the `AgentPrompt` version) plus one
+  `EvalResult` per scenario (verdict, deterministic + judge JSON, errors). Written by the **command
+  after** the harness's rolled-back transaction — so the eval fixtures roll back but the **scores
+  persist**. `--no-persist` to skip.
+- **`--use-prod-model`**: eval against the tenant's configured production model (e.g. gpt-5.4) instead
+  of the pinned gpt-4o-mini, with a variance warning banner. (`--agent-model` still names any model.)
+- 2 unit tests (persist writes run+results with correct totals; `judge_model` blank under `--no-judge`);
+  smoke-verified end to end (EvalRun row written after a real run).
+
+Files: `crm/models.py`, `crm/migrations/0012_*`, `voice/eval/report.py`, `voice/eval/harness.py`,
+`crm/management/commands/eval_agent.py`, `voice/tests/test_eval_persist.py`.
+
+---
+
 ## 2026-07-13 — Low-score / hallucination alerting on real calls
 
 Post-call QA scores every call now, but nobody was **notified** when a call went badly — you'd have

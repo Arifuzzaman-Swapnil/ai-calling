@@ -24,7 +24,7 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone as djtz
 
-from voice import agent, state, tenancy
+from voice import agent, tenancy
 from voice.eval import judge as judge_mod
 from voice.eval.checkers import RunContext
 from voice.eval.runner import run_sample
@@ -131,13 +131,14 @@ def _pinned_prompt(prompt_obj):
 
 
 def _fingerprint(tenant, prompt_obj):
-    base = agent._base_prompt(tenant)
+    base = agent._base_prompt(tenant, prompt_obj)
     sha = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
     if prompt_obj is not None:
         source = f"AgentPrompt#{prompt_obj.id} {prompt_obj.name} v{prompt_obj.version}"
     else:
         source = "bundled agent_prompt_realestate.md"
     return {"prompt_sha": sha, "source": source, "git": _git_sha(),
+            "agent_prompt_id": getattr(prompt_obj, "id", None),
             "frozen_now": _FROZEN.isoformat()}
 
 

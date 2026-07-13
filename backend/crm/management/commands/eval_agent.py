@@ -30,6 +30,11 @@ class Command(BaseCommand):
                             help="Pin the latest AgentPrompt with this name.")
         parser.add_argument("--agent-model", default="gpt-4o-mini",
                             help="Non-reasoning model under test (temperature forced to 0 + seed).")
+        parser.add_argument("--use-prod-model", action="store_true",
+                            help="Eval against the tenant's CONFIGURED production model instead of the "
+                                 "pinned gpt-4o-mini (a reasoning model adds variance — read as indicative).")
+        parser.add_argument("--no-persist", action="store_true",
+                            help="Skip writing the EvalRun/EvalResult rows to the DB.")
         parser.add_argument("--judge-model", default="gpt-4o",
                             help="STRONG judge model (never silently downgraded to a mini model).")
         parser.add_argument("--samples", type=int, default=5,
@@ -62,6 +67,14 @@ class Command(BaseCommand):
         if not scenarios:
             raise CommandError(f"no scenarios matched {ids!r}")
 
+        agent_model = opts["agent_model"]
+        if opts["use_prod_model"]:
+            from voice.tenancy import openai_model
+            agent_model = openai_model()
+            self.stdout.write(self.style.WARNING(
+                f"Running on the PRODUCTION model ({agent_model}) — a reasoning model adds run-to-run "
+                f"variance; read these scores as indicative, not deterministic."))
+
         samples = max(1, opts["samples"])
         if not opts["no_judge"] and samples < 5:
             self.stdout.write(self.style.WARNING(
@@ -79,7 +92,7 @@ class Command(BaseCommand):
 
         self.stdout.write("Running (frozen clock, pinned model, rolled-back transaction)…")
         meta, reports = harness.run_harness(
-            scenarios, agent_model=opts["agent_model"], judge_model=opts["judge_model"],
+            scenarios, agent_model=agent_model, judge_model=opts["judge_model"],
             samples=samples, judge_samples=max(1, opts["judge_samples"]),
             no_judge=opts["no_judge"], prompt_obj=prompt_obj, log=self.stdout.write)
 
@@ -88,6 +101,10 @@ class Command(BaseCommand):
         out_dir = opts["out"] or os.path.join(settings.BASE_DIR, "eval_results")
         path = report.write_json(meta, reports, out_dir, stamp=report.now_stamp())
         self.stdout.write(self.style.SUCCESS(f"\nWrote {path}"))
+
+        if not opts["no_persist"]:
+            run = report.persist_run(meta, reports, overall)
+            self.stdout.write(self.style.SUCCESS(f"Persisted EvalRun #{run.id} ({overall})"))
 
         if opts["baseline"]:
             self._diff(path, opts["baseline"])

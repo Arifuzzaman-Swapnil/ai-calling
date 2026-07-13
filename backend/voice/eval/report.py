@@ -91,6 +91,35 @@ def now_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def persist_run(meta, reports, overall):
+    """Persist an eval run to the DB (EvalRun + EvalResult) so a prompt version's quality history is
+    queryable and comparable over time. Called from the command AFTER the harness's rolled-back
+    transaction, so the eval fixtures roll back but the SCORES are kept. Returns the EvalRun."""
+    from crm.models import EvalResult, EvalRun
+
+    counts = {"pass": 0, "warn": 0, "fail": 0, "partial": 0}
+    for r in reports:
+        counts[r.verdict.lower()] = counts.get(r.verdict.lower(), 0) + 1
+
+    run = EvalRun.objects.create(
+        prompt_id=meta.get("agent_prompt_id"),
+        prompt_source=str(meta.get("source", ""))[:200],
+        prompt_sha=meta.get("prompt_sha", ""),
+        agent_model=meta.get("agent_model", ""),
+        judge_model="" if meta.get("no_judge") else meta.get("judge_model", ""),
+        samples=meta.get("samples", 1),
+        git_sha=str(meta.get("git", ""))[:40],
+        overall=overall,
+        totals=counts,
+    )
+    EvalResult.objects.bulk_create([
+        EvalResult(run=run, scenario_id=r.scenario_id, verdict=r.verdict,
+                   deterministic=r.det, judge=r.judge, errors=r.errors)
+        for r in reports
+    ])
+    return run
+
+
 def diff_baseline(current, baseline, log=print):
     """Print per-check pass-rate delta + per-dim median delta + newly-failing scenarios."""
     log("")
