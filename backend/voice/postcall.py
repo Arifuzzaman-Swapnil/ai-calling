@@ -100,9 +100,8 @@ def save_call(session):
     # AI Quality Scoring + deep lead extraction (Phase 5). The extraction task re-derives the
     # structured `collected` dict this path can't build inline and re-scores the lead from it.
     try:
-        from crm.tasks_analysis import analyze_call_quality, extract_lead_fields
-        analyze_call_quality.delay(call_log.id)
-        extract_lead_fields.delay(call_log.id)
+        from crm.tasks_analysis import run_call_analysis
+        run_call_analysis(call_log.id, extract=True)  # off-thread; never blocks call teardown
     except Exception:
         logger.exception("Failed to dispatch post-call analysis for %s", call_log.id)
 

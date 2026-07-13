@@ -252,8 +252,8 @@ def retell_webhook(request):
     
     # AI Quality Scoring (Phase 5)
     try:
-        from crm.tasks_analysis import analyze_call_quality
-        analyze_call_quality.delay(call_log.id)
+        from crm.tasks_analysis import run_call_analysis
+        run_call_analysis(call_log.id)
     except Exception:
         logger.exception("Failed to dispatch analyze_call_quality for %s", call_log.id)
 

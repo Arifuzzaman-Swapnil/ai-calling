@@ -1,6 +1,8 @@
 """
 Post-call AI analysis (Quality Center).
-Runs asynchronously via Celery after a call completes, extracting QA scores and hallucinations.
+Runs after a call completes, extracting QA scores + hallucinations and the structured lead fields.
+Dispatched via `run_call_analysis()` — a Celery task when a worker is running, otherwise a daemon
+thread (so it never blocks the call-teardown path) since Celery is optional in this deployment.
 """
 import json
 import logging
@@ -10,6 +12,37 @@ from crm.models import CallLog, CallAnalysis
 from voice.tenancy import openai_key, openai_model, config_for
 
 logger = logging.getLogger(__name__)
+
+
+def run_call_analysis(call_log_id: int, *, extract: bool = False) -> None:
+    """Fire post-call scoring (+ optional deep lead extraction) OFF the critical path.
+
+    With Celery disabled (CELERY_TASK_ALWAYS_EAGER=True), `.delay()` would run the OpenAI calls
+    SYNCHRONOUSLY inside `postcall.save_call`, adding ~4-6s to the WebSocket teardown. So we run
+    them in a daemon thread instead — same pattern as `crm.tasks.notify_booking`. With a real
+    worker, we enqueue normally. The per-tenant `enable_ai_scoring` gate lives inside each task."""
+    from django.conf import settings
+
+    if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
+        import threading
+        threading.Thread(target=_analysis_worker, args=(call_log_id, extract),
+                         name=f"call-analysis-{call_log_id}", daemon=True).start()
+    else:
+        analyze_call_quality.delay(call_log_id)
+        if extract:
+            extract_lead_fields.delay(call_log_id)
+
+
+def _analysis_worker(call_log_id: int, extract: bool) -> None:
+    from django.db import connection
+    try:
+        analyze_call_quality.apply(args=[call_log_id])
+        if extract:
+            extract_lead_fields.apply(args=[call_log_id])
+    except Exception:
+        logger.exception("call-analysis worker failed for call %s", call_log_id)
+    finally:
+        connection.close()  # release this thread's DB connection so it isn't leaked
 
 _EVAL_SYS = (
     "You are an expert QA evaluator for an AI sales agent. "

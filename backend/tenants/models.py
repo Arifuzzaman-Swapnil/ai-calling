@@ -89,7 +89,8 @@ class TenantConfig(models.Model):
     primary_color = models.CharField(max_length=7, default="#000000")
     email_footer = models.TextField(blank=True)
     custom_domain = models.CharField(max_length=120, blank=True)
-    enable_ai_scoring = models.BooleanField(default=False)
+    enable_ai_scoring = models.BooleanField(
+        default=True, help_text="Run post-call AI QA scoring + deep lead extraction (uses OpenAI).")
 
     class Provider(models.TextChoices):
         TWILIO = "twilio", "Twilio"

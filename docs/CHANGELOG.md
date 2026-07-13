@@ -4,6 +4,31 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Real-call AI scoring actually fires (off-thread) + surfaced in the UI
+
+Post-call QA scoring (`analyze_call_quality`) and deep lead extraction were dispatched via Celery
+`.delay()`. With Celery disabled (`CELERY_TASK_ALWAYS_EAGER=True`) that ran the OpenAI calls
+**synchronously inside the call-teardown path**, AND every tenant had `enable_ai_scoring=False` — so
+in practice nothing was scored, and the scores were never shown anywhere.
+
+- **New `run_call_analysis()`** offloads analyze + extract to a **daemon thread** when Celery is off
+  (same pattern as `notify_booking`), so a slow OpenAI call never delays the WebSocket teardown;
+  enqueues normally when a worker is running. Wired into `postcall.save_call` and the Retell path.
+- **`enable_ai_scoring` now defaults True** (migration `0015` also flips existing tenants on). Note:
+  this bills OpenAI tokens per completed call; the per-tenant flag still lets a tenant turn it off.
+- **Scores surfaced in the UI.** `CallLogSerializer` now returns `analysis` (`ai_score`,
+  `hallucination_detected`, `objection_handling_score`, `improvement_suggestions`); the lead's Calls
+  list renders an **AI QA** row — colour-coded score, objection-handling score, a "possible
+  hallucination" flag, and the improvement tip.
+- 6 unit tests (`crm/tests/test_call_analysis.py`): default-on, serializer exposure, scoring creates
+  a row (mocked OpenAI), gate-off skips, daemon dispatch. Frontend `tsc` clean.
+
+Files: `crm/tasks_analysis.py`, `voice/postcall.py`, `api/views.py`, `crm/serializers.py`,
+`tenants/models.py`, `tenants/migrations/0015_*`, `frontend/src/pages/LeadDetail.tsx`,
+`frontend/src/types.ts`, `crm/tests/test_call_analysis.py`.
+
+---
+
 ## 2026-07-13 — DNC safety net: honor do-not-call at the code level (compliance)
 
 The eval harness exposed a real compliance hole: `send_notification` only stashes a recap, and the

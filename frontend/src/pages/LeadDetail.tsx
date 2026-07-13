@@ -885,12 +885,41 @@ function CallItem({ call }: { call: CallLog }) {
         )}
         {call.sentiment && <span className="text-faint">Sentiment: {call.sentiment}</span>}
       </div>
+      {call.analysis && <CallQuality analysis={call.analysis} />}
       {open && call.transcript && (
         <pre className="mt-3 max-h-60 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-base p-3 text-xs text-muted">
           {call.transcript}
         </pre>
       )}
     </li>
+  );
+}
+
+function CallQuality({ analysis }: { analysis: NonNullable<CallLog["analysis"]> }) {
+  const { ai_score, hallucination_detected, objection_handling_score, improvement_suggestions } = analysis;
+  // green >=80, amber >=60, red below — a quick at-a-glance QA read
+  const tone = (s: number | null) =>
+    s == null ? "text-faint" : s >= 80 ? "text-emerald-600" : s >= 60 ? "text-amber-600" : "text-red-600";
+  return (
+    <div className="mt-3 rounded-lg border border-line bg-base p-3 text-xs">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        <span className="font-medium text-muted">AI QA</span>
+        {ai_score != null && (
+          <span className={tone(ai_score)}>Score {ai_score}/100</span>
+        )}
+        {objection_handling_score != null && (
+          <span className={tone(objection_handling_score)}>Objections {objection_handling_score}/100</span>
+        )}
+        {hallucination_detected && (
+          <span className="inline-flex items-center gap-1 font-medium text-red-600">
+            <AlertTriangle className="h-3.5 w-3.5" /> Possible hallucination
+          </span>
+        )}
+      </div>
+      {improvement_suggestions && (
+        <p className="mt-1.5 text-muted">{improvement_suggestions}</p>
+      )}
+    </div>
   );
 }
 

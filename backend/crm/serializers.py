@@ -97,14 +97,30 @@ class LeadBinSerializer(LeadListSerializer):
 
 class CallLogSerializer(serializers.ModelSerializer):
     disposition_display = serializers.CharField(source="get_disposition_display", read_only=True)
+    analysis = serializers.SerializerMethodField()
 
     class Meta:
         model = CallLog
         fields = (
             "id", "retell_call_id", "provider", "call_type", "status", "disposition",
             "disposition_display", "summary", "transcript", "recording_url",
-            "sentiment", "duration_seconds", "script", "created_at", "ended_at",
+            "sentiment", "duration_seconds", "script", "created_at", "ended_at", "analysis",
         )
+
+    def get_analysis(self, obj):
+        """Post-call QA scores, if scoring ran for this call (enable_ai_scoring)."""
+        try:
+            a = obj.analysis
+        except Exception:
+            return None
+        if a is None:
+            return None
+        return {
+            "ai_score": a.ai_score,
+            "hallucination_detected": a.hallucination_detected,
+            "objection_handling_score": a.objection_handling_score,
+            "improvement_suggestions": a.improvement_suggestions,
+        }
 
 
 class AppointmentSerializer(serializers.ModelSerializer):

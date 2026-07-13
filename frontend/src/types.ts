@@ -57,6 +57,14 @@ export interface CallLog {
   script?: CallScript;
   created_at: string;
   ended_at: string | null;
+  analysis?: CallAnalysis | null;
+}
+
+export interface CallAnalysis {
+  ai_score: number | null;
+  hallucination_detected: boolean;
+  objection_handling_score: number | null;
+  improvement_suggestions: string;
 }
 
 export interface Appointment {
