@@ -4,6 +4,27 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Calendar reconciliation (durability): repair bookings whose Google push failed
+
+A booking's Google Calendar event + Meet link is created **best-effort** in `notify_booking_task`
+and never retried — so a transient Google API/auth blip left the appointment with **no calendar
+entry and no Meet link**, silently. A new scheduler sweep repairs them.
+
+- **`scheduler._reconcile_calendar(now)`** finds UPCOMING booked, non-test appointments (start within
+  the next 30 days, booked more than 10 min ago so it never races the live booking flow) whose
+  `google_event_id` is still empty, and re-creates the Meet event via the existing
+  `create_meet_event`. Runs ~every 5 minutes in the scheduler daemon.
+- **Skips non-Google tenants** (`account_for_tenant` returns None); **per-pass cap** (20) so a
+  persistent auth failure can't hammer the API or scan the whole table; each tenant's account is
+  resolved once per pass.
+- 4 unit tests (`crm/tests/test_calendar_reconcile.py`): reconciles a Google tenant, skips a
+  non-Google tenant, the query excludes recent/past/test/already-linked/beyond-horizon, and the cap
+  is honored.
+
+Files: `crm/services/scheduler.py`, `crm/tests/test_calendar_reconcile.py`. No migration.
+
+---
+
 ## 2026-07-13 — Real-call AI scoring actually fires (off-thread) + surfaced in the UI
 
 Post-call QA scoring (`analyze_call_quality`) and deep lead extraction were dispatched via Celery
