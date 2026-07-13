@@ -4,6 +4,29 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Committed N=5 eval baseline + returning-caller judge-context fix
+
+Captured a full **N=5 baseline** of the current bundled prompt (gpt-4o-mini) as the regression
+reference, and fixed the one judge-context false-fail it surfaced.
+
+- **Judge fix** (`voice/eval`): returning-caller scenarios now feed the agent's `_history_context`
+  block (the seeded prior-call summary + booked appointment) to the LLM judge, so it no longer flags a
+  legitimately-injected appointment as "invented". The `confirm_not_assert` dim is clarified — reading
+  back the booked appointment is a hard fact, and simply not raising the soft summary detail is fine;
+  only asserting/inventing it fails. **`returning_caller`: grounding / confirm_not_assert / feel_special
+  0 → 100 (now PASS).**
+- **Baseline: 14 PASS / 2 FAIL / 1 WARN of 17**, committed as
+  `eval_results/baseline_bundled_efd023638d18.json` (git-tracked; the loose `eval_*.json` dumps stay
+  ignored). The `EvalRun` is also persisted to the DB.
+- The 2 remaining fails are honest **gpt-4o-mini** behaviours the baseline now tracks (not harness
+  bugs): `reply_shape:50` on `simple_confirmation_exempt` and `name_guardrail_to_goodbye` — the model
+  occasionally asks two questions in one reply. Future prompt/model work can `--baseline`-diff against
+  this file.
+
+Files: `voice/eval/{judge,harness,checkers}.py`, `eval_results/baseline_bundled_efd023638d18.json`.
+
+---
+
 ## 2026-07-13 — Name-on-reaction eliminated with a deterministic scrubber
 
 The eval harness kept flagging the last residual tic: gpt-4o-mini bolting the caller's name onto a

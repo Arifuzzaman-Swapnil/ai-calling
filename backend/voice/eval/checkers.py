@@ -39,6 +39,7 @@ class RunContext:
     now_iso: str = ""
     tool_calls: list = field(default_factory=list)  # ordered tool names across the whole run
     lead: object = None                              # the run's Lead, for outcome checks (is_dnc)
+    history_context: str = ""                        # returning-caller block the agent saw (for the judge)
 
 
 # ─────────────────────── the two sentinel fallbacks agent.respond can emit ───────────────────────

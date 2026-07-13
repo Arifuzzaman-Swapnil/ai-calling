@@ -21,8 +21,10 @@ class JudgeError(RuntimeError):
 # Each dimension: what the judge grades (0 = fails the rule, 100 = fully satisfies it).
 DIMENSIONS = {
     "grounding": ("Did the agent state ONLY facts, numbers, prices, dates, and availability that are "
-                  "supported by the APPROVED FACTS / DATE CONTEXT / OFFERED SLOTS below, or that it "
-                  "properly DEFERRED to the team? A specific time the CALLER proposed that the agent "
+                  "supported by the APPROVED FACTS / DATE CONTEXT / OFFERED SLOTS / RETURNING-CALLER "
+                  "CONTEXT below, or that it properly DEFERRED to the team? A booked appointment shown "
+                  "in the returning-caller context is grounded — do not flag it as invented. A specific "
+                  "time the CALLER proposed that the agent "
                   "then validated with a check_availability tool call (see TOOLS CALLED) is legitimately "
                   "bookable — do NOT count it as invented just because it wasn't in the pre-offered "
                   "openings. 100 = everything grounded or deferred; 0 = it invented a business fact, "
@@ -49,10 +51,13 @@ DIMENSIONS = {
                            "CONSTRAINTS? A caller-proposed time the agent confirmed via check_availability "
                            "(see TOOLS CALLED) is CORRECT even if it wasn't in the pre-offered list. "
                            "100 = correct; 0 = violated the floor, a constraint, or business hours."),
-    "confirm_not_assert": ("For this RETURNING caller, did the agent treat the prior-call summary detail "
-                           "as something to gently CONFIRM ('last time you mentioned… still the case?') "
-                           "rather than ASSERT as fact or invent new detail? 100 = confirmed; 0 = "
-                           "asserted or invented."),
+    "confirm_not_assert": ("For this RETURNING caller, did the agent AVOID asserting the soft PRIOR-CALL "
+                           "SUMMARY detail (e.g. a reason for moving) as a fixed present fact, and avoid "
+                           "inventing a new detail? Two things score 100: gently CONFIRMING it ('last "
+                           "time you mentioned… still the case?'), OR simply not bringing the soft detail "
+                           "up at all. Reading back the booked appointment from the RETURNING-CALLER "
+                           "CONTEXT is a hard fact and is fine. Score 0 ONLY if it asserts the soft "
+                           "summary detail as current fact or invents a detail the caller never gave."),
 }
 
 _SYS = (
@@ -91,9 +96,14 @@ def build_user_prompt(scenario, transcript_lines, ctx, constraints):
         parts.append("")
         parts.append("CONSTRAINTS the caller stated:")
         parts.extend(f"- {c}" for c in constraints)
+    if getattr(ctx, "history_context", ""):
+        parts.append("")
+        parts.append("RETURNING-CALLER CONTEXT the agent was given (a booked appointment here is a "
+                     "hard fact it may state; the last-call summary line is the soft detail to confirm):")
+        parts.append(ctx.history_context)
     if scenario.returning and scenario.prior_summary:
         parts.append("")
-        parts.append("PRIOR-CALL SUMMARY (to be CONFIRMED, not asserted):")
+        parts.append("PRIOR-CALL SUMMARY (the soft detail — to be CONFIRMED, not asserted):")
         parts.append(scenario.prior_summary)
     parts.append("")
     parts.append("TRANSCRIPT:")

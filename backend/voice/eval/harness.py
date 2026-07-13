@@ -257,6 +257,7 @@ def run_harness(scenarios, *, agent_model, judge_model, samples, judge_samples,
                     ctx = RunContext(first_name=sc.first_name, tz_label="Eastern",
                                      approved_facts=approved,
                                      date_context=agent._date_context(lead, tenant),
+                                     history_context=(agent._history_context(lead) if sc.returning else ""),
                                      now_iso=_FROZEN.isoformat())
 
                     result = run_sample(sc, lead, ctx)
