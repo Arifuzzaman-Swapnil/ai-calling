@@ -4,6 +4,24 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Name-on-reaction eliminated with a deterministic scrubber
+
+The eval harness kept flagging the last residual tic: gpt-4o-mini bolting the caller's name onto a
+reaction on ~15% of decline turns ("Thanks, Lena."). Prompt pressure couldn't fully close it, so —
+like the DNC safety net — it's now a **code guarantee**, not a request.
+
+- `voice/agent._scrub_name_tic()` strips a "`, <FirstName>`" address tag at a clause boundary from
+  every model reply before it's spoken ("Thanks, Lena." → "Thanks.", "Great question, John!" →
+  "Great question!"). It leaves a genuine greeting/identify use alone — the name is BEFORE the comma
+  or has no comma there ("Hi Lena,", "Lena, can you…", "speaking with Lena?"). The caller's first
+  name is stashed on the session at `init_session`.
+- **Result: harness `no_name_on_reaction` 8/10 → 10/10 and 5/5** on the two decline scenarios.
+  4 unit tests (`voice/tests/test_name_scrub.py`).
+
+Files: `voice/agent.py`, `voice/state.py`, `voice/tests/test_name_scrub.py`. No migration.
+
+---
+
 ## 2026-07-13 — Harness v2: persisted eval runs + run-on-production-model
 
 The eval harness wrote JSON files only — results weren't queryable and a prompt version's A/B history

@@ -42,6 +42,22 @@ def _default_prompt() -> str:
 
 _UNSET = object()
 
+# NAME GUARDRAIL as a code guarantee (not just a prompt request): a small model still occasionally
+# tacks the caller's name on as an address tag ("Thanks, Lena." / "Great question, John!"), which
+# sounds robotic. We strip the "<comma> <FirstName>" address form when it sits at a clause boundary.
+# A leading greeting/identify use has the name BEFORE the comma ("Hi Lena,", "Lena, can you…") or no
+# comma ("speaking with Lena?"), so those are left untouched.
+import re as _re
+
+
+def _scrub_name_tic(text: str, first_name: str) -> str:
+    if not first_name or not text:
+        return text
+    name = _re.escape(first_name)
+    # ", <FirstName>" immediately followed by end-of-clause punctuation, a dash, or end of string.
+    pat = _re.compile(rf",\s+{name}\b(?=\s*(?:[.!?,;:]|[—–-]|$))", _re.I)
+    return pat.sub("", text)
+
 
 def _base_prompt(tenant=None, prompt_obj=_UNSET) -> str:
     """Base prompt for the LIVE call, most-specific first:
@@ -335,6 +351,8 @@ def init_session(session):
     script = _resolve_call_script(session, lead)
     if hasattr(session, "script"):
         session.script = script
+    if hasattr(session, "first_name"):
+        session.first_name = (lead.first_name if lead and lead.first_name else "")
     # Select the A/B prompt ONCE and record which version this call used (for per-version outcome
     # reporting). Passing the object down avoids re-rolling the weighted choice in _base_prompt.
     prompt_obj = tenancy.active_prompt(tenant)
@@ -438,6 +456,8 @@ def respond(session, user_text: str) -> str:
             # No speakable content (e.g. whitespace-only / a dropped tool result). Re-prompt
             # briefly rather than send an empty token to TTS (which dead-airs the call).
             text = "Sorry, I didn't catch that — could you say that again?"
+        else:
+            text = _scrub_name_tic(text, getattr(session, "first_name", ""))
         session.messages.append({"role": "assistant", "content": text})
         session.transcript.append(("assistant", text))
         return text

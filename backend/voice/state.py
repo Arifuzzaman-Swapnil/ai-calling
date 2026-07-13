@@ -42,6 +42,7 @@ class Session:
     earliest_date: str = ""          # ISO floor, e.g. "not until next week"
     time_of_day: str = ""            # 'morning' | 'afternoon' | 'evening' | ''
     prompt_id: int | None = None     # which AgentPrompt version drove this call (A/B outcome reporting)
+    first_name: str = ""             # caller first name, for the deterministic name-on-reaction scrubber
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))
