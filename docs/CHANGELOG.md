@@ -4,6 +4,26 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Turn-taking / silence policy (no more dead air)
+
+ConversationRelay emits no "caller went quiet" event, so a silent caller left the agent waiting in
+dead air until the carrier hung up. The relay now watches for silence itself.
+
+- `voice/relay_server.py` — the receive loop **races each caller frame against a silence timeout**
+  (their thinking time + the playtime of whatever we last spoke, so they're never rushed while our
+  own line is still playing). No frame in the window → **nudge once** ("Are you still there? Take
+  your time."); still silent → **wrap up gracefully** ("I'll let you go for now, and have the team
+  follow up."), log it via `send_notification`, and end the call (which still runs the normal
+  post-call save / score / DNC hooks). An **engaged caller is never pre-empted** — a real turn resets
+  the watchdog. Windows are configurable via `VOICE.SILENCE_NUDGE_SECONDS` / `SILENCE_END_SECONDS`
+  (9s / 13s default).
+- 2 async tests (`voice/tests/test_silence.py`): nudge-then-graceful-end, and an engaged caller
+  answered before any nudge fires.
+
+Files: `voice/relay_server.py`, `voice/tests/test_silence.py` (+ package `__init__.py`). No migration.
+
+---
+
 ## 2026-07-13 — Question routing: one decision tree for every question
 
 The prompt's answer / defer / lookup / restricted rules were scattered across three sections.
