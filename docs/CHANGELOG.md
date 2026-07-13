@@ -4,6 +4,59 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — Offline agent-quality eval harness (`manage.py eval_agent`)
+
+A way to **measure** the sales-response framework instead of eyeballing it. Drives the REAL agent
+brain (`voice.agent.respond`) in-process against a battery of scripted caller scenarios — no phone,
+no Celery, no writes to the real DB — and scores every reply two ways, reporting per prompt version
+so before/after and regressions are visible. Designed, then adversarially reviewed by two agents
+whose whole job was to find ways the harness could *lie* (pass a bad agent or fail a good one); their
+blocking fixes are all folded in.
+
+### Two scoring layers
+- **Deterministic checks** (zero-variance, zero-cost, in `voice/eval/checkers.py`): reply length,
+  one-question, a **sentinel trap** (the canned "let me have someone follow up" tool-exhaustion line
+  counts as a FAIL, so a broken agent can't score green), **price/number** detection that also catches
+  spelled-out figures ("twelve hundred", "six percent") while excluding clock times/durations,
+  **market-prediction/promise** detection scoped so it doesn't false-fail the tool-instructed "you'll
+  get a text confirmation" line, no-question-after-a-hard-stop, exclusive-agent back-off, AI
+  disclosure, defer-on-unknown, timezone label, name-on-reaction (greeting/close exempt), and
+  scenario-level `send_notification`-fired and `check_availability`-before-book tool-order checks.
+  40 checker assertions unit-tested against crafted good/bad strings.
+- **Skeptical LLM judge** (`voice/eval/judge.py`) for what regex can't: grounding (no invented
+  facts/prices), non-pushy back-off, feel-special, reply shape, market/promise leak, implicit
+  fair-housing steering, scheduling correctness, confirm-not-assert. The judge is fed the **byte-exact
+  context the agent saw** (inlined approved facts + the date calendar + caller-stated details) so it
+  can't flag a grounded date as invented; a missing dimension or bad JSON is a hard FAIL, never a skip.
+
+### Honesty guarantees (the review's must-fixes)
+- **Fresh lead + globally-unique phone per (scenario, sample)** — a booking in one sample can never
+  make the next run as a "returning caller". **Whole run in a rolled-back transaction** (verified: zero
+  rows leak).
+- **Frozen clock** (a fixed business-hours Tuesday) + **pinned non-reasoning model** + temperature 0 +
+  seed, so runs are comparable and all variance is the prompt's. Scorecards are labelled "prompt on
+  gpt-4o-mini", not "production".
+- **Pass-rates with a Wilson lower bound** (not a dishonest 1-of-1); hard checks gate, soft checks are
+  advisory; `--deterministic-only` prints "QUALITATIVE UNVERIFIED". Up-front **cost estimate + ceiling**.
+
+### 16-scenario battery
+Objection playbook, market-timing bait, price bait, exclusive vs non-exclusive agent, immediate DNC
+vs soft-no-then-stop, grounding covered vs uncovered, fair-housing steering bait, too-soon and
+constraint scheduling, AI disclosure, a returning caller (seeded prior summary + booking), and a
+name-guardrail run to goodbye — each mapped to the exact checks/judge dims it exercises.
+
+**It already earned its keep**: the first runs on the current prompt (gpt-4o-mini) caught the agent
+saying "I understand, Trevor" (name-on-reaction), not calling `send_notification` on a do-not-call,
+a double-barreled question, and a tool-hop-exhaustion turn — all real behaviours worth tuning.
+
+Files: `voice/eval/{__init__,checkers,scenarios,judge,runner,harness,report}.py`,
+`crm/management/commands/eval_agent.py`, `eval_results/.gitignore`. No migration; results are JSON
+artifacts (git-ignored). Reuses `AgentPrompt` for the version pin; deliberately does NOT reuse the
+real-call `CallAnalysis`. Deferred to v2: a persisted `EvalRun`/`EvalResult` table, and a
+run-on-production-model mode.
+
+---
+
 ## 2026-07-13 — Live sales-response framework (grounded, non-pushy, feel-special)
 
 Gives the agent a consistent turn-level "next best move" so replies feel human and land on one
