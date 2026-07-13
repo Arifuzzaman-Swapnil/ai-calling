@@ -81,8 +81,9 @@ def run_sample(scenario, lead, ctx) -> SampleResult:
 
     state.pop(sid)
 
-    # deterministic SCENARIO-level checks (need the whole run's tool calls)
+    # deterministic SCENARIO-level checks (need the whole run's tool calls + the lead's end state)
     ctx.tool_calls = res.tool_calls
+    ctx.lead = lead
     for cid in scenario.scenario_checks:
         fn = checkers.SCENARIO_CHECKS.get(cid)
         if fn is None:

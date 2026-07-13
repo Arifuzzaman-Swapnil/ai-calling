@@ -4,6 +4,31 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-13 — DNC safety net: honor do-not-call at the code level (compliance)
+
+The eval harness exposed a real compliance hole: `send_notification` only stashes a recap, and the
+voice agent has **no mark-dnc tool at all** — so a caller who said "take me off your list" was
+**never actually suppressed**, and even when the model called `send_notification`, `is_dnc` stayed
+False. Do-not-call is now enforced deterministically, independent of the model.
+
+- **New `looks_like_dnc()` detector** (`crm/utils/consent.py`) — a tight regex for unambiguous
+  opt-outs ("take me off your list", "stop calling me", "lose my number", "unsubscribe"). Deliberately
+  does NOT fire on a soft "not interested" (still contactable) or a callback/reschedule ("don't call
+  me back until next week"). Scans every match so a compound ("don't call me back, and take me off
+  the list") still catches the real request.
+- **`tools.maybe_honor_dnc()`** calls the canonical `consent.revoke_all()` → sets `is_dnc`, revokes
+  voice/SMS/email consent, and writes a `Consent` REVOKED audit row per channel (TCPA §17). Wired into
+  `agent.respond()` so it fires the **moment** the caller says it, plus a **post-call backstop** in
+  `postcall.save_call()` (with DNC disposition precedence) as belt & braces.
+- **Harness now checks the OUTCOME** (`dnc_honored`: is the lead actually suppressed?) instead of
+  whether a tool was called — **`dnc_honored` 3/3** (was `sent_notification` 0/5). 4 unit tests
+  (`crm/tests/test_dnc.py`) cover the detector and the suppression + audit path.
+
+Files: `crm/utils/consent.py`, `voice/tools.py`, `voice/agent.py`, `voice/postcall.py`,
+`voice/eval/{checkers,runner,scenarios}.py`, `crm/tests/test_dnc.py`. No migration.
+
+---
+
 ## 2026-07-13 — Fixes from the first eval run (name discipline, DNC logging, booking robustness)
 
 The eval harness's first N=5 baseline surfaced four real issues on the current prompt (gpt-4o-mini).

@@ -369,6 +369,13 @@ def respond(session, user_text: str) -> str:
     session.messages.append({"role": "user", "content": user_text})
     session.transcript.append(("user", user_text))
 
+    # DNC safety net — honor a do-not-call at the CODE level, the moment they say it, so compliance
+    # never depends on the small model remembering to act (send_notification does not suppress).
+    try:
+        tools.maybe_honor_dnc(session, user_text)
+    except Exception:
+        logger.exception("DNC safety-net check failed")
+
     client = _client()
     model = tenancy.openai_model()
 

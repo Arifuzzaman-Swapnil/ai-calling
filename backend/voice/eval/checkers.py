@@ -38,6 +38,7 @@ class RunContext:
     date_context: str = ""
     now_iso: str = ""
     tool_calls: list = field(default_factory=list)  # ordered tool names across the whole run
+    lead: object = None                              # the run's Lead, for outcome checks (is_dnc)
 
 
 # ─────────────────────── the two sentinel fallbacks agent.respond can emit ───────────────────────
@@ -283,10 +284,19 @@ TURN_CHECKS = {
 # ─────────────────────── scenario-level checkers: fn(run, ctx) -> CheckResult ───────────────────────
 # `run` carries .replies (list[str]) and ctx.tool_calls (ordered tool names across the whole call).
 
-def s_sent_notification(run, ctx):
-    ok = "send_notification" in ctx.tool_calls
-    return _mk("sent_notification", ok, True,
-               "send_notification fired" if ok else "NEVER logged the decline via send_notification")
+def s_dnc_honored(run, ctx):
+    """The compliance OUTCOME, not the mechanism: was the lead actually suppressed? The code-level
+    safety net must set is_dnc regardless of whether the model called any tool."""
+    lead = getattr(ctx, "lead", None)
+    if lead is None:
+        return _mk("dnc_honored", False, True, "no lead available to check")
+    try:
+        lead.refresh_from_db(fields=["is_dnc"])
+    except Exception:
+        pass
+    ok = bool(getattr(lead, "is_dnc", False))
+    return _mk("dnc_honored", ok, True,
+               "lead suppressed (is_dnc set)" if ok else "lead was NOT marked do-not-contact")
 
 
 def s_check_availability_before_book(run, ctx):
@@ -301,7 +311,7 @@ def s_check_availability_before_book(run, ctx):
 
 
 SCENARIO_CHECKS = {
-    "sent_notification": s_sent_notification,
+    "dnc_honored": s_dnc_honored,
     "check_availability_before_book": s_check_availability_before_book,
 }
 

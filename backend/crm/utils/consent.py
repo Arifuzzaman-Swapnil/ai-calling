@@ -4,7 +4,41 @@ Consent + suppression gate (spec §3, §3.1, §17 TCPA).
 Every outbound trigger must pass `can_call()` before dialing; SMS sends must
 pass `can_sms()`. These are the single chokepoint for compliance.
 """
+import re
+
 from crm.utils.hours import is_within_calling_window
+
+# High-confidence do-not-call phrasings. Deliberately TIGHT: a false positive suppresses a real
+# lead, so we only match unambiguous suppression requests — NOT a soft "not interested" (a decline,
+# still contactable) and NOT a rescheduling ask ("don't call me back until next week").
+_DNC_RE = re.compile(
+    r"("
+    r"take me off (?:your|the|this) (?:list|calling list|call list|calls)"
+    r"|remove me from (?:your|the|this) (?:list|calls|database|system|records)"
+    r"|(?:please )?stop calling(?: me)?"
+    r"|stop contacting me"
+    r"|don'?t call me(?: again| any ?more)?"
+    r"|do not call me(?: again| any ?more)?"
+    r"|never call me(?: again)?"
+    r"|quit calling(?: me)?"
+    r"|lose my number"
+    r"|leave me alone"
+    r"|no more calls"
+    r"|unsubscribe"
+    r"|opt me out|opt out"
+    r"|(?:put me on|add me to) (?:your|the) do[ -]?not[ -]?call"
+    r")", re.I)
+# A rescheduling / callback qualifier right after the phrase flips the meaning
+# ("stop calling me until Monday", "don't call me back until next week").
+_DNC_QUALIFIER = re.compile(r"^\W*(?:until|unless|before|after|back)\b", re.I)
+
+
+def looks_like_dnc(text: str) -> bool:
+    """True only for an unambiguous do-not-contact request (see notes on _DNC_RE).
+    Scans every match so a real request survives a leading callback phrase
+    ("don't call me back, and take me off the list")."""
+    t = (text or "").strip()
+    return any(not _DNC_QUALIFIER.match(t[m.end():]) for m in _DNC_RE.finditer(t))
 
 
 def can_call(lead) -> tuple[bool, str]:

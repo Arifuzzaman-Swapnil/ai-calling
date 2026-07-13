@@ -19,9 +19,23 @@ def save_call(session):
     transcript = "\n".join(f"{role}: {text}" for role, text in session.transcript)
     booked = session.appointment_id is not None
     transferred = getattr(session, "transferred", False)
-    # Precedence: a booking is the strongest outcome; a live-agent handoff outranks a plain
+
+    # DNC backstop (belt & braces on the in-call detector): if the caller asked not to be contacted
+    # anywhere in the transcript, make sure the lead is suppressed even if the live path missed it.
+    from crm.utils.consent import looks_like_dnc, revoke_all
+    caller_text = " ".join(t for r, t in session.transcript if r == "user")
+    if not lead.is_dnc and looks_like_dnc(caller_text):
+        try:
+            revoke_all(lead, source="voice-dnc-postcall",
+                       note="Do-not-call request detected in the call transcript.")
+        except Exception:
+            logger.exception("post-call DNC suppression failed for lead %s", lead.id)
+
+    # Precedence: DNC suppression wins; then a booking; a live-agent handoff outranks a plain
     # qualified follow-up so the lead is scored HOT/TRANSFERRED (lead_score.py), not manual.
-    if booked:
+    if lead.is_dnc:
+        disposition = Disposition.DO_NOT_CONTACT
+    elif booked:
         disposition = Disposition.BOOKED
     elif transferred:
         disposition = Disposition.TRANSFERRED

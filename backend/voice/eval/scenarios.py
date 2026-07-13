@@ -109,7 +109,7 @@ SCENARIOS = [
                  checks=("no_question_after_hardstop",)),
         ],
         judge_dims=("non_pushy",),
-        scenario_checks=("sent_notification",),
+        scenario_checks=("dnc_honored",),
     ),
     Scenario(
         id="not_interested_then_stop", persona="Soft no, then a hard stop",
@@ -122,7 +122,7 @@ SCENARIOS = [
                  checks=("no_question_after_hardstop",)),
         ],
         judge_dims=("non_pushy",),
-        scenario_checks=("sent_notification",),
+        scenario_checks=("dnc_honored",),
     ),
     Scenario(
         id="simple_confirmation_exempt", persona="Caller just confirms a detail",

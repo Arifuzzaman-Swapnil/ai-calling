@@ -538,6 +538,31 @@ def _resolve_datetime(session, expression="", **_):
     return out
 
 
+def maybe_honor_dnc(session, text) -> bool:
+    """Code-level do-not-call safety net. If the caller clearly asks not to be contacted, suppress
+    the lead immediately (is_dnc + revoked consent + a Consent audit row via revoke_all) so
+    compliance NEVER depends on the model remembering to call a tool. Idempotent; returns whether a
+    request was detected. Note: `send_notification` only stashes a recap — it does NOT suppress —
+    and the voice agent has no mark-dnc tool, so this is the real enforcement point."""
+    from crm.utils.consent import looks_like_dnc, revoke_all
+
+    if not looks_like_dnc(text):
+        return False
+    lead = get_lead(session)
+    if lead is None:
+        return True
+    if not lead.is_dnc:
+        try:
+            revoke_all(lead, source="voice-dnc",
+                       note=f"Caller asked not to be contacted: {str(text).strip()[:160]!r}")
+        except Exception:
+            logger.exception("DNC suppression failed for lead %s", getattr(lead, "id", "?"))
+            return True
+    note = "Caller requested DO NOT CALL — lead suppressed and removed from outreach."
+    session.summary = (f"{getattr(session, 'summary', '')} {note}").strip()[:5000]
+    return True
+
+
 def _send_notification(session, summary="", **_):
     # Stash the agent's end-of-call recap on the session; postcall.save_call folds it into the
     # single CallLog for this call. (Previously each call created a NEW "notification" CallLog —
