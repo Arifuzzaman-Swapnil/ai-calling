@@ -196,6 +196,89 @@ class CallDirectionTests(TestCase):
         self.assertIn('name="direction" value="inbound"', inbound)
 
 
+class BusinessTimezoneTests(TestCase):
+    """Availability, spoken times, and bookings are anchored to the BUSINESS timezone;
+    the lead's own timezone is display-only (a Dhaka caller's '11 AM' must never book
+    a 1 AM Eastern appointment)."""
+
+    def setUp(self):
+        self.tenant = _tenant("btz")
+        self.lead = _lead(self.tenant, 70)
+        self.lead.timezone = "Asia/Dhaka"
+        self.lead.save(update_fields=["timezone"])
+
+    def test_tz_event_returns_business_tz_not_lead_tz(self):
+        from voice.tools import _tz_event
+
+        tz, _ = _tz_event(self.lead)
+        self.assertEqual(tz, "America/New_York")
+
+    def test_booking_stores_business_tz_instant(self):
+        from zoneinfo import ZoneInfo
+
+        slot = _next_business_slot()  # tz-aware, America/New_York
+        appt = booking.book_for_lead(lead=self.lead, start=slot, event_type=EventType.GENERAL,
+                                     tz="America/New_York")
+        self.assertEqual(appt.timezone, "America/New_York")
+        local = appt.start_time.astimezone(ZoneInfo("America/New_York"))
+        self.assertEqual((local.hour, local.minute), (slot.hour, slot.minute))
+
+    def test_speak_when_renders_both_zones(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from voice.tools import _speak_when
+
+        dt = datetime(2026, 7, 17, 11, 0, tzinfo=ZoneInfo("America/New_York"))
+        out = _speak_when(dt, "America/New_York", self.lead)
+        self.assertIn("11:00 AM", out)
+        self.assertIn("caller's local time", out)  # Dhaka equivalent included
+        self.assertIn("9:00 PM", out)              # 11 AM EDT == 9 PM Dhaka
+        # Same-zone lead → single rendering, no suffix.
+        self.lead.timezone = "America/New_York"
+        self.assertNotIn("local time", _speak_when(dt, "America/New_York", self.lead))
+
+    def test_min_lead_days_enforced(self):
+        from datetime import timedelta as td
+        from zoneinfo import ZoneInfo
+
+        # Tomorrow 11 AM ET is inside working hours but violates the day-after-tomorrow rule.
+        ny = ZoneInfo("America/New_York")
+        tomorrow = (timezone.now().astimezone(ny) + td(days=1)).replace(
+            hour=11, minute=0, second=0, microsecond=0)
+        # Skip if tomorrow is a weekend (would be rejected for another reason).
+        if tomorrow.weekday() < 5:
+            self.assertFalse(
+                scheduling.is_free(EventType.GENERAL, tomorrow, "America/New_York",
+                                   tenant=self.tenant))
+            with self.assertRaises(scheduling.BookingError):
+                scheduling.create_booking(lead=self.lead, start=tomorrow,
+                                          event_type=EventType.GENERAL, tz="America/New_York")
+        # get_slots never offers anything before the day after tomorrow.
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", timezone.now(),
+                                     timezone.now() + td(days=10), limit=1, tenant=self.tenant)
+        self.assertTrue(slots)
+        self.assertGreaterEqual(slots[0], scheduling.min_start(self.tenant))
+
+    def test_tenant_hours_override_respected(self):
+        from datetime import timedelta as td
+        from zoneinfo import ZoneInfo
+
+        from tenants.models import TenantConfig
+
+        cfg, _ = TenantConfig.objects.get_or_create(tenant=self.tenant)
+        cfg.open_hour = 13
+        cfg.close_hour = 15
+        cfg.save()
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", timezone.now(),
+                                     timezone.now() + td(days=10), limit=3, tenant=self.tenant)
+        self.assertTrue(slots)
+        for s in slots:
+            local = s.astimezone(ZoneInfo("America/New_York"))
+            self.assertGreaterEqual(local.hour, 13)
+            self.assertLess(local.hour, 15)
+
+
 class ChunkingTests(TestCase):
     def test_chunks_filtered_and_deduped(self):
         from voice.rag import chunk_text

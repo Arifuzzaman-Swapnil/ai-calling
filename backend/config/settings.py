@@ -207,6 +207,8 @@ SCHEDULING = {
     "DEFAULT_SLOT_MINUTES": env("SCHED_SLOT_MINUTES", default=30, cast=int),
     "SLOT_STEP_MINUTES": env("SCHED_SLOT_STEP_MINUTES", default=30, cast=int),
     "LEAD_TIME_BUFFER_MINUTES": env("SCHED_BUFFER_MINUTES", default=120, cast=int),
+    # Spec: appointments start no earlier than the day after tomorrow (business tz).
+    "MIN_LEAD_DAYS": env("SCHED_MIN_LEAD_DAYS", default=2, cast=int),
 }
 
 TWILIO = {

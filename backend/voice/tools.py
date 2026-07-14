@@ -154,7 +154,28 @@ def get_lead(session) -> Lead | None:
 # ─────────────────────────── handlers ───────────────────────────
 
 def _tz_event(lead):
-    return (lead.timezone or "America/New_York"), _event_type_for_lead(lead)
+    """(business timezone, event type). Spoken times are interpreted and booked in the
+    BUSINESS timezone — the lead's own timezone is used only to also tell them their
+    local equivalent (see _speak_when). Prevents a far-tz caller's '11 AM' from booking
+    a middle-of-the-night appointment for the business."""
+    tenant = getattr(lead, "tenant", None) if lead is not None else None
+    return scheduling.business_timezone(tenant), _event_type_for_lead(lead)
+
+
+def _speak_when(dt, tz: str, lead=None) -> str:
+    """'Friday Jul 17 at 11:00 AM EDT' + the caller's local equivalent when their
+    timezone differs from the business timezone."""
+    local = dt.astimezone(ZoneInfo(tz))
+    out = f"{local.strftime('%A %b %d at %I:%M %p').replace(' 0', ' ')} {local.strftime('%Z')}"
+    lead_tz = (getattr(lead, "timezone", "") or "") if lead is not None else ""
+    if lead_tz and lead_tz != tz:
+        try:
+            theirs = dt.astimezone(ZoneInfo(lead_tz))
+            out += (f" — that's {theirs.strftime('%I:%M %p').lstrip('0')} "
+                    f"{theirs.strftime('%A')} in the caller's local time")
+        except Exception:
+            pass
+    return out
 
 
 def _check_availability(session, date="", time="", **_):
@@ -163,7 +184,8 @@ def _check_availability(session, date="", time="", **_):
     - no time yet → tell the agent to ASK the caller's preferred day+time (2 as fallback)."""
     lead = get_lead(session)
     tenant = _session_tenant(session)
-    tz, event_type = _tz_event(lead) if lead else ("America/New_York", _event_type_for_lead(None))
+    tz, event_type = (_tz_event(lead) if lead
+                      else (scheduling.business_timezone(tenant), _event_type_for_lead(None)))
     date = (date or "").strip()
     hm = _norm_time(time or "")
     now = djtz.now()
@@ -177,13 +199,14 @@ def _check_availability(session, date="", time="", **_):
         return scheduling.get_slots(event_type, tz, now, now + timedelta(days=10), limit=2, tenant=tenant)
 
     def _offer(slots):
-        return " or ".join(f"{s.strftime('%A %b %d')} at {_fmt_time(s)}" for s in slots)
+        return " or ".join(_speak_when(s, tz, lead) for s in slots)
 
     # A specific date AND time was requested → check exactly that slot.
     if date and hm:
         requested = f"{date}T{hm}:00"
         if scheduling.is_free(event_type, requested, tz, tenant=tenant):
-            when = datetime.fromisoformat(requested).strftime("%A %b %d at %I:%M %p")
+            aware = datetime.fromisoformat(requested).replace(tzinfo=ZoneInfo(tz))
+            when = _speak_when(aware, tz, lead)
             return f"{when} is AVAILABLE. Confirm it in one short sentence, then book it."
         alts = _two_nearest(date)
         if alts:
@@ -235,7 +258,7 @@ def _book_appointment(session, date="", time="", name="", email="", summary="", 
         return "The booking didn't go through. Offer to try another time."
 
     session.appointment_id = appt.id
-    when = appt.start_time.astimezone(ZoneInfo(tz)).strftime("%A %b %d at %I:%M %p")
+    when = _speak_when(appt.start_time, tz, lead)
     if is_test:
         return f"BOOKED for {when} (test appointment saved; no real text/email is sent in test mode)."
     return f"BOOKED for {when}. Tell the customer it's confirmed and they'll get a text and email."
@@ -256,7 +279,7 @@ def _reschedule_appointment(session, date="", time="", **_):
     if not start:
         return "I need the new date and time to reschedule."
 
-    tz = appt.timezone or (lead.timezone or "America/New_York")
+    tz = scheduling.business_timezone(getattr(appt, "tenant", None))
     try:
         scheduling.reschedule_booking(appt, start, tz)
     except scheduling.BookingError:
@@ -265,7 +288,7 @@ def _reschedule_appointment(session, date="", time="", **_):
         alts = scheduling.get_slots(appt.event_type, tz, now, now + timedelta(days=10),
                                     limit=2, tenant=_session_tenant(session))
         if alts:
-            offer = " or ".join(f"{s.strftime('%A %b %d')} at {_fmt_time(s)}" for s in alts)
+            offer = " or ".join(_speak_when(s, tz, lead) for s in alts)
             return (f"That new time isn't available. Apologize briefly and offer ONLY these two: "
                     f"{offer}.")
         return "That time isn't available and nothing is open soon. Offer a team follow-up."
@@ -275,7 +298,7 @@ def _reschedule_appointment(session, date="", time="", **_):
         from crm.tasks import notify_booking
 
         notify_booking(appt, kind="confirmation", email_kind="reschedule_confirm")
-    when = appt.start_time.astimezone(ZoneInfo(tz)).strftime("%A %b %d at %I:%M %p")
+    when = _speak_when(appt.start_time, tz, lead)
     return (f"RESCHEDULED to {when}. Confirm it in one short sentence — they'll get an "
             f"updated text and email.")
 

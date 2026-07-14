@@ -85,9 +85,11 @@ def _next_slots_line(lead, tenant, tz) -> str:
 
         event_type = _event_type_for_lead(lead)
         now = djtz.now()
-        slots = scheduling.get_slots(event_type, tz, now, now + timedelta(days=14), limit=3)
+        slots = scheduling.get_slots(event_type, tz, now, now + timedelta(days=14), limit=3,
+                                     tenant=tenant)
         if slots:
-            pretty = ", ".join(s.strftime("%a %b %d at %I:%M %p").replace(" 0", " ") for s in slots)
+            pretty = ", ".join(f"{s.strftime('%a %b %d at %I:%M %p').replace(' 0', ' ')} {s.strftime('%Z')}"
+                               for s in slots)
             return f"- The next real openings are: {pretty}. Offer these (or call check_availability for more)."
     except Exception:
         logger.exception("next-slot injection failed")
@@ -95,7 +97,10 @@ def _next_slots_line(lead, tenant, tz) -> str:
 
 
 def _date_context(lead, tenant) -> str:
-    """Inject a real dated calendar + openings so the model never miscomputes a weekday."""
+    """Inject a real dated calendar + openings so the model never miscomputes a weekday.
+    The calendar is in the BUSINESS timezone (all appointments are booked in it); when the
+    caller's own timezone differs, their local 'now' is stated too so 'today'/'tomorrow'
+    from the caller's mouth is not resolved a day off."""
     tz = _tz_for(tenant)
     now = djtz.now().astimezone(ZoneInfo(tz))
     rows = []
@@ -104,12 +109,31 @@ def _date_context(lead, tenant) -> str:
         tag = " (today)" if i == 0 else " (tomorrow)" if i == 1 else ""
         rows.append(f"  - {d.strftime('%A %Y-%m-%d')}{tag}")  # e.g. "Thursday 2026-06-25"
     calendar = "\n".join(rows)
+
+    caller_line = ""
+    lead_tz = (getattr(lead, "timezone", "") or "") if lead is not None else ""
+    if lead_tz and lead_tz != tz:
+        try:
+            caller_now = djtz.now().astimezone(ZoneInfo(lead_tz))
+            caller_line = (
+                f"- The CALLER is in {lead_tz}: for them it is currently "
+                f"{caller_now.strftime('%A, %B %d, %I:%M %p')}. Their \"today\"/\"tomorrow\" may be a "
+                f"DIFFERENT date than the business calendar below — always confirm the concrete "
+                f"date, and state appointment times in {tz} plus their local equivalent.\n"
+            )
+        except Exception:
+            caller_line = ""
+
     return (
-        f"## Date & time reference — caller timezone: {tz}\n"
+        f"## Date & time reference — business timezone: {tz} (all appointments are in this zone)\n"
         f"- Right now it is {now.strftime('%A, %B %d, %Y, %I:%M %p')} ({tz}).\n"
+        f"{caller_line}"
         f"- Use ONLY these exact weekday↔date pairs. NEVER work out a day of the week yourself:\n"
         f"{calendar}\n"
         f"{_next_slots_line(lead, tenant, tz)}\n"
+        f"- \"next <weekday>\" means that weekday of NEXT week — the SECOND matching row in the list "
+        f"(e.g. if today is Wednesday and Friday appears twice, \"next Friday\" is the later one). "
+        f"ALWAYS repeat the full date back to confirm: \"that's Friday, July 17th — is that right?\"\n"
         f"- When the caller says \"today\", \"tomorrow\", or a weekday, look it up in the list above to "
         f"get the concrete YYYY-MM-DD and always state the matching day name from the list (do not "
         f"guess). NEVER output a literal placeholder like {{{{tomorrow_date}}}}. Always call "
