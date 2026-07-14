@@ -279,6 +279,90 @@ class BusinessTimezoneTests(TestCase):
             self.assertLess(local.hour, 15)
 
 
+class PostCallSmsTests(TestCase):
+    """The post-call recap SMS: AI summary + meeting time, sent to the lead after a call."""
+
+    def setUp(self):
+        self.tenant = _tenant("pcs")
+        self.lead = _lead(self.tenant, 60)
+        self.lead.first_name = "Sam"
+        self.lead.sms_consent = True
+        self.lead.save(update_fields=["first_name", "sms_consent"])
+
+    def _session(self, **over):
+        from types import SimpleNamespace
+
+        base = dict(lead_id=self.lead.id, call_sid="cs1", provider="telnyx",
+                    appointment_id=None, is_test=False, summary="",
+                    transcript=[("assistant", "Hi, this is the assistant."),
+                                ("user", "I want to buy a condo in Queens.")])
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    def test_recap_sms_includes_summary_and_meeting_time(self):
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+
+        from crm.models import Message
+        from voice.postcall import save_call
+
+        slot = _next_business_slot()
+        appt = Appointment.objects.create(
+            tenant=self.tenant, lead=self.lead, event_type=EventType.GENERAL,
+            start_time=slot, timezone="America/New_York", status="booked",
+        )
+        with patch("voice.postcall._ai_summary", return_value="Caller wants a condo in Queens."), \
+             patch("crm.tasks.send_sms") as sms:
+            save_call(self._session(appointment_id=appt.id))
+
+        self.assertTrue(sms.called)
+        kwargs = sms.call_args.kwargs
+        self.assertEqual(kwargs["kind"], Message.Kind.POST_CALL)
+        body = kwargs["body"]
+        when = (slot.astimezone(ZoneInfo("America/New_York"))
+                .strftime("%A %b %d, %I:%M %p").replace(" 0", " "))
+        self.assertIn("Caller wants a condo in Queens.", body)
+        self.assertIn(when, body)
+        self.assertIn("STOP", body)
+
+    def test_no_recap_without_sms_consent(self):
+        from unittest.mock import patch
+
+        from voice.postcall import save_call
+
+        self.lead.sms_consent = False
+        self.lead.save(update_fields=["sms_consent"])
+        with patch("voice.postcall._ai_summary", return_value="x"), \
+             patch("crm.tasks.send_sms") as sms:
+            save_call(self._session())
+        self.assertFalse(sms.called)
+
+    def test_no_recap_for_test_session_or_silent_call(self):
+        from unittest.mock import patch
+
+        from voice.postcall import save_call
+
+        with patch("voice.postcall._ai_summary", return_value="x"), \
+             patch("crm.tasks.send_sms") as sms:
+            save_call(self._session(is_test=True))
+            save_call(self._session(transcript=[("assistant", "Hello?")]))
+        self.assertFalse(sms.called)
+
+    def test_post_call_template_renders(self):
+        from templates_sms.messages import render
+
+        body = render("post_call", {"first_name": "Sam", "summary": "Recap here.",
+                                    "when": "Friday Jul 10, 2:00 PM",
+                                    "event_type": "consultation",
+                                    "meet_link": "https://meet.google.com/abc"})
+        self.assertIn("Recap here.", body)
+        self.assertIn("Friday Jul 10, 2:00 PM", body)
+        self.assertIn("https://meet.google.com/abc", body)
+        self.assertIn("Reply STOP to opt out.", body)
+        # Defaults-only render must not raise (no booking on the call).
+        self.assertIn("thanks for speaking", render("post_call", {}))
+
+
 class ChunkingTests(TestCase):
     def test_chunks_filtered_and_deduped(self):
         from voice.rag import chunk_text

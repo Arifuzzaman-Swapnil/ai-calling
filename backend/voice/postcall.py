@@ -29,6 +29,7 @@ def save_call(session):
     # time "ongoing" row, which also carries the pre-call script + the real created_at → duration).
     prefix = getattr(session, "provider", "") or settings.VOICE.get("PROVIDER", "twilio")
     key = f"{prefix}:{session.call_sid}"
+    summary = _ai_summary(session, transcript)
     defaults = {
         "tenant": tenant,
         "lead": lead,
@@ -37,7 +38,7 @@ def save_call(session):
         "status": "ended",
         "disposition": disposition,
         "transcript": transcript,
-        "summary": _ai_summary(session, transcript),
+        "summary": summary,
     }
     call_log = (
         CallLog.objects.filter(retell_call_id=key).first()
@@ -74,7 +75,48 @@ def save_call(session):
     lead.next_retry_at = None  # the call connected — cancel any pending no-answer retry
     lead.save(update_fields=["urgency_score", "status", "next_action", "disposition",
                              "next_retry_at", "updated_at"])
+    _post_call_sms(lead, session, summary)
     logger.info("Voice call saved for lead %s (booked=%s)", lead.id, booked)
+
+
+def _short(text: str, limit: int = 240) -> str:
+    """Trim to ~limit chars at a sentence boundary so the SMS stays short."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    dot = cut.rfind(". ")
+    return (cut[:dot + 1] if dot > 40 else cut.rstrip() + "…")
+
+
+def _post_call_sms(lead, session, summary: str):
+    """Post-call recap SMS to the lead: AI call summary + meeting time (if booked).
+    Consent/quota/provider fallback (Twilio → Telnyx) handled by send_sms_task.
+    Best-effort — never breaks save_call."""
+    try:
+        if getattr(session, "is_test", False):
+            return
+        if not any(role == "user" for role, _ in session.transcript):
+            return  # nobody spoke — the no-answer flow covers this
+        from crm.models import Appointment, Message
+        from crm.tasks import send_sms_task
+
+        ctx = {"first_name": lead.first_name, "summary": _short(summary)}
+        appt = (Appointment.objects.filter(id=session.appointment_id).first()
+                if session.appointment_id else None)
+        if appt is not None and appt.start_time:
+            try:
+                from zoneinfo import ZoneInfo
+
+                local = appt.start_time.astimezone(ZoneInfo(appt.timezone or "America/New_York"))
+            except Exception:
+                local = appt.start_time
+            ctx["when"] = local.strftime("%A %b %d, %I:%M %p").replace(" 0", " ")
+            ctx["event_type"] = appt.get_event_type_display()
+            ctx["meet_link"] = appt.meet_link or ""
+        send_sms_task(lead.id, Message.Kind.POST_CALL, ctx, session.appointment_id)
+    except Exception:
+        logger.exception("post-call SMS failed for lead %s", lead.id)
 
 
 def _summary(session) -> str:

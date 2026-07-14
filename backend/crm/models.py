@@ -327,6 +327,7 @@ class Message(models.Model):
         REMINDER_2H = "reminder_2h", "Reminder 2h"
         REMINDER_30M = "reminder_30m", "Reminder 30m"
         NO_ANSWER = "no_answer", "No-answer follow-up"
+        POST_CALL = "post_call", "Post-call recap"
         MANUAL = "manual", "Manual message"
 
     tenant = _tenant_fk("messages")
