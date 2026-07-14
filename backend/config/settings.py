@@ -231,6 +231,9 @@ TELNYX = {
     # ConversationRelay TTS voice + STT engine (Telnyx-flavored; NOT Twilio voice ids).
     "TTS_VOICE": env("TELNYX_TTS_VOICE", default="Telnyx.Natural.abbie"),
     "TRANSCRIPTION_PROVIDER": env("TELNYX_TRANSCRIPTION_PROVIDER", default="deepgram"),
+    # Deepgram model for ConversationRelay STT — nova-3 is Telnyx's recommended
+    # highest-accuracy English model (default without this is a legacy model).
+    "SPEECH_MODEL": env("TELNYX_SPEECH_MODEL", default="nova-3"),
     "LANGUAGE": env("TELNYX_LANGUAGE", default="en"),
     # Ed25519 public key (base64) from the Telnyx portal — verifies webhook signatures.
     "PUBLIC_KEY": env("TELNYX_PUBLIC_KEY", default=""),

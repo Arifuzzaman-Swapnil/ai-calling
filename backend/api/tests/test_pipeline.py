@@ -113,6 +113,32 @@ class SchedulerTests(TestCase):
         self.assertIsNone(self.lead.next_retry_at)
         self.assertEqual(self.lead.status, "no_answer")
 
+    def test_live_call_not_swept(self):
+        """A >3-min call with an ACTIVE relay session must not be marked no-answer:
+        transcripts arrive only at hangup, so 'ongoing + empty transcript' alone
+        cannot distinguish a live conversation from a never-answered dial."""
+        from datetime import timedelta
+
+        from crm.models import CallLog
+        from crm.services import scheduler
+        from voice import state
+
+        call = CallLog.objects.create(tenant=self.tenant, lead=self.lead, provider="telnyx",
+                                      retell_call_id="telnyx:live1", status="ongoing")
+        CallLog.objects.filter(id=call.id).update(
+            created_at=timezone.now() - timedelta(minutes=10))
+
+        # lead_id as a STRING — exactly how it arrives from TeXML customParameters
+        # (regression: a string lead_id must still protect the live call from the sweep).
+        session = state.get_or_create("relay-sid-live1", lead_id=str(self.lead.id))
+        try:
+            swept = scheduler._sweep_stale_calls(timezone.now())
+            call.refresh_from_db()
+            self.assertEqual(swept, 0)
+            self.assertEqual(call.status, "ongoing")  # live call untouched
+        finally:
+            state.pop("relay-sid-live1")
+
     def test_30min_reminder_sent_once(self):
         from datetime import timedelta
         from unittest.mock import patch
@@ -134,6 +160,40 @@ class SchedulerTests(TestCase):
         self.assertEqual(sent1, 1)
         self.assertEqual(sent2, 0)  # Message row exists → never re-sent
         self.assertTrue(email.called)
+
+
+class CallDirectionTests(TestCase):
+    """Outbound calls must never behave like inbound ones — the agent placed the call,
+    so 'how can I assist you today?' is forbidden and the OUTGOING flow leads."""
+
+    def setUp(self):
+        self.tenant = _tenant("dir")
+        self.lead = _lead(self.tenant, 80)
+
+    def test_outbound_prompt_forbids_receptionist_mode(self):
+        from voice.agent import system_prompt
+
+        p = system_prompt(self.lead, self.tenant, direction="outbound")
+        self.assertIn("## THIS IS AN OUTBOUND CALL", p)
+        self.assertIn("NEVER ask", p)
+        self.assertNotIn("## THIS IS AN INBOUND CALL", p)
+
+    def test_inbound_prompt_marks_inbound(self):
+        from voice.agent import system_prompt
+
+        p = system_prompt(self.lead, self.tenant, direction="inbound")
+        self.assertIn("## THIS IS AN INBOUND CALL", p)
+        self.assertNotIn("## THIS IS AN OUTBOUND CALL", p)
+
+    def test_twiml_carries_direction(self):
+        from voice.relay_server import _twiml
+
+        out, _lead_id = _twiml(self.lead.id, self.tenant.id, provider="telnyx")
+        self.assertIn('name="direction" value="outbound"', out)
+        # Inbound: no lead_id param — lead resolved (or not) from the caller number.
+        inbound, _lead_id2 = _twiml(None, None, to_number="", provider="telnyx",
+                                    from_number=self.lead.phone)
+        self.assertIn('name="direction" value="inbound"', inbound)
 
 
 class ChunkingTests(TestCase):

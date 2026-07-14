@@ -63,6 +63,11 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
     """
     from crm.models import Lead
 
+    # Direction: an explicit lead_id means WE dialed (outbound); a lead resolved from the
+    # caller's number (or none) means they called us. Drives which conversation flow the
+    # agent follows — never "how can I help you?" on a call we placed.
+    direction = "outbound" if lead_id else "inbound"
+
     tenant = tenancy.resolve_tenant(tenant_id)
     lead = Lead.objects.filter(id=lead_id).first() if lead_id else None
     if tenant is None and lead is not None:
@@ -87,14 +92,16 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
 
     greeting = tenancy.greeting(tenant, lead).replace('"', "'")
     params = f'<Parameter name="provider" value="{provider}"/>'
+    params += f'<Parameter name="direction" value="{direction}"/>'
     if lead_id:
         params += f'<Parameter name="lead_id" value="{lead_id}"/>'
     if tenant is not None:
         params += f'<Parameter name="tenant_id" value="{tenant.id}"/>'
 
     cfg = settings.VOICE
+    language_el = ""
     if provider == "telnyx":
-        # Telnyx TeXML: Telnyx voice ids (e.g. Telnyx.Natural.abbie) + an STT provider +
+        # Telnyx TeXML: Telnyx voice ids (e.g. Telnyx.NaturalHD.astra) + an STT provider +
         # language. It does not use Twilio's interruptSensitivity attribute.
         tcfg = settings.TELNYX
         voice = tenancy.telnyx_voice(tenant)
@@ -105,6 +112,14 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
             f' transcriptionProvider="{tcfg.get("TRANSCRIPTION_PROVIDER", "deepgram")}"'
             f' interruptible="{cfg.get("INTERRUPTIBLE", "any")}"'
             f' welcomeGreetingInterruptible="{cfg.get("WELCOME_INTERRUPTIBLE", "any")}"'
+        )
+        # speechModel is only configurable via a nested <Language> element (not a top-level
+        # attribute) — pin Deepgram nova-3 for markedly better accented-English accuracy.
+        language_el = (
+            f'<Language code="{tcfg.get("LANGUAGE", "en")}"'
+            f' transcriptionProvider="{tcfg.get("TRANSCRIPTION_PROVIDER", "deepgram")}"'
+            f' speechModel="{tcfg.get("SPEECH_MODEL", "nova-3")}"'
+            f'{voice_attr}/>'
         )
     else:
         # Twilio TwiML: Twilio/Google voice ids + barge-in sensitivity tuning.
@@ -121,7 +136,7 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response><Connect>"
         f'<ConversationRelay url="{_wss_url()}" welcomeGreeting="{greeting}"{relay_attrs}>'
-        f"{params}"
+        f"{language_el}{params}"
         "</ConversationRelay>"
         "</Connect></Response>"
     )
@@ -213,6 +228,7 @@ async def relay(ws: WebSocket):
                     tenant_id=params.get("tenant_id") or None,
                     phone=msg.get("from", ""),
                     provider=params.get("provider") or settings.VOICE.get("PROVIDER", "twilio"),
+                    direction=params.get("direction") or "outbound",
                 )
                 await asyncio.to_thread(agent.init_session, session)
                 await asyncio.to_thread(state.save, session)

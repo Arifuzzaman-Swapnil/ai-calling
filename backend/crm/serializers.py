@@ -78,7 +78,7 @@ class CallLogSerializer(serializers.ModelSerializer):
         fields = (
             "id", "retell_call_id", "provider", "call_type", "status", "disposition",
             "disposition_display", "summary", "transcript", "recording_url",
-            "has_recording", "recording_status",
+            "has_recording", "recording_status", "direction",
             "sentiment", "duration_seconds", "script", "created_at", "ended_at",
         )
 

@@ -203,12 +203,36 @@ def _history_context(lead) -> str:
             "naturally, don't re-qualify from scratch)\n" + "\n".join(lines))
 
 
-def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None) -> str:
+def _direction_context(direction: str) -> str:
+    """Who called whom — decides the conversation flow. Without this the model can slip
+    into receptionist mode ('how can I help you today?') on a call WE placed."""
+    if direction == "inbound":
+        return (
+            "## THIS IS AN INBOUND CALL — the customer called US.\n"
+            "Follow the INCOMING CALL FLOW: greet warmly, find out what they need, and help."
+        )
+    return (
+        "## THIS IS AN OUTBOUND CALL — YOU placed this call; the customer did NOT call you.\n"
+        "- NEVER ask \"how can I help you?\" / \"how can I assist you today?\" — that is for "
+        "inbound calls only. YOU know exactly why you're calling.\n"
+        "- YOU lead the conversation: state why you're calling (their real estate inquiry), "
+        "confirm their interest, and steer every turn toward booking the consultation "
+        "(follow the OUTGOING CALL FLOW).\n"
+        "- If the caller says something generic (\"hello\", \"yeah\", \"okay\"), do not stall — "
+        "restate your purpose in one short sentence and ask ONE concrete scheduling question, "
+        "e.g. \"I'm calling to set up your free consultation with Jahid — would later this week "
+        "or early next week suit you better?\""
+    )
+
+
+def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None,
+                  direction: str = "outbound") -> str:
     """Rendered prompt: placeholders substituted + concrete date context + caller context."""
     subs = _substitutions(lead, tenant)
     base = _render(_base_prompt(tenant), subs)
 
-    ctx = ["", _date_context(lead, tenant), "", "## Known caller context (use naturally; phone is the identifier)"]
+    ctx = ["", _direction_context(direction), "", _date_context(lead, tenant), "",
+           "## Known caller context (use naturally; phone is the identifier)"]
     if lead:
         ctx.append(f"- name: {lead.full_name or '(unknown — ask for it)'}")
         ctx.append(f"- phone: {lead.phone or '(unknown)'}")
@@ -268,7 +292,9 @@ def init_session(session):
     script = _resolve_call_script(session, lead)
     if hasattr(session, "script"):
         session.script = script
-    session.messages = [{"role": "system", "content": system_prompt(lead, tenant, script=script)}]
+    session.messages = [{"role": "system", "content": system_prompt(
+        lead, tenant, script=script,
+        direction=getattr(session, "direction", "") or "outbound")}]
 
 
 def _meter_tokens(session, resp):

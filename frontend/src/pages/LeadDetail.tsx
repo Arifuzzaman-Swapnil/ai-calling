@@ -798,6 +798,7 @@ function CallItem({ call }: { call: CallLog }) {
         <div className="flex items-center gap-2">
           <Phone className="h-4 w-4 text-faint" />
           <span className="text-sm font-medium text-ink">{call.call_type}</span>
+          {call.direction && <span className="chip capitalize">{call.direction}</span>}
           {call.disposition_display && <span className="chip">{call.disposition_display}</span>}
         </div>
         <span className="text-xs text-faint">{formatDate(call.created_at)}</span>

@@ -65,13 +65,29 @@ def mark_no_answer(call, now=None):
 
 
 def _sweep_stale_calls(now):
-    """Detect never-answered dials and mark lead + call 'didn't pick up' with a retry."""
+    """Detect never-answered dials and mark lead + call 'didn't pick up' with a retry.
+
+    A LIVE call also has status='ongoing' and an empty transcript (the transcript is only
+    written at hangup), so leads with an active relay session are skipped — otherwise any
+    conversation longer than STALE_CALL_MINUTES would be killed mid-call. Session visibility
+    requires running inside the relay process (default) or Redis-backed sessions when using
+    `manage.py run_scheduler` as a separate process."""
     from crm.models import CallLog
+
+    try:
+        from voice import state
+
+        live_leads = state.active_lead_ids()
+    except Exception:
+        logger.exception("scheduler: could not read active sessions — skipping sweep")
+        return 0
 
     cutoff = now - timedelta(minutes=STALE_CALL_MINUTES)
     stale = CallLog.objects.filter(status="ongoing", transcript="", created_at__lt=cutoff)
     handled = 0
     for call in stale.select_related("lead"):
+        if call.lead_id and call.lead_id in live_leads:
+            continue  # relay session is live — the call is genuinely in progress
         mark_no_answer(call, now)
         handled += 1
     if handled:

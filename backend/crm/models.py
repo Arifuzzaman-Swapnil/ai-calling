@@ -254,6 +254,7 @@ class CallLog(models.Model):
     recording_url = models.URLField(blank=True)  # legacy Retell hot-link
     recording_file = models.FileField(upload_to="recordings/%Y/%m/", blank=True)
     recording_status = models.CharField(max_length=20, blank=True)  # pending/ready/failed
+    direction = models.CharField(max_length=8, blank=True)  # inbound/outbound
     collected_fields = models.JSONField(default=dict, blank=True)  # raw structured extraction
     script = models.JSONField(default=dict, blank=True)  # pre-call AI Q&A script snapshot
     sentiment = models.CharField(max_length=40, blank=True)
