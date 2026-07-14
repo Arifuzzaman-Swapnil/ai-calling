@@ -67,6 +67,10 @@ class TenantConfig(models.Model):
     business_name = models.CharField(max_length=160, blank=True)
     agent_prompt = models.TextField(blank=True)
     welcome_greeting = models.CharField(max_length=500, blank=True)
+    # Recording disclosure (Part P2.8): when set, spoken BEFORE the greeting on every call
+    # (e.g. "This call may be recorded for quality purposes.") — per-tenant so each
+    # business can meet its own jurisdiction's consent wording requirements.
+    recording_disclosure = models.CharField(max_length=300, blank=True)
 
     # Voice (Twilio ConversationRelay voice id)
     tts_voice = models.CharField(max_length=80, default="en-US-Journey-O")

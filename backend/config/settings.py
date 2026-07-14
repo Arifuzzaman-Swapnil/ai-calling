@@ -348,7 +348,13 @@ CELERY_TASK_ALWAYS_EAGER = not CELERY_ENABLED
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
-    "handlers": {"console": {"class": "logging.StreamHandler"}},
+    "filters": {
+        # PII redaction (Part P2.8): mask phone numbers before any log line is emitted.
+        "redact_phones": {"()": "crm.utils.log_redaction.PhoneRedactionFilter"},
+    },
+    "handlers": {
+        "console": {"class": "logging.StreamHandler", "filters": ["redact_phones"]},
+    },
     "root": {"handlers": ["console"], "level": "INFO"},
 }
 

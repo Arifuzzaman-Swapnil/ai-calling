@@ -72,15 +72,23 @@ def tts_voice(tenant) -> str:
 
 
 def greeting(tenant, lead) -> str:
-    """The first spoken line. Per-tenant welcome, else a personalized default."""
+    """The first spoken line. Per-tenant welcome, else a personalized default. When the
+    tenant has a recording disclosure configured (Part P2.8) it is spoken FIRST, before
+    any greeting — disclosure that comes after pleasantries isn't disclosure."""
     cfg = config_for(tenant)
     name = f" {lead.first_name}" if lead and getattr(lead, "first_name", "") else ""
+    disclosure = ""
+    if cfg and getattr(cfg, "recording_disclosure", ""):
+        disclosure = cfg.recording_disclosure.strip()
+        if disclosure and not disclosure.endswith((".", "!", "?")):
+            disclosure += "."
+        disclosure += " "
     if cfg and cfg.welcome_greeting:
         # Allow a {name} placeholder in the tenant's custom greeting.
-        return cfg.welcome_greeting.replace("{name}", name.strip())
+        return disclosure + cfg.welcome_greeting.replace("{name}", name.strip())
     agent = (cfg.agent_name if cfg and cfg.agent_name else "Hailey")
     biz = (cfg.business_name if cfg and cfg.business_name else "Jahid Khan with Coldwell Banker")
-    return (f"Hi{name}, this is {agent} calling on behalf of {biz}. "
+    return (f"{disclosure}Hi{name}, this is {agent} calling on behalf of {biz}. "
             f"Is now a good time for a quick chat?")
 
 

@@ -60,6 +60,16 @@ class Session:
     # so it can never double-book / double-text / double-DNC.
     executed_tool_calls: dict = field(default_factory=dict)
 
+    # ── decision trace (Part P2.4) ──
+    # Every tool execution: {"tool", "status", "code", "latency_ms", "ts"}. Appended by
+    # run_tool, persisted onto CallLog.trace by save_call — support can see per-call what
+    # ran, what failed, and how slow it was without reading raw server logs.
+    tool_events: list = field(default_factory=list)
+    # LLM-side metadata: {"model", "prompt_version", "turns", "llm_latency_ms_total",
+    # "interruptions"} — prompt_version is a sha256 prefix of the rendered system prompt,
+    # so a bad call can be tied to the exact prompt text that was live.
+    llm_meta: dict = field(default_factory=dict)
+
     def to_json(self) -> str:
         return json.dumps(asdict(self))
 

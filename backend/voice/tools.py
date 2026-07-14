@@ -423,10 +423,15 @@ def get_lead(session) -> Lead | None:
         qs = qs.filter(tenant=tenant)
     lead = qs.order_by("-created_at").first()
     if not lead:
+        # Consent on creation (Part P2.8): calling us is NOT consent to be marketed to.
+        # An unknown INBOUND caller gets a lead record so the call works and history is
+        # kept, but with voice_consent=False — outbound dialing stays blocked until they
+        # explicitly opt in. Only the browser "Test your agent" sandbox self-consents.
+        is_test = getattr(session, "is_test", False)
         lead = Lead.objects.create(
             tenant=tenant, phone=e164,
-            lead_source="test" if getattr(session, "is_test", False) else "manual",
-            voice_consent=True,
+            lead_source="test" if is_test else "manual",
+            voice_consent=is_test,
         )
     session.lead_id = lead.id
     return lead
@@ -1034,4 +1039,9 @@ def run_tool(session, name: str, args: dict, tool_call_id: str = "") -> str:
     logger.info("tool %s -> %s/%s in %dms (call_id=%s)%s",
                 name, result.status, result.code, latency_ms, tool_call_id or "-",
                 f" internal: {result.internal_details}" if result.internal_details else "")
+    # Decision trace (Part P2.4): persisted onto CallLog.trace by postcall.save_call.
+    events = getattr(session, "tool_events", None)
+    if events is not None:
+        events.append({"tool": name, "status": result.status, "code": result.code,
+                       "latency_ms": latency_ms, "ts": time_mod.time()})
     return _remember(result.to_llm_json())

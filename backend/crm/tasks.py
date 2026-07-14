@@ -178,6 +178,15 @@ def sync_sheets_task():
 
 
 @shared_task
+def analyze_call_task(call_log_id: int):
+    """Post-call quality evaluation (Part P2.5) — deterministic rules + optional LLM
+    layer, persisted as a CallAnalysis row. Dispatched by voice/postcall.save_call."""
+    from crm.services.call_evaluator import analyze_call
+
+    analyze_call(call_log_id)
+
+
+@shared_task
 def run_scheduler_tick_task():
     """Beat-scheduled entry point for the existing DB-driven scheduler (stale-call sweep,
     due retries, 30-min reminders) — see crm.services.scheduler.run_pending, unchanged.

@@ -38,6 +38,21 @@ def save_call(session):
     prefix = getattr(session, "provider", "") or settings.VOICE.get("PROVIDER", "twilio")
     key = f"{prefix}:{session.call_sid}"
     summary = _ai_summary(session, transcript)
+    # Decision trace (Part P2.4): tool events + LLM metadata + the scheduling-preference
+    # snapshot the evaluator needs (e.g. excluded-day compliance) + how the call ended.
+    llm_meta = dict(getattr(session, "llm_meta", {}) or {})
+    trace = {
+        "tool_events": list(getattr(session, "tool_events", []) or []),
+        "llm": llm_meta,
+        "preferences": {
+            "excluded_weekdays": list(getattr(session, "excluded_weekdays", []) or []),
+            "excluded_dates": list(getattr(session, "excluded_dates", []) or []),
+            "preferred_period": getattr(session, "preferred_period", "") or "",
+            "caller_timezone": getattr(session, "caller_timezone", "") or "",
+        },
+        "pending_end": dict(getattr(session, "pending_end", {}) or {}),
+        "direction": getattr(session, "direction", "") or "",
+    }
     defaults = {
         "tenant": tenant,
         "lead": lead,
@@ -47,6 +62,8 @@ def save_call(session):
         "disposition": disposition,
         "transcript": transcript,
         "summary": summary,
+        "trace": trace,
+        "prompt_version": llm_meta.get("prompt_version", ""),
     }
     call_log = (
         CallLog.objects.filter(retell_call_id=key).first()
@@ -89,6 +106,17 @@ def save_call(session):
     lead.save(update_fields=["urgency_score", "status", "next_action", "disposition",
                              "next_retry_at", "updated_at"])
     _post_call_sms(lead, session, summary, disposition)
+    # Call-quality evaluation (Part P2.5) — on a worker, never blocking the teardown path;
+    # skipped for test sessions (a sandbox chat isn't a call worth scoring).
+    if not getattr(session, "is_test", False):
+        try:
+            from django.db import transaction as db_transaction
+
+            from crm.tasks import analyze_call_task
+
+            db_transaction.on_commit(lambda: analyze_call_task.delay(call_log.id))
+        except Exception:
+            logger.exception("analysis dispatch failed for call %s", call_log.id)
     logger.info("Voice call saved for lead %s (disposition=%s)", lead.id, disposition)
 
 

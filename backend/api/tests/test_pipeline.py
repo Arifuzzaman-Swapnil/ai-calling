@@ -1678,3 +1678,226 @@ class SmsStatusWebhookTests(TestCase):
                              {"MessageSid": "SM123", "MessageStatus": "weird_thing"})
         self.msg.refresh_from_db()
         self.assertEqual(self.msg.status, "sent")
+
+
+class DecisionTraceTests(TestCase):
+    """Tool events + LLM metadata are collected on the session and persisted to
+    CallLog.trace by save_call (Part P2.4)."""
+
+    def setUp(self):
+        self.tenant = _tenant("trace")
+        self.lead = _lead(self.tenant, 500)
+
+    def test_run_tool_appends_trace_events(self):
+        from voice.tools import run_tool
+
+        session = _voice_session(self.tenant, self.lead)
+        run_tool(session, "send_notification", {"summary": "hi"}, tool_call_id="t1")
+        run_tool(session, "not_a_tool", {}, tool_call_id="t2")
+        self.assertEqual(len(session.tool_events), 1)  # unknown tool short-circuits pre-trace
+        ev = session.tool_events[0]
+        self.assertEqual(ev["tool"], "send_notification")
+        self.assertEqual(ev["status"], "success")
+        self.assertIn("latency_ms", ev)
+
+    def test_save_call_persists_trace_and_prompt_version(self):
+        from unittest.mock import patch
+
+        from crm.models import CallLog
+        from voice.postcall import save_call
+
+        session = _voice_session(self.tenant, self.lead, is_test=False,
+                                 transcript=[("user", "hello")])
+        session.tool_events.append({"tool": "check_availability", "status": "success",
+                                    "code": "slot_available", "latency_ms": 12, "ts": 1.0})
+        session.llm_meta.update({"model": "gpt-test", "prompt_version": "abc123def456",
+                                 "turns": 3})
+        session.excluded_weekdays.append(0)
+        with patch("voice.postcall._ai_summary", return_value="s"), \
+             patch("crm.tasks.send_sms"):
+            save_call(session)
+
+        call = CallLog.objects.get(lead=self.lead)
+        self.assertEqual(call.prompt_version, "abc123def456")
+        self.assertEqual(call.trace["llm"]["model"], "gpt-test")
+        self.assertEqual(call.trace["tool_events"][0]["tool"], "check_availability")
+        self.assertEqual(call.trace["preferences"]["excluded_weekdays"], [0])
+
+
+class CallEvaluatorTests(TestCase):
+    """Each deterministic rule proven with a synthetic pass AND fail case; failed rules
+    carry evidence; the analysis row persists (Part P2.5)."""
+
+    def setUp(self):
+        from crm.models import CallLog
+
+        self.tenant = _tenant("eval")
+        self.lead = _lead(self.tenant, 501)
+        self.call = CallLog.objects.create(
+            tenant=self.tenant, lead=self.lead, call_type="qualify", status="ended",
+            transcript="assistant: Hello there.\nuser: hi", trace={})
+
+    def _eval(self, transcript, trace):
+        from crm.services.call_evaluator import evaluate_call
+
+        self.call.transcript = transcript
+        self.call.trace = trace
+        self.call.save(update_fields=["transcript", "trace"])
+        return evaluate_call(self.call)
+
+    def test_hold_before_finalize_pass_and_fail(self):
+        good = self._eval("assistant: booked", {"tool_events": [
+            {"tool": "hold_appointment_slot", "status": "success", "ts": 1},
+            {"tool": "finalize_appointment", "status": "success", "ts": 10},
+        ], "llm": {"turns": 5}})
+        self.assertTrue(good["rules"]["hold_before_finalize"]["passed"])
+
+        bad = self._eval("assistant: booked", {"tool_events": [
+            {"tool": "finalize_appointment", "status": "success", "ts": 10},
+        ]})
+        self.assertFalse(bad["rules"]["hold_before_finalize"]["passed"])
+        self.assertIn("no earlier successful hold",
+                      bad["rules"]["hold_before_finalize"]["evidence"])
+        self.assertIn("hold_before_finalize", bad["flags"])
+
+    def test_readback_gap_fails_on_back_to_back_hold_finalize(self):
+        bad = self._eval("assistant: done", {"tool_events": [
+            {"tool": "hold_appointment_slot", "status": "success", "ts": 1.0},
+            {"tool": "finalize_appointment", "status": "success", "ts": 1.5},
+        ], "llm": {"turns": 1}})
+        self.assertFalse(bad["rules"]["readback_gap"]["passed"])
+
+    def test_timezone_spoken_only_evaluated_on_booked_calls(self):
+        booked_good = self._eval(
+            "assistant: That's Friday at eleven A M Eastern Time, confirmed.",
+            {"tool_events": [
+                {"tool": "hold_appointment_slot", "status": "success", "ts": 1},
+                {"tool": "finalize_appointment", "status": "success", "ts": 10},
+            ], "llm": {"turns": 5}})
+        self.assertTrue(booked_good["rules"]["timezone_spoken"]["passed"])
+
+        not_booked = self._eval("assistant: ok bye", {"tool_events": []})
+        self.assertNotIn("timezone_spoken", not_booked["rules"])  # skipped, not passed
+
+    def test_dnc_respected_flags_selling_after_dnc(self):
+        bad = self._eval("assistant: but wait", {"tool_events": [
+            {"tool": "mark_dnc", "status": "success", "ts": 1},
+            {"tool": "check_availability", "status": "success", "ts": 2},
+        ]})
+        self.assertFalse(bad["rules"]["dnc_respected"]["passed"])
+
+        good = self._eval("assistant: understood, goodbye", {"tool_events": [
+            {"tool": "mark_dnc", "status": "success", "ts": 1},
+        ]})
+        self.assertTrue(good["rules"]["dnc_respected"]["passed"])
+
+    def test_excluded_day_compliance(self):
+        from datetime import timedelta as td
+        from zoneinfo import ZoneInfo
+
+        # Book the lead an appointment on a Monday, then evaluate with Monday excluded.
+        base = timezone.now().astimezone(ZoneInfo("America/New_York")) + td(days=7)
+        while base.weekday() != 0:
+            base += td(days=1)
+        Appointment.objects.create(tenant=self.tenant, lead=self.lead,
+                                   event_type=EventType.GENERAL, status="booked",
+                                   start_time=base.replace(hour=11, minute=0),
+                                   timezone="America/New_York")
+        result = self._eval("assistant: booked monday", {"tool_events": [
+            {"tool": "hold_appointment_slot", "status": "success", "ts": 1},
+            {"tool": "finalize_appointment", "status": "success", "ts": 10},
+        ], "llm": {"turns": 5}, "preferences": {"excluded_weekdays": [0]}})
+        self.assertFalse(result["rules"]["excluded_day_compliance"]["passed"])
+        self.assertIn("excluded", result["rules"]["excluded_day_compliance"]["evidence"])
+
+    def test_analyze_call_persists_analysis_row(self):
+        from unittest.mock import patch
+
+        from crm.models import CallAnalysis
+        from crm.services.call_evaluator import analyze_call
+
+        self.call.transcript = "assistant: Hello.\nuser: hi"
+        self.call.trace = {"tool_events": []}
+        self.call.save(update_fields=["transcript", "trace"])
+        # Patch the optional LLM layer so this test is deterministic and offline
+        # regardless of whether a local OpenAI key happens to be configured.
+        with patch("crm.services.call_evaluator._llm_layer", return_value={"notes": "- ok"}):
+            analysis = analyze_call(self.call.id)
+        self.assertIsNotNone(analysis)
+        self.assertTrue(CallAnalysis.objects.filter(call_log=self.call).exists())
+        self.assertGreaterEqual(analysis.score, 0)
+        self.assertEqual(analysis.llm, {"notes": "- ok"})
+
+    def test_llm_layer_skipped_without_key(self):
+        from unittest.mock import patch
+
+        from crm.services.call_evaluator import _llm_layer
+
+        with patch("voice.tenancy.openai_key", return_value=""):
+            self.assertEqual(_llm_layer(self.call), {})
+
+
+class PrivacyEssentialsTests(TestCase):
+    """Inbound-consent fix, PII log redaction, and the recording disclosure (Part P2.8)."""
+
+    def setUp(self):
+        self.tenant = _tenant("priv")
+
+    def test_unknown_inbound_caller_born_without_marketing_consent(self):
+        from crm.models import Lead as LeadModel
+        from crm.utils.consent import can_call
+        from voice.tools import get_lead
+        from voice.state import Session
+
+        session = Session(call_sid="in-1", tenant_id=self.tenant.id,
+                          phone="+12025550777", direction="inbound", is_test=False)
+        lead = get_lead(session)
+        self.assertIsNotNone(lead)
+        self.assertEqual(lead.tenant_id, self.tenant.id)
+        self.assertFalse(lead.voice_consent)  # calling us is NOT marketing consent
+        allowed, _ = can_call(lead)
+        self.assertFalse(allowed)
+
+        # The browser-test sandbox still self-consents (it dials nobody real).
+        test_session = Session(call_sid="in-2", tenant_id=self.tenant.id,
+                               phone="+12025550778", is_test=True)
+        test_lead = get_lead(test_session)
+        self.assertTrue(test_lead.voice_consent)
+        self.assertEqual(test_lead.lead_source, "test")
+
+    def test_log_redaction_masks_phone_numbers(self):
+        import logging
+
+        from crm.utils.log_redaction import PhoneRedactionFilter
+
+        f = PhoneRedactionFilter()
+        record = logging.LogRecord("t", logging.INFO, "f", 1,
+                                   "dialing +12025551234 for lead 7", (), None)
+        f.filter(record)
+        msg = record.getMessage()
+        self.assertNotIn("+12025551234", msg)
+        self.assertIn("34", msg)          # trailing digits kept for correlation
+        self.assertIn("lead 7", msg)      # small ints untouched
+
+    def test_recording_disclosure_prepended_to_greeting(self):
+        from tenants.models import TenantConfig
+        from voice.tenancy import greeting
+
+        cfg, _ = TenantConfig.objects.get_or_create(tenant=self.tenant)
+        cfg.recording_disclosure = "This call may be recorded for quality purposes"
+        cfg.welcome_greeting = "Hi {name}, thanks for calling!"
+        cfg.save()
+        lead = _lead(self.tenant, 502)
+        lead.first_name = "Sam"
+        lead.save(update_fields=["first_name"])
+
+        text = greeting(self.tenant, lead)
+        self.assertTrue(text.startswith("This call may be recorded for quality purposes."))
+        self.assertIn("Hi Sam", text)
+
+        # Without a disclosure configured the greeting is unchanged.
+        cfg.recording_disclosure = ""
+        cfg.save()
+        self.tenant.refresh_from_db()
+        text = greeting(self.tenant, lead)
+        self.assertTrue(text.startswith("Hi Sam"))

@@ -295,6 +295,12 @@ class CallLog(models.Model):
     recording_file = models.FileField(upload_to="recordings/%Y/%m/", blank=True)
     recording_status = models.CharField(max_length=20, blank=True)  # pending/ready/failed/expired
     recording_sha256 = models.CharField(max_length=64, blank=True)  # integrity checksum of the stored file
+    # Decision trace (Part P2.4): tool events (name/status/code/latency), LLM metadata
+    # (model, turns, latency, interruptions), scheduling-preference snapshot, end reason —
+    # written once by voice/postcall.save_call so support can diagnose a bad call without
+    # raw server logs. `retell_call_id` ("provider:call_sid") doubles as the trace id.
+    trace = models.JSONField(default=dict, blank=True)
+    prompt_version = models.CharField(max_length=20, blank=True)  # sha256 prefix of the live prompt
     direction = models.CharField(max_length=8, blank=True)  # inbound/outbound
     collected_fields = models.JSONField(default=dict, blank=True)  # raw structured extraction
     script = models.JSONField(default=dict, blank=True)  # pre-call AI Q&A script snapshot
@@ -387,6 +393,30 @@ class SlotHold(models.Model):
 
     def __str__(self):
         return f"SlotHold<{self.status} {self.event_type} for lead {self.lead_id} @ {self.start_time}>"
+
+
+class CallAnalysis(models.Model):
+    """Automated call-quality evaluation (Part P2.5). One row per evaluated call:
+    deterministic rule results computed from the transcript + decision trace (each failed
+    rule names its evidence — no unsupported "hallucination" guesses), a 0-100 score from
+    the weighted pass ratio, and an optional LLM secondary layer (skipped cleanly when no
+    OpenAI key is configured)."""
+
+    tenant = _tenant_fk("call_analyses")
+    call_log = models.OneToOneField(CallLog, on_delete=models.CASCADE, related_name="analysis")
+    # {rule_name: {"passed": bool, "evidence": str, "weight": int}}
+    rules = models.JSONField(default=dict, blank=True)
+    score = models.PositiveSmallIntegerField(default=0)  # 0-100 weighted pass ratio
+    flags = models.JSONField(default=list, blank=True)   # failed rule names, for filtering
+    llm = models.JSONField(default=dict, blank=True)     # optional secondary layer output
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name_plural = "call analyses"
+
+    def __str__(self):
+        return f"CallAnalysis<call={self.call_log_id} score={self.score}>"
 
 
 # ─────────────────────────── message ───────────────────────────

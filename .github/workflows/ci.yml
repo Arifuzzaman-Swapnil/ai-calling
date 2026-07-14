@@ -1,0 +1,58 @@
+# CI (Part P2.7): every push/PR must pass Django system checks, the
+# migration-consistency check, the full backend test suite (including the regression
+# scenario pack in api/tests/test_regression_scenarios.py), and the frontend
+# type-check + production build. The suite is deliberately offline-safe: no OpenAI key,
+# no carrier credentials, no Redis — eager Celery + SQLite + stubbed embeddings.
+name: CI
+
+on:
+  push:
+    branches: [main, "swapnil/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DJANGO_DEBUG: "True"        # prod-only guards (SECRET_KEY/Fernet/Celery) stay off in CI
+      CELERY_ENABLED: "False"     # eager mode — tasks run inline in tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Django system checks
+        run: python manage.py check
+      - name: Migration consistency (no un-generated model changes)
+        run: python manage.py makemigrations --check --dry-run
+      - name: Fresh-database migration run
+        run: python manage.py migrate
+        env:
+          DATABASE_URL: "sqlite:////tmp/ci.sqlite3"
+      - name: Backend test suite
+        run: python manage.py test api crm tenants --verbosity 1
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Type-check + production build
+        run: npm run build

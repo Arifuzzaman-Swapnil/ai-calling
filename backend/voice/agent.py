@@ -311,14 +311,19 @@ def _resolve_call_script(session, lead) -> dict:
 
 def init_session(session):
     """Seed the OpenAI message list with the system prompt for this call's lead."""
+    import hashlib
+
     tenant = tenancy.resolve_tenant(getattr(session, "tenant_id", None))
     lead = tools.get_lead(session)
     script = _resolve_call_script(session, lead)
     if hasattr(session, "script"):
         session.script = script
-    session.messages = [{"role": "system", "content": system_prompt(
-        lead, tenant, script=script,
-        direction=getattr(session, "direction", "") or "outbound")}]
+    prompt = system_prompt(lead, tenant, script=script,
+                           direction=getattr(session, "direction", "") or "outbound")
+    session.messages = [{"role": "system", "content": prompt}]
+    # Decision trace (Part P2.4): tie the call to the exact prompt text that was live.
+    if hasattr(session, "llm_meta"):
+        session.llm_meta["prompt_version"] = hashlib.sha256(prompt.encode()).hexdigest()[:12]
 
 
 def _meter_tokens(session, resp):
@@ -349,14 +354,24 @@ def respond(session, user_text: str) -> str:
 
     client = _client()
     model = tenancy.openai_model()
+    meta = getattr(session, "llm_meta", None)
+    if meta is not None:
+        meta["model"] = model
 
     for _ in range(_MAX_TOOL_HOPS):
+        import time as _time
+
+        _t0 = _time.monotonic()
         resp = client.chat.completions.create(
             model=model,
             messages=session.messages,
             tools=tools.OPENAI_TOOLS,
             temperature=0.5,
         )
+        if meta is not None:
+            meta["turns"] = meta.get("turns", 0) + 1
+            meta["llm_latency_ms_total"] = (meta.get("llm_latency_ms_total", 0)
+                                            + int((_time.monotonic() - _t0) * 1000))
         _meter_tokens(session, resp)
         msg = resp.choices[0].message
 
@@ -399,6 +414,9 @@ def apply_interrupt(session, utterance_until_interrupt: str) -> None:
     isn't a plain assistant reply (e.g. the caller cut in during the welcome greeting, which
     is TwiML-driven and not part of session.messages)."""
     spoken = (utterance_until_interrupt or "").strip()
+    meta = getattr(session, "llm_meta", None)
+    if meta is not None:
+        meta["interruptions"] = meta.get("interruptions", 0) + 1
 
     # Find the last assistant message that carries spoken content (skip tool-call turns).
     idx = None
