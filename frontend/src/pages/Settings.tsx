@@ -3,26 +3,33 @@ import {
   AlertTriangle,
   Bot,
   BookOpen,
+  CalendarDays,
   Check,
   Link2,
+  Loader2,
   Mic,
   Phone,
+  Play,
   Plus,
   RefreshCw,
+  Table2,
   Trash2,
   Upload,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { api, type AgentSettings, type TelephonyInput } from "../api/client";
+import { api, type AgentSettings, type TelephonyInput, type VoiceOption } from "../api/client";
 import Spinner from "../components/Spinner";
 import { useToast } from "../components/Toast";
+import { timeAgo } from "../lib/format";
 
 export default function Settings() {
   return (
     <div className="mx-auto max-w-3xl space-y-6">
       <AgentCard />
       <KnowledgeCard />
+      <GoogleCalendarCard />
+      <GoogleSheetsCard />
       <TelephonyCard />
     </div>
   );
@@ -131,6 +138,323 @@ function KnowledgeCard() {
   );
 }
 
+/* ── Google Calendar: per-tenant OAuth credentials (two-way sync + Meet links) ── */
+function GoogleCalendarCard() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const { data, isLoading } = useQuery({ queryKey: ["google-settings"], queryFn: api.getGoogleSettings });
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+
+  const mut = useMutation({
+    mutationFn: () => {
+      const p: { google_client_id?: string; google_client_secret?: string } = {};
+      if (clientId.trim()) p.google_client_id = clientId.trim();
+      // Secret is write-only: only send it when the user typed a new one.
+      if (clientSecret.trim()) p.google_client_secret = clientSecret.trim();
+      return api.saveGoogleSettings(p);
+    },
+    onSuccess: () => {
+      setClientId("");
+      setClientSecret("");
+      qc.invalidateQueries({ queryKey: ["google-settings"] });
+      toast.success("Google credentials saved");
+    },
+    onError: () => toast.error("Couldn’t save Google credentials"),
+  });
+
+  if (isLoading || !data) {
+    return <Card title="Google Calendar" icon={<CalendarDays className="h-5 w-5" />}><Spinner /></Card>;
+  }
+
+  return (
+    <Card
+      title="Google Calendar"
+      subtitle="Two-way sync with your Google Calendar — bookings are pushed with Google Meet links."
+      icon={<CalendarDays className="h-5 w-5" />}
+    >
+      <div className="space-y-3 rounded-lg border border-line bg-raised/40 p-4">
+        <div className="flex items-center gap-2 text-sm">
+          <StatusDot ok={data.configured} valid={null} />
+          <span className="text-muted">
+            OAuth client —{" "}
+            {data.configured ? `configured · ${data.client_id_masked}` : "not configured"}
+            {data.configured && !data.has_secret && " · secret missing"}
+          </span>
+        </div>
+        <div className="flex items-center gap-2 text-sm">
+          <span className={`dot ${data.connected ? "bg-success" : "bg-faint"}`} />
+          <span className="text-muted">
+            {data.connected ? (
+              <>
+                Connected as{" "}
+                <span className="font-medium text-ink">{data.connected_email || "Google account"}</span>
+              </>
+            ) : (
+              "Not connected"
+            )}
+          </span>
+        </div>
+        {data.connected && (
+          <p className="text-xs text-faint">Manage the connection on the Calendar page.</p>
+        )}
+      </div>
+
+      <Labeled label="Redirect URI" hint="Add this redirect URI in Google Cloud Console.">
+        <code className="block w-full select-all overflow-x-auto whitespace-nowrap rounded-lg border border-line bg-base px-3 py-2 font-mono text-xs text-muted">
+          {data.redirect_uri}
+        </code>
+      </Labeled>
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Labeled label="Client ID">
+          <input
+            className="input"
+            placeholder={data.client_id_masked || "….apps.googleusercontent.com"}
+            value={clientId}
+            onChange={(e) => setClientId(e.target.value)}
+          />
+        </Labeled>
+        <Labeled label="Client secret" hint="Stored encrypted; never shown again.">
+          <input
+            className="input"
+            type="password"
+            placeholder="••• write-only"
+            value={clientSecret}
+            onChange={(e) => setClientSecret(e.target.value)}
+          />
+        </Labeled>
+      </div>
+      <SaveRow pending={mut.isPending} onSave={() => mut.mutate()} />
+    </Card>
+  );
+}
+
+/* ── Google Sheets: connect spreadsheets that feed new rows in as leads ── */
+function GoogleSheetsCard() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const { data, isLoading } = useQuery({ queryKey: ["sheets"], queryFn: api.getSheets });
+
+  const [name, setName] = useState("");
+  const [spreadsheetId, setSpreadsheetId] = useState("");
+  const [worksheet, setWorksheet] = useState("Sheet1");
+  const [saJson, setSaJson] = useState("");
+  const [autoCall, setAutoCall] = useState(true);
+  const [voiceConsent, setVoiceConsent] = useState(true);
+
+  const add = useMutation({
+    mutationFn: () =>
+      api.addSheet({
+        ...(name.trim() ? { name: name.trim() } : {}),
+        spreadsheet_id: spreadsheetId.trim(),
+        worksheet: worksheet.trim() || "Sheet1",
+        service_account_json: saJson.trim(),
+        auto_call: autoCall,
+        voice_consent: voiceConsent,
+      }),
+    onSuccess: (res) => {
+      qc.setQueryData(["sheets"], { sources: res.sources });
+      setName("");
+      setSpreadsheetId("");
+      setWorksheet("Sheet1");
+      setSaJson("");
+      setAutoCall(true);
+      setVoiceConsent(true);
+      toast.success("Sheet connected");
+      if (res.hint) toast.info(res.hint);
+    },
+    onError: (error) => {
+      const msg =
+        (error as { response?: { data?: { error?: string } } })?.response?.data?.error ??
+        "Couldn’t connect the sheet";
+      toast.error(msg);
+    },
+  });
+
+  const sync = useMutation({
+    mutationFn: (id: number) => api.syncSheet(id),
+    onSuccess: (res) => {
+      qc.setQueryData(["sheets"], { sources: res.sources });
+      toast.success(`Imported ${res.created} leads, called ${res.called}`);
+    },
+    onError: () => toast.error("Sync failed — check the sheet is shared with the service account"),
+  });
+
+  const del = useMutation({
+    mutationFn: (id: number) => api.deleteSheet(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["sheets"] });
+      toast.success("Sheet removed");
+    },
+    onError: () => toast.error("Couldn’t remove the sheet"),
+  });
+
+  if (isLoading || !data) {
+    return <Card title="Google Sheets leads" icon={<Table2 className="h-5 w-5" />}><Spinner /></Card>;
+  }
+
+  const canSubmit = !!spreadsheetId.trim() && !!saJson.trim() && !add.isPending;
+
+  return (
+    <Card
+      title="Google Sheets leads"
+      subtitle="New rows become leads automatically (checked every ~5 minutes); auto-call dials them."
+      icon={<Table2 className="h-5 w-5" />}
+    >
+      {data.sources.length > 0 && (
+        <ul className="divide-y divide-line rounded-lg border border-line">
+          {data.sources.map((s) => {
+            const syncing = sync.isPending && sync.variables === s.id;
+            return (
+              <li key={s.id} className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 text-sm">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="truncate font-medium text-ink">{s.name || truncateMiddle(s.spreadsheet_id)}</p>
+                    {s.auto_call && (
+                      <span className="badge bg-accent/15 text-accent">
+                        <span className="dot bg-accent" />
+                        auto-call
+                      </span>
+                    )}
+                    {!s.enabled && (
+                      <span className="badge bg-raised text-faint">
+                        <span className="dot bg-faint" />
+                        disabled
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-faint">
+                    {truncateMiddle(s.spreadsheet_id)} · {s.worksheet}
+                    {s.last_synced ? ` · synced ${timeAgo(s.last_synced)}` : " · never synced"}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    className="btn-outline btn-sm"
+                    disabled={sync.isPending}
+                    onClick={() => sync.mutate(s.id)}
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+                    {syncing ? "Syncing…" : "Sync now"}
+                  </button>
+                  <button
+                    className="btn-ghost btn-sm text-danger hover:text-danger"
+                    disabled={del.isPending}
+                    onClick={() => {
+                      if (window.confirm("Remove this sheet source? Existing leads are kept.")) {
+                        del.mutate(s.id);
+                      }
+                    }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      <h3 className="section-title pt-1">Connect a sheet</h3>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Labeled label="Name (optional)">
+          <input
+            className="input"
+            placeholder="Website leads"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+        </Labeled>
+        <Labeled label="Worksheet">
+          <input
+            className="input"
+            placeholder="Sheet1"
+            value={worksheet}
+            onChange={(e) => setWorksheet(e.target.value)}
+          />
+        </Labeled>
+      </div>
+      <Labeled label="Spreadsheet ID" hint="The long ID in the sheet URL, between /d/ and /edit.">
+        <input
+          className="input"
+          placeholder="1AbC…"
+          value={spreadsheetId}
+          onChange={(e) => setSpreadsheetId(e.target.value)}
+        />
+      </Labeled>
+      <Labeled
+        label="Service account JSON"
+        hint="Paste the full JSON key file, then share the sheet with the service account email inside it."
+      >
+        <textarea
+          className="textarea min-h-[120px] font-mono text-xs"
+          placeholder='Paste the JSON key file from Google Cloud (starts with {"type": "service_account", …)'
+          value={saJson}
+          onChange={(e) => setSaJson(e.target.value)}
+        />
+      </Labeled>
+
+      <div className="space-y-3 rounded-lg border border-line bg-raised p-3 text-sm">
+        <Toggle
+          checked={autoCall}
+          onChange={setAutoCall}
+          label="Auto-call new leads as soon as they're imported."
+        />
+        <Toggle
+          checked={voiceConsent}
+          onChange={setVoiceConsent}
+          label="These leads consented to be contacted by phone."
+        />
+      </div>
+
+      <div className="flex items-center gap-3 pt-1">
+        <button className="btn-primary" disabled={!canSubmit} onClick={() => add.mutate()}>
+          {add.isPending ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+          {add.isPending ? "Connecting…" : "Connect sheet"}
+        </button>
+      </div>
+    </Card>
+  );
+}
+
+// Shorten long IDs like spreadsheet IDs for display: "1AbCdEf…XyZ9".
+function truncateMiddle(s: string, max = 24): string {
+  if (s.length <= max) return s;
+  return `${s.slice(0, max - 8)}…${s.slice(-6)}`;
+}
+
+// Checkbox-style toggle (same look as the public lead form consent rows).
+function Toggle({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+}) {
+  return (
+    <label className="flex cursor-pointer items-start gap-2.5 text-muted">
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={checked}
+        onClick={() => onChange(!checked)}
+        className={`mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-md border transition ${
+          checked
+            ? "border-accent bg-accent text-accent-fg"
+            : "border-line-strong bg-base text-transparent"
+        }`}
+      >
+        <Check className="h-3.5 w-3.5" />
+      </button>
+      <span>{label}</span>
+    </label>
+  );
+}
+
 /* ── Agent: prompt, name, greeting, voice ── */
 function AgentCard() {
   const qc = useQueryClient();
@@ -156,6 +480,11 @@ function AgentCard() {
   if (isLoading || !form) return <Card title="Agent" icon={<Bot className="h-5 w-5" />}><Spinner /></Card>;
   const upd = (p: Partial<AgentSettings>) => setForm((f) => ({ ...(f as AgentSettings), ...p }));
 
+  const provider = voices?.active_provider ?? "twilio";
+  const voiceList = provider === "telnyx" ? (voices?.telnyx ?? []) : (voices?.twilio ?? []);
+  const voiceField = provider === "telnyx" ? "telnyx_tts_voice" : "tts_voice";
+  const selectedVoice = provider === "telnyx" ? form.telnyx_tts_voice : form.tts_voice;
+
   return (
     <Card title="Agent" subtitle="How your AI voice agent introduces itself and answers." icon={<Bot className="h-5 w-5" />}>
       <div className="grid gap-4 sm:grid-cols-2">
@@ -166,15 +495,13 @@ function AgentCard() {
           <input className="input" value={form.business_name} onChange={(e) => upd({ business_name: e.target.value })} />
         </Labeled>
       </div>
-      <Labeled label="Voice">
-        <div className="relative">
-          <Mic className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
-          <select className="select pl-9" value={form.tts_voice} onChange={(e) => upd({ tts_voice: e.target.value })}>
-            {(voices ?? []).map((v) => (
-              <option key={v.id} value={v.id}>{v.label}</option>
-            ))}
-          </select>
-        </div>
+      <Labeled label="Voice" hint={`Active provider: ${provider === "telnyx" ? "Telnyx" : "Twilio"}. Click ▶ to hear the real call voice.`}>
+        <VoicePicker
+          provider={provider}
+          voices={voiceList}
+          value={selectedVoice}
+          onChange={(id) => upd({ [voiceField]: id } as Partial<AgentSettings>)}
+        />
       </Labeled>
       <Labeled label="Welcome greeting" hint="Spoken first. Use {name} to insert the caller's name.">
         <input className="input" value={form.welcome_greeting} onChange={(e) => upd({ welcome_greeting: e.target.value })} />
@@ -191,6 +518,96 @@ function AgentCard() {
         onSave={() => mut.mutate(form)}
       />
     </Card>
+  );
+}
+
+/* Voice picker: a listbox where each row can be previewed (▶ plays a pre-recorded real-carrier
+   sample, see tenants.VoiceSample / generate_voice_samples) before selecting it. */
+function VoicePicker({
+  provider,
+  voices,
+  value,
+  onChange,
+}: {
+  provider: string;
+  voices: VoiceOption[];
+  value: string;
+  onChange: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const selected = voices.find((v) => v.id === value);
+
+  return (
+    <div className="relative">
+      <button
+        type="button"
+        className="select flex items-center gap-2 pl-9 text-left"
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Mic className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
+        <span className="flex-1 truncate">{selected?.label ?? value ?? "Select a voice…"}</span>
+      </button>
+      {open && (
+        <>
+          {/* Click-outside backdrop */}
+          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
+          <ul className="absolute z-20 mt-1 max-h-72 w-full overflow-y-auto rounded-lg border border-line bg-base p-1 shadow-lg">
+            {voices.map((v) => (
+              <li key={v.id} className="flex items-center gap-1 rounded-md hover:bg-raised">
+                <button
+                  type="button"
+                  className={`flex-1 truncate px-3 py-2 text-left text-sm ${v.id === value ? "font-medium text-accent" : "text-ink"}`}
+                  onClick={() => { onChange(v.id); setOpen(false); }}
+                >
+                  {v.label}
+                </button>
+                <VoicePreviewButton provider={provider} voiceId={v.id} />
+              </li>
+            ))}
+            {voices.length === 0 && (
+              <li className="px-3 py-2 text-sm text-faint">No curated voices for this provider yet.</li>
+            )}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
+// Fetches the pre-recorded real-carrier sample for one voice and plays it — same
+// authenticated-blob pattern as the call-recording player (LeadDetail.tsx's RecordingPlayer).
+function VoicePreviewButton({ provider, voiceId }: { provider: string; voiceId: string }) {
+  const [state, setState] = useState<"idle" | "loading" | "missing">("idle");
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  async function play(e: React.MouseEvent) {
+    e.stopPropagation();
+    if (state === "loading") return;
+    setState("loading");
+    try {
+      const blob = await api.getVoiceSample(provider, voiceId);
+      const url = URL.createObjectURL(blob);
+      const audio = audioRef.current ?? new Audio();
+      audioRef.current = audio;
+      audio.src = url;
+      audio.onended = () => URL.revokeObjectURL(url);
+      await audio.play();
+      setState("idle");
+    } catch {
+      setState("missing");
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      title={state === "missing" ? "Preview not generated yet" : "Play a real sample of this voice"}
+      className="mr-1 grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted transition hover:bg-accent/15 hover:text-accent disabled:opacity-40"
+      disabled={state === "missing"}
+      onClick={play}
+    >
+      {state === "loading" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+    </button>
   );
 }
 

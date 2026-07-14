@@ -26,6 +26,17 @@ logger = logging.getLogger("voice.relay")
 app = FastAPI()
 
 
+@app.on_event("startup")
+async def _start_scheduler():
+    """The relay is the long-lived process, so it hosts the DB-driven scheduler
+    (no-answer retries, 30-min reminders, Google Sheet polling). Disable with
+    SCHEDULER_ENABLED=False (e.g. when running `manage.py run_scheduler` separately)."""
+    if os.environ.get("SCHEDULER_ENABLED", "true").lower() in ("1", "true", "yes"):
+        from crm.services import scheduler
+
+        await asyncio.to_thread(scheduler.start_background)
+
+
 def _wss_url() -> str:
     base = settings.VOICE["PUBLIC_BASE"].rstrip("/")
     return base.replace("https://", "wss://").replace("http://", "ws://") + "/voice/relay"
@@ -41,15 +52,21 @@ def _tenant_for_number(to_number: str):
     return rec.tenant if rec else None
 
 
-def _twiml(lead_id, tenant_id, to_number="", provider="twilio") -> str:
+def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") -> str:
     """Build ConversationRelay markup using the tenant's voice + greeting.
 
     Works for both Twilio (TwiML) and Telnyx (TeXML) — the `<Connect><ConversationRelay>`
     element and its WebSocket text protocol are the same; only the voice ids and a couple
-    of attributes differ. Outbound carries lead_id + tenant_id; inbound resolves the
-    tenant from the dialed number (To). The agent speaks the tenant's personalized greeting.
+    of attributes differ. Outbound carries lead_id + tenant_id; INBOUND resolves the
+    tenant from the dialed number (To) and the lead from the CALLER's number (From), so a
+    returning lead is recognized and greeted by name with their history loaded.
     """
     from crm.models import Lead
+
+    # Direction: an explicit lead_id means WE dialed (outbound); a lead resolved from the
+    # caller's number (or none) means they called us. Drives which conversation flow the
+    # agent follows — never "how can I help you?" on a call we placed.
+    direction = "outbound" if lead_id else "inbound"
 
     tenant = tenancy.resolve_tenant(tenant_id)
     lead = Lead.objects.filter(id=lead_id).first() if lead_id else None
@@ -58,16 +75,33 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio") -> str:
     if tenant is None:
         tenant = _tenant_for_number(to_number)
 
+    # Inbound caller-ID lookup: no lead_id param → find the lead by the caller's number.
+    if lead is None and from_number:
+        from crm.utils.validate import normalize_phone
+
+        e164 = normalize_phone(from_number)
+        if e164:
+            qs = Lead.objects.filter(phone=e164)
+            if tenant is not None:
+                qs = qs.filter(tenant=tenant)
+            lead = qs.order_by("-created_at").first()
+            if lead is not None:
+                lead_id = lead.id
+                if tenant is None:
+                    tenant = getattr(lead, "tenant", None)
+
     greeting = tenancy.greeting(tenant, lead).replace('"', "'")
     params = f'<Parameter name="provider" value="{provider}"/>'
+    params += f'<Parameter name="direction" value="{direction}"/>'
     if lead_id:
         params += f'<Parameter name="lead_id" value="{lead_id}"/>'
     if tenant is not None:
         params += f'<Parameter name="tenant_id" value="{tenant.id}"/>'
 
     cfg = settings.VOICE
+    language_el = ""
     if provider == "telnyx":
-        # Telnyx TeXML: Telnyx voice ids (e.g. Telnyx.Natural.abbie) + an STT provider +
+        # Telnyx TeXML: Telnyx voice ids (e.g. Telnyx.NaturalHD.astra) + an STT provider +
         # language. It does not use Twilio's interruptSensitivity attribute.
         tcfg = settings.TELNYX
         voice = tenancy.telnyx_voice(tenant)
@@ -78,6 +112,14 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio") -> str:
             f' transcriptionProvider="{tcfg.get("TRANSCRIPTION_PROVIDER", "deepgram")}"'
             f' interruptible="{cfg.get("INTERRUPTIBLE", "any")}"'
             f' welcomeGreetingInterruptible="{cfg.get("WELCOME_INTERRUPTIBLE", "any")}"'
+        )
+        # speechModel is only configurable via a nested <Language> element (not a top-level
+        # attribute) — pin Deepgram nova-3 for markedly better accented-English accuracy.
+        language_el = (
+            f'<Language code="{tcfg.get("LANGUAGE", "en")}"'
+            f' transcriptionProvider="{tcfg.get("TRANSCRIPTION_PROVIDER", "deepgram")}"'
+            f' speechModel="{tcfg.get("SPEECH_MODEL", "nova-3")}"'
+            f'{voice_attr}/>'
         )
     else:
         # Twilio TwiML: Twilio/Google voice ids + barge-in sensitivity tuning.
@@ -90,14 +132,17 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio") -> str:
             f' interruptSensitivity="{cfg.get("INTERRUPT_SENSITIVITY", "high")}"'
         )
 
-    return (
+    xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response><Connect>"
         f'<ConversationRelay url="{_wss_url()}" welcomeGreeting="{greeting}"{relay_attrs}>'
-        f"{params}"
+        f"{language_el}{params}"
         "</ConversationRelay>"
         "</Connect></Response>"
     )
+    # lead_id is returned too (inbound resolves it from caller-ID above) so the caller can
+    # tag the call recording with it for CallLog reconciliation.
+    return xml, lead_id
 
 
 @app.api_route("/voice/twiml", methods=["GET", "POST"])
@@ -109,19 +154,106 @@ async def twiml(request: Request):
     tenant_id = request.query_params.get("tenant_id")
     provider = request.query_params.get("provider") or settings.VOICE.get("PROVIDER", "twilio")
     to_number = request.query_params.get("To", "")
-    if not to_number:
+    from_number = request.query_params.get("From", "")
+    call_sid = request.query_params.get("CallSid", "")
+    if not to_number or not from_number or not call_sid:
         try:
             form = await request.form()
-            to_number = form.get("To", "") or ""
+            to_number = to_number or form.get("To", "") or ""
+            from_number = from_number or form.get("From", "") or ""
+            call_sid = call_sid or form.get("CallSid", "") or ""
         except Exception:
-            to_number = ""
-    xml = await asyncio.to_thread(_twiml, lead_id, tenant_id, to_number, provider)
+            pass
+    xml, resolved_lead_id = await asyncio.to_thread(
+        _twiml, lead_id, tenant_id, to_number, provider, from_number
+    )
+    # Start call recording HERE, not at websocket setup: this TeXML fetch carries the
+    # `v3:…` CallSid that Telnyx's recording API requires — the ws setup callSid is a UUID
+    # it rejects (422, confirmed live). Covers inbound and outbound alike. Best-effort
+    # daemon thread so the TwiML response is never delayed.
+    if provider == "telnyx" and call_sid:
+        import threading
+
+        from voice import recording
+
+        threading.Thread(
+            target=recording.start_telnyx_recording,
+            args=(call_sid, resolved_lead_id),
+            daemon=True,
+        ).start()
     return Response(content=xml, media_type="text/xml")
 
 
 @app.get("/voice/health")
 async def health():
     return {"status": "ok", "wss": _wss_url()}
+
+
+@app.api_route("/voice/recording-callback", methods=["GET", "POST"])
+async def recording_callback(request: Request):
+    """Telnyx RecordingStatusCallback target (stamped by voice/recording.py when the
+    recording was started). Lives on the relay because its tunnel is the one guaranteed
+    to be publicly reachable. We ignore the callback's own payload shape and just pull the
+    recording via the verified Recordings.json path, keyed by our own query params."""
+    call_sid = request.query_params.get("call_sid", "")
+    lead_id = request.query_params.get("lead_id") or None
+    if call_sid:
+        import threading
+
+        from voice import recording
+
+        threading.Thread(
+            target=recording.fetch_telnyx_recording,
+            args=(call_sid, lead_id),
+            daemon=True,
+        ).start()
+    return {"received": True}
+
+
+def _start_sample_recording(call_sid: str) -> None:
+    """Best-effort: arm Telnyx call recording for a `generate_voice_samples` call, called from
+    sample_twiml right as Telnyx fetches the TwiML — the one moment we KNOW the call is
+    genuinely answered (Telnyx only fetches TeXML once a call is in-progress), so this is more
+    reliable than the calling script guessing timing from a separate process."""
+    try:
+        import requests
+
+        cfg = settings.TELNYX
+        account_sid = cfg.get("ACCOUNT_SID", "")
+        if not (cfg.get("API_KEY") and account_sid):
+            return
+        url = f"https://api.telnyx.com/v2/texml/Accounts/{account_sid}/Calls/{call_sid}/Recordings.json"
+        requests.post(
+            url, headers={"Authorization": f"Bearer {cfg['API_KEY']}"},
+            json={"RecordingChannels": "single"}, timeout=10,
+        )
+    except Exception:
+        logger.exception("sample recording-start failed for call %s", call_sid)
+
+
+@app.api_route("/voice/sample-twiml", methods=["GET", "POST"])
+async def sample_twiml(request: Request):
+    """Static TwiML/TeXML for `generate_voice_samples`: speak one fixed line in the given
+    voice, then hang up. Lives on the relay (not the Django API) because in a typical
+    single-tunnel dev setup only VOICE_PUBLIC_BASE is exposed — see api.views.sample_twiml
+    for the Django-side twin, used if PUBLIC_BASE_URL is separately tunneled."""
+    voice = request.query_params.get("voice", "")
+    text = (request.query_params.get("text", "Hello.")
+            .replace("&", "and").replace("<", "").replace(">", "").replace('"', "'"))
+    call_sid = request.query_params.get("call_sid", "")
+    if not call_sid:
+        try:
+            form = await request.form()
+            call_sid = form.get("CallSid", "") or ""
+        except Exception:
+            pass
+    if call_sid:
+        await asyncio.to_thread(_start_sample_recording, call_sid)
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<Response><Say voice="{voice}">{text}</Say><Pause length="1"/><Hangup/></Response>'
+    )
+    return Response(content=xml, media_type="text/xml")
 
 
 @app.websocket("/voice/relay")
@@ -142,9 +274,15 @@ async def relay(ws: WebSocket):
                     tenant_id=params.get("tenant_id") or None,
                     phone=msg.get("from", ""),
                     provider=params.get("provider") or settings.VOICE.get("PROVIDER", "twilio"),
+                    direction=params.get("direction") or "outbound",
                 )
                 await asyncio.to_thread(agent.init_session, session)
                 await asyncio.to_thread(state.save, session)
+                # Best-effort call recording — one hook covers both inbound and outbound
+                # (a dial-time hook in telephony.py/telephony_telnyx.py can't reach inbound).
+                from voice import recording
+
+                await asyncio.to_thread(recording.start_recording, session)
 
             elif mtype == "prompt":
                 if session is None:
@@ -202,3 +340,13 @@ def _finalize(session):
         save_call(session)
     except Exception:
         logger.exception("post-call save failed")
+    # Post-hangup backstop pull of the call recording (Telnyx) in case the
+    # RecordingStatusCallback never lands. Daemon thread: polling can take up to a minute
+    # and must not hold the websocket-teardown thread. fetch_for_session derives the real
+    # `v3:…` CallSid from the CallLog — the ws session's callSid is a UUID Telnyx rejects.
+    if getattr(session, "provider", "") == "telnyx" and not getattr(session, "is_test", False):
+        import threading
+
+        from voice import recording
+
+        threading.Thread(target=recording.fetch_for_session, args=(session,), daemon=True).start()

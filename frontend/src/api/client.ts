@@ -84,10 +84,16 @@ export interface AgentSettings {
   agent_prompt: string;
   welcome_greeting: string;
   tts_voice: string;
+  telnyx_tts_voice: string;
 }
 export interface VoiceOption {
   id: string;
   label: string;
+}
+export interface VoiceCatalog {
+  twilio: VoiceOption[];
+  telnyx: VoiceOption[];
+  active_provider: string;
 }
 export interface TelephonyStatus {
   configured: boolean;
@@ -104,6 +110,40 @@ export interface TelephonyInput {
   twilio_auth_token?: string;
   twilio_from_number?: string;
   transfer_number?: string;
+}
+
+export interface GoogleSettings {
+  configured: boolean;
+  client_id_masked: string;
+  has_secret: boolean;
+  redirect_uri: string;
+  connected: boolean;
+  connected_email: string;
+}
+
+export interface SheetSource {
+  id: number;
+  name: string;
+  spreadsheet_id: string;
+  worksheet: string;
+  header_row: number;
+  default_service_interest: string;
+  auto_call: boolean;
+  voice_consent: boolean;
+  enabled: boolean;
+  last_row: number;
+  last_synced: string | null;
+  has_credentials: boolean;
+  created_at: string;
+}
+export interface SheetSourceInput {
+  name?: string;
+  spreadsheet_id: string;
+  worksheet?: string;
+  service_account_json: string;
+  header_row?: number;
+  auto_call?: boolean;
+  voice_consent?: boolean;
 }
 
 export interface KnowledgeSource {
@@ -180,14 +220,40 @@ export const api = {
   getAgentSettings: () => http.get<AgentSettings>("/settings/agent").then((r) => r.data),
   saveAgentSettings: (p: Partial<AgentSettings>) =>
     http.patch<AgentSettings>("/settings/agent", p).then((r) => r.data),
-  getVoices: () =>
-    http.get<{ voices: VoiceOption[] }>("/settings/voices").then((r) => r.data.voices),
+  getVoices: () => http.get<VoiceCatalog>("/settings/voices").then((r) => r.data),
+  getVoiceSample: (provider: string, voiceId: string) =>
+    http
+      .get(`/settings/voices/${provider}/${encodeURIComponent(voiceId)}/sample`, { responseType: "blob" })
+      .then((r) => r.data as Blob),
+  getCallRecording: (callId: number) =>
+    http.get(`/calls/${callId}/recording`, { responseType: "blob" }).then((r) => r.data as Blob),
   getTelephony: (validate = false) =>
     http
       .get<TelephonyStatus>("/settings/telephony", { params: validate ? { validate: 1 } : {} })
       .then((r) => r.data),
   saveTelephony: (p: TelephonyInput) =>
     http.patch<TelephonyStatus>("/settings/telephony", p).then((r) => r.data),
+
+  // ── Google Calendar OAuth credentials (per-tenant) ──
+  getGoogleSettings: () => http.get<GoogleSettings>("/settings/google").then((r) => r.data),
+  saveGoogleSettings: (p: { google_client_id?: string; google_client_secret?: string }) =>
+    http.patch<GoogleSettings>("/settings/google", p).then((r) => r.data),
+
+  // ── Google Sheets lead sources ──
+  getSheets: () =>
+    http.get<{ sources: SheetSource[] }>("/settings/sheets").then((r) => r.data),
+  addSheet: (p: SheetSourceInput) =>
+    http
+      .post<{ sources: SheetSource[]; share_with?: string; hint?: string }>("/settings/sheets", p)
+      .then((r) => r.data),
+  deleteSheet: (id: number) => http.delete(`/settings/sheets/${id}`).then((r) => r.data),
+  syncSheet: (id: number) =>
+    http
+      .post<{ created: number; called: number; skipped: number; sources: SheetSource[] }>(
+        `/settings/sheets/${id}/sync`,
+        {},
+      )
+      .then((r) => r.data),
 
   // ── knowledge base ──
   getKnowledge: () => http.get<KnowledgePayload>("/settings/knowledge").then((r) => r.data),
@@ -280,6 +346,8 @@ export const api = {
 
   markDnc: (id: number, reason = "") =>
     http.post(`/leads/${id}/dnc`, { reason }).then((r) => r.data),
+
+  deleteLead: (id: number) => http.delete(`/leads/${id}`).then((r) => r.data),
 
   // ── pre-call AI Q&A script ──
   getLeadScript: (id: number) =>

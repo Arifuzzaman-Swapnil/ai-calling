@@ -265,11 +265,151 @@ def telnyx_webhook(request):
     payload = data.get("payload", {}) or {}
     call_id = payload.get("call_sid") or payload.get("call_control_id") or ""
     if event == "call.hangup" and call_id:
-        (CallLog.objects
-         .filter(retell_call_id=f"telnyx:{call_id}")
-         .exclude(status="ended")
-         .update(status="ended"))
+        call = (CallLog.objects
+                .filter(retell_call_id=f"telnyx:{call_id}")
+                .exclude(status__in=["ended", "no_answer", "failed"])
+                .select_related("lead").first())
+        if call:
+            if not call.transcript:
+                # Hung up before the relay ever connected → nobody picked up.
+                # Same treatment as the scheduler's stale-call sweep (2h retry, max 2).
+                from crm.services.scheduler import mark_no_answer
+
+                mark_no_answer(call)
+            else:
+                call.status = "ended"
+                call.save(update_fields=["status"])
+    elif event == "call.recording.saved" and call_id:
+        _handle_recording_saved("telnyx", request, payload)
     return Response({"received": event}, status=status.HTTP_200_OK)
+
+
+# ───────────────────────── call recording webhooks ─────────────────────────
+
+def _handle_recording_saved(provider: str, request, payload: dict = None) -> None:
+    """Shared by both providers' recording-finished webhooks. We don't trust the carrier's
+    own call-id fields for reconciliation (Telnyx exposes two different ids for the same
+    call) — instead we resolve via OUR OWN `call_sid`/`lead_id` query params, stamped onto
+    the callback URL when the recording was started (voice/recording.py:_callback_url)."""
+    from voice import tenancy
+    from voice.recording import find_call_log, store_recording
+
+    call_sid = request.query_params.get("call_sid", "")
+    lead_id = request.query_params.get("lead_id") or None
+    if not call_sid:
+        return
+    call_log = find_call_log(provider, call_sid, lead_id=lead_id)
+    if not call_log:
+        logger.warning("Recording webhook: no CallLog match for %s:%s (lead_id=%s)",
+                       provider, call_sid, lead_id)
+        return
+
+    if provider == "twilio":
+        recording_url = request.data.get("RecordingUrl", "")
+        if not recording_url:
+            return
+        account_sid, auth_token, _from = tenancy.twilio_creds(call_log.tenant)
+        store_recording(call_log, recording_url + ".mp3", auth=(account_sid, auth_token))
+    else:
+        # Telnyx's recording-saved payload shape — defensive lookup across the field names
+        # documented across API versions; verify against the live payload during setup.
+        urls = (payload or {}).get("recording_urls") or (payload or {}).get("public_recording_urls") or {}
+        recording_url = urls.get("mp3") or (payload or {}).get("recording_url", "")
+        if not recording_url:
+            logger.warning("Telnyx recording.saved: no download URL in payload for call %s", call_sid)
+            return
+        # Confirmed live: Telnyx's mp3 url is a pre-signed S3 URL (self-authenticating via its
+        # query string) — sending a Telnyx Bearer header alongside it makes S3 reject the
+        # request with 400 (conflicting auth), so no headers here.
+        store_recording(call_log, recording_url)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def recording_webhook_twilio(request):
+    """Twilio's recording-status-callback — fired once a call recording finishes processing."""
+    if not verify_twilio_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    if request.data.get("RecordingStatus", "completed") == "completed":
+        _handle_recording_saved("twilio", request)
+    return Response({"received": True}, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def recording_webhook_telnyx(request):
+    """Telnyx TeXML RecordingStatusCallback — the URL voice/recording.py stamps when starting
+    a recording. Rather than parsing the callback's own payload shape (which drifts between
+    Telnyx API versions), reuse the verified pull path: list the call's recordings and
+    download the pre-signed mp3. Redundant with the relay's post-hangup poll — whichever
+    runs first wins, the other no-ops on recording_file."""
+    if not verify_telnyx_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    call_sid = request.query_params.get("call_sid", "")
+    lead_id = request.query_params.get("lead_id") or None
+    if call_sid:
+        from voice.recording import fetch_telnyx_recording
+
+        fetch_telnyx_recording(call_sid, lead_id=lead_id, timeout_s=15)
+    return Response({"received": True}, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def call_recording(request, pk):
+    """Stream a call's recorded audio to an authenticated dashboard user (tenant-scoped)."""
+    from django.http import FileResponse
+
+    tenant = require_tenant(request)
+    call = CallLog.objects.filter(pk=pk, tenant=tenant).first()
+    if not call or not call.recording_file:
+        return Response({"error": "no recording available"}, status=status.HTTP_404_NOT_FOUND)
+    return FileResponse(call.recording_file.open("rb"), content_type="audio/mpeg")
+
+
+# ───────────────────────── voice sample generation (Settings preview) ─────────────────────────
+
+def _start_sample_recording(call_sid: str) -> None:
+    """Best-effort: arm Telnyx call recording for a `generate_voice_samples` call, called from
+    sample_twiml right as Telnyx fetches the TwiML — the one moment we KNOW the call is
+    genuinely answered (Telnyx only fetches TeXML once a call is in-progress), so this is more
+    reliable than the calling script guessing timing from a separate process."""
+    import requests
+    from django.conf import settings
+
+    try:
+        cfg = settings.TELNYX
+        account_sid = cfg.get("ACCOUNT_SID", "")
+        if not (cfg.get("API_KEY") and account_sid):
+            return
+        url = f"https://api.telnyx.com/v2/texml/Accounts/{account_sid}/Calls/{call_sid}/Recordings.json"
+        requests.post(
+            url, headers={"Authorization": f"Bearer {cfg['API_KEY']}"},
+            json={"RecordingChannels": "single"}, timeout=10,
+        )
+    except Exception:
+        logger.exception("sample recording-start failed for call %s", call_sid)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
+def sample_twiml(request):
+    """Static TwiML/TeXML for `generate_voice_samples`: speak one fixed line in the given
+    voice, then hang up. No ConversationRelay — this is a one-shot announcement, not a
+    conversation, so the `generate_voice_samples` command can record exactly what the voice
+    sounds like without needing the relay/OpenAI stack running."""
+    from django.http import HttpResponse
+
+    voice = request.GET.get("voice", "")
+    text = request.GET.get("text", "Hello.").replace("&", "and").replace("<", "").replace(">", "").replace('"', "'")
+    call_sid = request.GET.get("call_sid", "") or request.POST.get("CallSid", "")
+    if call_sid:
+        _start_sample_recording(call_sid)
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<Response><Say voice="{voice}">{text}</Say><Pause length="1"/><Hangup/></Response>'
+    )
+    return HttpResponse(xml, content_type="text/xml")
 
 
 def _infer_disposition(analysis: dict) -> str:
@@ -719,13 +859,26 @@ class LeadListView(generics.ListAPIView):
         return qs
 
 
-class LeadDetailView(generics.RetrieveAPIView):
-    """GET /api/leads/<id> — full record with nested calls/appointments/messages."""
+class LeadDetailView(generics.RetrieveDestroyAPIView):
+    """GET /api/leads/<id> — full record with nested calls/appointments/messages.
+
+    DELETE /api/leads/<id> — permanently remove the lead; consents, calls,
+    appointments, and messages cascade at the DB level.
+    """
     serializer_class = LeadDetailSerializer
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
         return Lead.objects.filter(tenant=require_tenant(self.request))
+
+    def perform_destroy(self, instance):
+        from tenants import audit
+
+        audit.log(
+            "lead.delete", request=self.request, tenant=instance.tenant,
+            target_type="lead", target_id=instance.id, phone=instance.phone,
+        )
+        instance.delete()
 
 
 @api_view(["POST"])
@@ -1206,7 +1359,7 @@ def google_status(request):
     tenant = require_tenant(request)
     account = GoogleAccount.objects.filter(tenant=tenant, user=request.user).first()
     return Response({
-        "configured": google_calendar.is_configured(),
+        "configured": google_calendar.is_configured(tenant),
         "connected": bool(account),
         "email": account.email if account else "",
         "sync_enabled": account.sync_enabled if account else False,
@@ -1220,14 +1373,15 @@ def google_status(request):
 @permission_classes([IsAuthenticated])
 def google_connect(request):
     """POST /api/integrations/google/connect — returns the Google consent URL to visit."""
-    require_tenant(request)
-    if not google_calendar.is_configured():
+    tenant = require_tenant(request)
+    if not google_calendar.is_configured(tenant):
         return Response(
-            {"error": "Google integration is not configured. Add GOOGLE_OAUTH_CLIENT_ID/SECRET."},
+            {"error": "Google integration is not configured. Paste your Google OAuth Client ID/Secret "
+                      "in Settings, or set GOOGLE_OAUTH_CLIENT_ID/SECRET on the server."},
             status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
     try:
-        url = google_calendar.authorization_url(request.user)
+        url = google_calendar.authorization_url(request.user, tenant=tenant)
     except google_calendar.GoogleNotConfigured as exc:
         return Response({"error": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response({"auth_url": url})

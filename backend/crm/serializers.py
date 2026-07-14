@@ -71,14 +71,19 @@ class LeadListSerializer(serializers.ModelSerializer):
 
 class CallLogSerializer(serializers.ModelSerializer):
     disposition_display = serializers.CharField(source="get_disposition_display", read_only=True)
+    has_recording = serializers.SerializerMethodField()
 
     class Meta:
         model = CallLog
         fields = (
             "id", "retell_call_id", "provider", "call_type", "status", "disposition",
             "disposition_display", "summary", "transcript", "recording_url",
+            "has_recording", "recording_status", "direction",
             "sentiment", "duration_seconds", "script", "created_at", "ended_at",
         )
+
+    def get_has_recording(self, obj):
+        return bool(obj.recording_file)
 
 
 class AppointmentSerializer(serializers.ModelSerializer):
@@ -90,7 +95,7 @@ class AppointmentSerializer(serializers.ModelSerializer):
         model = Appointment
         fields = (
             "id", "lead", "lead_name", "lead_phone", "event_type", "event_type_display",
-            "start_time", "timezone", "status", "notes", "created_at",
+            "start_time", "timezone", "status", "notes", "meet_link", "is_test", "created_at",
         )
 
 
@@ -125,7 +130,7 @@ class LeadDetailSerializer(serializers.ModelSerializer):
             "voice_consent", "sms_consent", "email_consent", "is_dnc",
             "status", "status_display", "urgency_score", "disposition",
             "next_action", "callback_datetime", "timezone", "call_attempts",
-            "call_script", "call_script_updated_at",
+            "next_retry_at", "call_script", "call_script_updated_at",
             "created_at", "updated_at",
             "calls", "appointments", "messages",
         )

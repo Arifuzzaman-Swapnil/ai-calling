@@ -5,7 +5,9 @@ import {
   Calendar,
   Check,
   ChevronDown,
+  Clock,
   FileText,
+  Loader2,
   Mail,
   MessageSquare,
   Pencil,
@@ -15,11 +17,13 @@ import {
   RefreshCw,
   Send,
   Sparkles,
+  Trash2,
   User,
+  Video,
   X,
 } from "lucide-react";
-import { useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
 import EmptyState from "../components/EmptyState";
@@ -37,6 +41,7 @@ export default function LeadDetail() {
   const { id } = useParams();
   const qc = useQueryClient();
   const toast = useToast();
+  const navigate = useNavigate();
 
   const { data: lead, isLoading, isError, refetch } = useQuery({
     queryKey: ["lead", id],
@@ -67,6 +72,18 @@ export default function LeadDetail() {
       refresh();
     },
     onError: () => toast.error("Could not mark do-not-contact."),
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: () => api.deleteLead(Number(id)),
+    onSuccess: () => {
+      toast.success("Lead deleted.");
+      qc.removeQueries({ queryKey: ["lead", id] });
+      qc.invalidateQueries({ queryKey: ["leads"] });
+      qc.invalidateQueries({ queryKey: ["metrics"] });
+      navigate("/leads");
+    },
+    onError: () => toast.error("Could not delete lead."),
   });
 
   if (isLoading) return <Spinner />;
@@ -100,6 +117,12 @@ export default function LeadDetail() {
               <span className="badge bg-danger/15 text-danger">
                 <Ban className="h-3 w-3" />
                 Do not contact
+              </span>
+            )}
+            {lead.next_retry_at && (
+              <span className="chip">
+                <Clock className="h-3 w-3" />
+                Auto-retry {new Date(lead.next_retry_at).toLocaleString()}
               </span>
             )}
           </div>
@@ -151,6 +174,31 @@ export default function LeadDetail() {
           >
             <Ban className="h-4 w-4" />
             Mark DNC
+          </button>
+          <button
+            className="btn-danger"
+            onClick={() => {
+              if (
+                window.confirm(
+                  `Delete ${lead.full_name || lead.phone}? This also removes their calls, appointments, and messages.`,
+                )
+              ) {
+                deleteMut.mutate();
+              }
+            }}
+            disabled={deleteMut.isPending}
+          >
+            {deleteMut.isPending ? (
+              <>
+                <RefreshCw className="h-4 w-4 animate-spin" />
+                Deleting…
+              </>
+            ) : (
+              <>
+                <Trash2 className="h-4 w-4" />
+                Delete
+              </>
+            )}
           </button>
         </div>
       </div>
@@ -224,7 +272,20 @@ export default function LeadDetail() {
                       <Calendar className="h-4 w-4 text-faint" />
                       {a.event_type_display}
                     </span>
-                    <span className="text-sm text-muted">{formatInTz(a.start_time, a.timezone)}</span>
+                    <span className="flex items-center gap-3">
+                      {a.meet_link && (
+                        <a
+                          href={a.meet_link}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="link inline-flex items-center gap-1 text-xs"
+                        >
+                          <Video className="h-3.5 w-3.5" />
+                          Google Meet
+                        </a>
+                      )}
+                      <span className="text-sm text-muted">{formatInTz(a.start_time, a.timezone)}</span>
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -767,29 +828,35 @@ function MessageItem({ message }: { message: Message }) {
 
 function CallItem({ call }: { call: CallLog }) {
   const [open, setOpen] = useState(false);
+  // Only trust the explicit backend status — an ended call with no recording_status simply
+  // never had recording started (e.g. pre-feature calls) and should show nothing.
+  const stillProcessing = !call.has_recording && call.recording_status === "pending";
   return (
     <li className="rounded-lg border border-line p-4">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Phone className="h-4 w-4 text-faint" />
           <span className="text-sm font-medium text-ink">{call.call_type}</span>
+          {call.direction && <span className="chip capitalize">{call.direction}</span>}
           {call.disposition_display && <span className="chip">{call.disposition_display}</span>}
         </div>
         <span className="text-xs text-faint">{formatDate(call.created_at)}</span>
       </div>
       {call.summary && <p className="mt-2 text-sm text-muted">{call.summary}</p>}
+
+      {call.has_recording ? (
+        <RecordingPlayer callId={call.id} />
+      ) : stillProcessing ? (
+        <p className="mt-2 flex items-center gap-1.5 text-xs text-faint">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Recording processing…
+        </p>
+      ) : call.recording_url ? (
+        <a href={call.recording_url} target="_blank" rel="noreferrer" className="link mt-2 inline-flex items-center gap-1 text-xs">
+          <Play className="h-3.5 w-3.5" /> Recording
+        </a>
+      ) : null}
+
       <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
-        {call.recording_url && (
-          <a
-            href={call.recording_url}
-            target="_blank"
-            rel="noreferrer"
-            className="link inline-flex items-center gap-1"
-          >
-            <Play className="h-3.5 w-3.5" />
-            Recording
-          </a>
-        )}
         {call.transcript && (
           <button
             onClick={() => setOpen((o) => !o)}
@@ -807,6 +874,47 @@ function CallItem({ call }: { call: CallLog }) {
         </pre>
       )}
     </li>
+  );
+}
+
+// Recording audio is served through an authenticated API route (JWT Bearer), so a bare
+// <audio src> can't fetch it directly — pull it as a blob once, then play from an object URL.
+function RecordingPlayer({ callId }: { callId: number }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const toast = useToast();
+
+  useEffect(() => {
+    // Revoke the object URL on unmount/callId change to avoid leaking memory across a long
+    // call-history list.
+    return () => { if (src) URL.revokeObjectURL(src); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [src]);
+
+  async function load() {
+    setLoading(true);
+    try {
+      const blob = await api.getCallRecording(callId);
+      setSrc(URL.createObjectURL(blob));
+    } catch {
+      toast.error("Couldn’t load the recording");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  if (src) {
+    return <audio className="mt-2 h-9 w-full max-w-sm" controls autoPlay src={src} />;
+  }
+  return (
+    <button
+      onClick={load}
+      disabled={loading}
+      className="btn-outline btn-sm mt-2 inline-flex items-center gap-1.5"
+    >
+      {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+      {loading ? "Loading…" : "Play recording"}
+    </button>
   );
 }
 

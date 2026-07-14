@@ -46,6 +46,18 @@ def _no_answer(ctx):
     )
 
 
+def _post_call(ctx):
+    parts = [f"Hi {ctx['first_name']}, thanks for speaking with {_BRAND}."]
+    if ctx["summary"]:
+        parts.append(ctx["summary"])
+    if ctx["when"]:
+        parts.append(f"Your {ctx['event_type']} is booked for {ctx['when']}.")
+    if ctx["meet_link"]:
+        parts.append(f"Join: {ctx['meet_link']}")
+    parts.append(_SIGNOFF)
+    return " ".join(parts)
+
+
 _RENDERERS = {
     Message.Kind.CONFIRMATION: _confirmation,
     Message.Kind.FOLLOWUP: _call_followup,
@@ -53,6 +65,7 @@ _RENDERERS = {
     Message.Kind.REMINDER_2H: _reminder_2h,
     Message.Kind.REMINDER_30M: _reminder_30m,
     Message.Kind.NO_ANSWER: _no_answer,
+    Message.Kind.POST_CALL: _post_call,
 }
 
 
@@ -65,6 +78,8 @@ def render(kind: str, ctx: dict) -> str:
         "reschedule_url": "",
         "booking_url": "",
         "next_step": "we'll follow up shortly",
+        "summary": "",
+        "meet_link": "",
         **(ctx or {}),
     }
     renderer = _RENDERERS.get(kind)

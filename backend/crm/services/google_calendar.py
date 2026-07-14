@@ -1,20 +1,23 @@
 """
-Google Calendar — read-only import (spec §9, Gmail/Google Calendar integration).
+Google Calendar — two-way integration (spec §9 + Meet links).
 
-OAuth2 "connect your Google account" flow + a one-way sync that pulls the user's
-Google Calendar events into our `GoogleCalendarEvent` cache for display alongside
-appointments, tasks and day-offs.
+OAuth2 "connect your Google account" flow, a sync that pulls the user's Google Calendar
+events into our `GoogleCalendarEvent` cache, and (new) WRITE support: bookings are pushed
+to the connected calendar as events with a **Google Meet link**, which is emailed to both
+the lead and the user.
 
 Design notes
 ------------
-* Credentials come from settings.GOOGLE_OAUTH (CLIENT_ID / CLIENT_SECRET / REDIRECT_URI),
-  which are empty until the operator sets up a Google Cloud OAuth client. Every entry
-  point degrades gracefully (`is_configured()` / GoogleNotConfigured) instead of crashing.
+* OAuth app credentials resolve **per-tenant first** (TenantConfig.google_client_id/secret,
+  pasted in the dashboard Settings page) and fall back to settings.GOOGLE_OAUTH env vars.
+  The redirect URI is server-level (env), shown in the Settings UI for Google Cloud setup.
 * Tokens are stored encrypted (GoogleAccount uses EncryptedTextField).
 * `state` is a signed token carrying the initiating user id, so the OAuth redirect
   (which can't carry our JWT) can be tied back to a user on the callback.
-* Read-only: scope is calendar.readonly. We never write to the user's Google Calendar.
+* Scope is calendar.events (+readonly) — reconnect required after upgrading from the old
+  read-only scope (`prompt="consent"` already forces it).
 """
+import logging
 import os
 from datetime import timedelta
 
@@ -22,12 +25,17 @@ from django.conf import settings
 from django.core import signing
 from django.utils import timezone as dj_tz
 
+logger = logging.getLogger(__name__)
+
 # Google sometimes returns a superset of requested scopes (e.g. adds `openid`);
 # relax oauthlib's strict equality check so token exchange doesn't raise.
 os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "0")
 
-SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"]
+SCOPES = [
+    "https://www.googleapis.com/auth/calendar.events",   # read/write events (Meet links)
+    "https://www.googleapis.com/auth/calendar.readonly",  # calendar metadata (primary email)
+]
 _STATE_SALT = "crm.google_calendar.oauth"
 _STATE_MAX_AGE = 600  # seconds
 
@@ -40,17 +48,32 @@ class GoogleSyncError(Exception):
     """Raised when a sync fails (auth revoked, network, API error)."""
 
 
-def _cfg() -> dict:
-    return getattr(settings, "GOOGLE_OAUTH", {}) or {}
+def _cfg(tenant=None) -> dict:
+    """OAuth client config: per-tenant (Settings page) first, else the env-level block.
+    The redirect URI always comes from env/settings (it's a server-level route)."""
+    env = getattr(settings, "GOOGLE_OAUTH", {}) or {}
+    cfg = getattr(tenant, "config", None) if tenant is not None else None
+    if cfg is not None and getattr(cfg, "google_configured", False):
+        return {
+            "CLIENT_ID": cfg.google_client_id,
+            "CLIENT_SECRET": cfg.google_client_secret,
+            "REDIRECT_URI": env.get("REDIRECT_URI", ""),
+        }
+    return env
 
 
-def is_configured() -> bool:
-    cfg = _cfg()
+def redirect_uri() -> str:
+    """The server-level OAuth redirect URI (register this in Google Cloud Console)."""
+    return (getattr(settings, "GOOGLE_OAUTH", {}) or {}).get("REDIRECT_URI", "")
+
+
+def is_configured(tenant=None) -> bool:
+    cfg = _cfg(tenant)
     return bool(cfg.get("CLIENT_ID") and cfg.get("CLIENT_SECRET") and cfg.get("REDIRECT_URI"))
 
 
-def _client_config() -> dict:
-    cfg = _cfg()
+def _client_config(tenant=None) -> dict:
+    cfg = _cfg(tenant)
     return {
         "web": {
             "client_id": cfg["CLIENT_ID"],
@@ -62,8 +85,8 @@ def _client_config() -> dict:
     }
 
 
-def _build_flow(state: str | None = None):
-    if not is_configured():
+def _build_flow(state: str | None = None, tenant=None):
+    if not is_configured(tenant):
         raise GoogleNotConfigured("Google OAuth credentials are not configured.")
     try:
         from google_auth_oauthlib.flow import Flow
@@ -71,17 +94,17 @@ def _build_flow(state: str | None = None):
         raise GoogleNotConfigured(
             "google-auth-oauthlib is not installed (pip install google-auth-oauthlib)."
         ) from exc
-    flow = Flow.from_client_config(_client_config(), scopes=SCOPES, state=state)
-    flow.redirect_uri = _cfg()["REDIRECT_URI"]
+    flow = Flow.from_client_config(_client_config(tenant), scopes=SCOPES, state=state)
+    flow.redirect_uri = _cfg(tenant)["REDIRECT_URI"]
     return flow
 
 
 # ── OAuth: connect ──
 
-def authorization_url(user) -> str:
+def authorization_url(user, tenant=None) -> str:
     """Build the Google consent URL. `state` signs the user id for the callback."""
     state = signing.dumps(user.id, salt=_STATE_SALT)
-    flow = _build_flow(state=state)
+    flow = _build_flow(state=state, tenant=tenant)
     url, _ = flow.authorization_url(
         access_type="offline",        # request a refresh token
         include_granted_scopes="true",
@@ -99,7 +122,7 @@ def exchange_code(*, code: str, state: str, tenant, user):
     """Exchange the OAuth `code` for tokens and persist a GoogleAccount for `user`."""
     from crm.models import GoogleAccount
 
-    flow = _build_flow(state=state)
+    flow = _build_flow(state=state, tenant=tenant)
     flow.fetch_token(code=code)
     creds = flow.credentials
 
@@ -134,7 +157,7 @@ def _credentials_for(account):
     except ImportError as exc:  # pragma: no cover
         raise GoogleNotConfigured("google-auth is not installed.") from exc
 
-    cfg = _cfg()
+    cfg = _cfg(getattr(account, "tenant", None))
     creds = Credentials(
         token=account.access_token or None,
         refresh_token=account.refresh_token or None,
@@ -255,3 +278,112 @@ def disconnect(account):
     from crm.models import GoogleCalendarEvent
     GoogleCalendarEvent.objects.filter(user=account.user).delete()
     account.delete()
+
+
+# ── write: push bookings as Calendar events with a Google Meet link ──
+
+def account_for_tenant(tenant):
+    """The GoogleAccount used to push bookings for a tenant — the owner's, else any member's."""
+    if tenant is None:
+        return None
+    from crm.models import GoogleAccount
+
+    acct = GoogleAccount.objects.filter(tenant=tenant, user=tenant.owner_id).first()
+    return acct or GoogleAccount.objects.filter(tenant=tenant).first()
+
+
+def _event_body(appointment) -> dict:
+    from crm.services import scheduling
+
+    lead = appointment.lead
+    start = appointment.start_time
+    end = start + timedelta(minutes=scheduling.duration_minutes(appointment.event_type))
+    attendees = []
+    if lead.email:
+        attendees.append({"email": lead.email})
+    body = {
+        "summary": f"{appointment.get_event_type_display()} — {lead.full_name or lead.phone}",
+        "description": (
+            f"Booked via the AI calling assistant.\n"
+            f"Lead: {lead.full_name or '(no name)'} · {lead.phone}\n"
+            f"Notes: {appointment.notes or '—'}\n"
+            f"Manage: {appointment.manage_url}"
+        ),
+        "start": {"dateTime": start.isoformat()},
+        "end": {"dateTime": end.isoformat()},
+        "attendees": attendees,
+        "reminders": {"useDefault": True},
+    }
+    return body
+
+
+def create_meet_event(account, appointment) -> str:
+    """Insert the booking into Google Calendar with a Meet link; saves ids on the
+    Appointment and returns the meet link ('' on any failure — best-effort, never raises)."""
+    import uuid as _uuid
+
+    try:
+        creds = _credentials_for(account)
+        body = _event_body(appointment)
+        body["conferenceData"] = {
+            "createRequest": {
+                "requestId": _uuid.uuid4().hex,
+                "conferenceSolutionKey": {"type": "hangoutsMeet"},
+            }
+        }
+        ev = (
+            _service(creds).events()
+            .insert(calendarId="primary", body=body, conferenceDataVersion=1,
+                    sendUpdates="all")
+            .execute()
+        )
+        meet = ev.get("hangoutLink", "") or next(
+            (ep.get("uri", "") for ep in (ev.get("conferenceData", {}) or {})
+             .get("entryPoints", []) if ep.get("entryPointType") == "video"),
+            "",
+        )
+        appointment.google_event_id = ev.get("id", "")
+        appointment.meet_link = meet
+        appointment.save(update_fields=["google_event_id", "meet_link"])
+        return meet
+    except Exception:
+        logger.exception("Google Meet event creation failed for appointment %s", appointment.id)
+        return ""
+
+
+def patch_event_time(account, appointment) -> bool:
+    """Move the linked Google event to the appointment's (new) time. Best-effort."""
+    if not appointment.google_event_id:
+        return False
+    try:
+        creds = _credentials_for(account)
+        from crm.services import scheduling
+
+        start = appointment.start_time
+        end = start + timedelta(minutes=scheduling.duration_minutes(appointment.event_type))
+        _service(creds).events().patch(
+            calendarId="primary", eventId=appointment.google_event_id,
+            body={"start": {"dateTime": start.isoformat()}, "end": {"dateTime": end.isoformat()}},
+            sendUpdates="all",
+        ).execute()
+        return True
+    except Exception:
+        logger.exception("Google event reschedule failed for appointment %s", appointment.id)
+        return False
+
+
+def delete_event(account, appointment) -> bool:
+    """Remove the linked Google event (cancellation). Best-effort."""
+    if not appointment.google_event_id:
+        return False
+    try:
+        creds = _credentials_for(account)
+        _service(creds).events().delete(
+            calendarId="primary", eventId=appointment.google_event_id, sendUpdates="all",
+        ).execute()
+        appointment.google_event_id = ""
+        appointment.save(update_fields=["google_event_id"])
+        return True
+    except Exception:
+        logger.exception("Google event delete failed for appointment %s", appointment.id)
+        return False

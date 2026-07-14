@@ -8,12 +8,19 @@ _BRAND = "Jahid Khan · Coldwell Banker American Homes"
 _SIGN = f"\n\n— {_BRAND}\nServing Queens, Long Island & the greater New York area."
 
 
+def _meet_block(ctx) -> str:
+    """Google Meet line included whenever the booking has a Meet link."""
+    link = ctx.get("meet_link") or ""
+    return f"\nJoin by Google Meet:\n    {link}\n" if link else ""
+
+
 def _confirmation(ctx):
     subject = f"Your {ctx['event_type']} is confirmed for {ctx['when']}"
     body = (
         f"Hi {ctx['first_name']},\n\n"
         f"Your {ctx['event_type']} with {_BRAND} is confirmed for:\n\n"
-        f"    {ctx['when']}\n\n"
+        f"    {ctx['when']}\n"
+        f"{_meet_block(ctx)}\n"
         f"Need to reschedule or cancel? Manage your appointment here:\n{ctx['manage_url']}\n"
         f"{_SIGN}"
     )
@@ -24,7 +31,8 @@ def _reschedule_confirm(ctx):
     subject = f"Updated: your {ctx['event_type']} is now {ctx['when']}"
     body = (
         f"Hi {ctx['first_name']},\n\n"
-        f"Your appointment has been rescheduled to:\n\n    {ctx['when']}\n\n"
+        f"Your appointment has been rescheduled to:\n\n    {ctx['when']}\n"
+        f"{_meet_block(ctx)}\n"
         f"Manage it anytime: {ctx['manage_url']}{_SIGN}"
     )
     return subject, body
@@ -49,6 +57,28 @@ def _reminder_24h(ctx):
     return subject, body
 
 
+def _reminder_30m(ctx):
+    subject = f"Starting soon: {ctx['event_type']} at {ctx['when']}"
+    body = (
+        f"Hi {ctx['first_name']},\n\n"
+        f"Your {ctx['event_type']} with {_BRAND} starts in about 30 minutes, at {ctx['when']}.\n"
+        f"{_meet_block(ctx)}\n"
+        f"Need to reschedule? {ctx['manage_url']}{_SIGN}"
+    )
+    return subject, body
+
+
+def _no_answer(ctx):
+    subject = "We tried to reach you"
+    body = (
+        f"Hi {ctx['first_name']},\n\n"
+        f"We tried calling about your real estate inquiry but couldn't reach you. "
+        f"Reply to this email or book a time that suits you and we'll take it from there."
+        f"{_SIGN}"
+    )
+    return subject, body
+
+
 def _followup(ctx):
     subject = "Thanks for speaking with us"
     body = (
@@ -63,6 +93,10 @@ _RENDERERS = {
     "reschedule_confirm": _reschedule_confirm,
     "cancelled": _cancelled,
     Message.Kind.REMINDER_24H: _reminder_24h,
+    "reminder_30m": _reminder_30m,
+    Message.Kind.REMINDER_30M: _reminder_30m,
+    "no_answer": _no_answer,
+    Message.Kind.NO_ANSWER: _no_answer,
     Message.Kind.FOLLOWUP: _followup,
 }
 
@@ -74,6 +108,7 @@ def render(kind: str, ctx: dict):
         "event_type": "consultation",
         "when": "",
         "manage_url": "",
+        "meet_link": "",
         "next_step": "we'll follow up shortly",
         **(ctx or {}),
     }

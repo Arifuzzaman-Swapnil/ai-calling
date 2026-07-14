@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { CalendarCheck, LayoutGrid, List } from "lucide-react";
+import { CalendarCheck, LayoutGrid, List, Video } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
@@ -110,6 +110,7 @@ export default function Appointments() {
                 <th>Type</th>
                 <th>Lead</th>
                 <th>Status</th>
+                <th>Meet</th>
               </tr>
             </thead>
             <tbody>
@@ -126,6 +127,20 @@ export default function Appointments() {
                   </td>
                   <td>
                     <StatusBadge status={a.status} />
+                  </td>
+                  <td>
+                    {a.meet_link && (
+                      <a
+                        href={a.meet_link}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="link inline-flex items-center"
+                        title="Google Meet"
+                        aria-label="Google Meet"
+                      >
+                        <Video className="h-4 w-4" />
+                      </a>
+                    )}
                   </td>
                 </tr>
               ))}

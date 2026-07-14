@@ -30,6 +30,7 @@ class Session:
     transcript: list = field(default_factory=list)  # [(role, text)] for CallLog
     appointment_id: int | None = None
     script: dict = field(default_factory=dict)  # pre-call Q&A script injected into the agent
+    direction: str = "outbound"  # outbound (we dialed) / inbound (they called us) — drives the flow
     summary: str = ""   # agent's end-of-call recap (from send_notification) → folded into CallLog
     ended: bool = False
     is_test: bool = False   # browser "Test your agent" — sandbox (no real Appointment/CallLog writes)
@@ -93,3 +94,29 @@ def pop(call_sid: str) -> Session | None:
         _redis.delete(key)
         return Session.from_json(raw) if raw else None
     return _SESSIONS.pop(call_sid, None)
+
+
+def active_lead_ids() -> set[int]:
+    """Lead ids with a live relay session. The stale-call sweep checks this so a call
+    that is genuinely in progress (transcript arrives only at hangup) is never marked
+    no-answer mid-conversation. Telnyx exposes different ids at dial time vs. relay
+    setup, so leads — not call sids — are the reliable join key."""
+    # NOTE: session.lead_id arrives as a STRING (TeXML customParameters) — normalize to
+    # int so the sweep's DB comparison (integer lead_id) actually matches.
+    ids: set[int] = set()
+    if _USE_REDIS:
+        try:
+            for key in _redis.scan_iter(match=_KEY.format("*")):
+                data = json.loads(_redis.get(key) or "{}")
+                if data.get("lead_id") and not data.get("ended"):
+                    ids.add(int(data["lead_id"]))
+        except Exception:
+            logger.exception("active_lead_ids: redis scan failed")
+        return ids
+    for s in _SESSIONS.values():
+        if s.lead_id and not s.ended:
+            try:
+                ids.add(int(s.lead_id))
+            except (TypeError, ValueError):
+                continue
+    return ids

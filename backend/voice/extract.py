@@ -65,7 +65,11 @@ def extract_pdf(fileobj) -> str:
         pages = [(p.extract_text() or "") for p in reader.pages]
     except Exception as exc:
         raise ExtractError(f"could not read PDF: {exc}") from exc
-    return "\n\n".join(t.strip() for t in pages if t.strip())
+    # Page markers keep section context in chunks ("## p.3 …") and aid source tracing.
+    parts = [f"## p.{i}\n{t.strip()}" for i, t in enumerate(pages, start=1) if t.strip()]
+    if not parts:
+        raise ExtractError("PDF contains no extractable text (scanned/image-only?)")
+    return "\n\n".join(parts)
 
 
 def extract_docx(fileobj) -> str:

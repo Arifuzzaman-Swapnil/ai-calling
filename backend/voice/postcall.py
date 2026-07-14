@@ -29,6 +29,7 @@ def save_call(session):
     # time "ongoing" row, which also carries the pre-call script + the real created_at → duration).
     prefix = getattr(session, "provider", "") or settings.VOICE.get("PROVIDER", "twilio")
     key = f"{prefix}:{session.call_sid}"
+    summary = _ai_summary(session, transcript)
     defaults = {
         "tenant": tenant,
         "lead": lead,
@@ -37,7 +38,7 @@ def save_call(session):
         "status": "ended",
         "disposition": disposition,
         "transcript": transcript,
-        "summary": getattr(session, "summary", "") or _summary(session),
+        "summary": summary,
     }
     call_log = (
         CallLog.objects.filter(retell_call_id=key).first()
@@ -71,11 +72,89 @@ def save_call(session):
         lead.status = scored["status"]
     lead.next_action = scored["next_action"]
     lead.disposition = disposition
-    lead.save(update_fields=["urgency_score", "status", "next_action", "disposition", "updated_at"])
+    lead.next_retry_at = None  # the call connected — cancel any pending no-answer retry
+    lead.save(update_fields=["urgency_score", "status", "next_action", "disposition",
+                             "next_retry_at", "updated_at"])
+    _post_call_sms(lead, session, summary)
     logger.info("Voice call saved for lead %s (booked=%s)", lead.id, booked)
+
+
+def _short(text: str, limit: int = 240) -> str:
+    """Trim to ~limit chars at a sentence boundary so the SMS stays short."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    dot = cut.rfind(". ")
+    return (cut[:dot + 1] if dot > 40 else cut.rstrip() + "…")
+
+
+def _post_call_sms(lead, session, summary: str):
+    """Post-call recap SMS to the lead: AI call summary + meeting time (if booked).
+    Consent/quota/provider fallback (Twilio → Telnyx) handled by send_sms_task.
+    Best-effort — never breaks save_call."""
+    try:
+        if getattr(session, "is_test", False):
+            return
+        if not any(role == "user" for role, _ in session.transcript):
+            return  # nobody spoke — the no-answer flow covers this
+        from crm.models import Appointment, Message
+        from crm.tasks import send_sms_task
+
+        ctx = {"first_name": lead.first_name, "summary": _short(summary)}
+        appt = (Appointment.objects.filter(id=session.appointment_id).first()
+                if session.appointment_id else None)
+        if appt is not None and appt.start_time:
+            try:
+                from zoneinfo import ZoneInfo
+
+                local = appt.start_time.astimezone(ZoneInfo(appt.timezone or "America/New_York"))
+            except Exception:
+                local = appt.start_time
+            ctx["when"] = local.strftime("%A %b %d, %I:%M %p").replace(" 0", " ")
+            ctx["event_type"] = appt.get_event_type_display()
+            ctx["meet_link"] = appt.meet_link or ""
+        send_sms_task(lead.id, Message.Kind.POST_CALL, ctx, session.appointment_id)
+    except Exception:
+        logger.exception("post-call SMS failed for lead %s", lead.id)
 
 
 def _summary(session) -> str:
     """First assistant line + last few turns as a quick recap (cheap, no extra LLM call)."""
     lines = [t for r, t in session.transcript if r == "assistant"]
     return (lines[0] if lines else "")[:500]
+
+
+def _ai_summary(session, transcript: str) -> str:
+    """A proper post-call summary note: what the caller wanted, key answers, outcome,
+    and follow-ups — generated with the LLM. Falls back to the agent's own recap
+    (send_notification) and then to the first assistant line. Never raises."""
+    if not transcript or len(transcript) < 80:
+        return getattr(session, "summary", "") or _summary(session)
+    try:
+        from openai import OpenAI
+
+        from voice import tenancy
+
+        key = tenancy.openai_key()
+        if not key:
+            raise RuntimeError("no key")
+        resp = OpenAI(api_key=key).chat.completions.create(
+            model=tenancy.openai_model(),
+            temperature=0.2,
+            messages=[
+                {"role": "system", "content": (
+                    "Summarize this phone call between an AI real-estate assistant and a lead "
+                    "as a CRM note. 3-5 short sentences covering: (1) what the caller wanted, "
+                    "(2) key details/answers collected, (3) the outcome (booked/rescheduled/"
+                    "callback/no interest), (4) any follow-ups for the team. Plain text only."
+                )},
+                {"role": "user", "content": transcript[:12000]},
+            ],
+        )
+        text = (resp.choices[0].message.content or "").strip()
+        if text:
+            return text[:2000]
+    except Exception:
+        logger.exception("AI call summary failed — falling back")
+    return getattr(session, "summary", "") or _summary(session)
