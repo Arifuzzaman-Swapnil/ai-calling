@@ -372,7 +372,7 @@ def respond(session, user_text: str) -> str:
                     args = json.loads(tc.function.arguments or "{}")
                 except json.JSONDecodeError:
                     args = {}
-                result = tools.run_tool(session, tc.function.name, args)
+                result = tools.run_tool(session, tc.function.name, args, tool_call_id=tc.id)
                 session.messages.append({
                     "role": "tool", "tool_call_id": tc.id, "content": result,
                 })

@@ -6,7 +6,10 @@ OpenAI tools and call our existing services directly (no HTTP self-call). Pure r
 of crm.services.scheduling + booking/lead logic. All handlers are SYNC (the agent
 runs them inside a threadpool from the async WS server).
 """
+import json
 import logging
+import time as time_mod
+from dataclasses import dataclass, field as dc_field
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -28,6 +31,51 @@ from crm.services import booking, scheduling
 from crm.utils.validate import normalize_email, normalize_phone
 
 logger = logging.getLogger(__name__)
+
+
+# ─────────────────────────── structured tool contract (Part P1.8) ───────────────────────────
+# Every handler returns a ToolResult, not a bare string, so the same contract works across
+# voice modes (ConversationRelay text tools today, Retell function views, any future mode).
+# `status` uses the four outcomes the spec defines; `code` is a stable machine-readable slug;
+# `user_message` is the directive text the LLM phrases its reply from (unchanged in spirit
+# from the old string returns); `data` is structured payload; `internal_details` never
+# reaches the model — logs only.
+
+STATUS_SUCCESS = "success"
+STATUS_CONFLICT = "conflict"
+STATUS_INVALID = "invalid_request"
+STATUS_TEMPORARY = "temporary_failure"
+
+
+@dataclass
+class ToolResult:
+    status: str
+    code: str
+    user_message: str
+    data: dict = dc_field(default_factory=dict)
+    internal_details: str = ""
+
+    def to_llm_json(self) -> str:
+        return json.dumps({
+            "status": self.status, "code": self.code,
+            "user_message": self.user_message, "data": self.data,
+        })
+
+
+def _success(code: str, msg: str, **data) -> ToolResult:
+    return ToolResult(STATUS_SUCCESS, code, msg, data)
+
+
+def _conflict(code: str, msg: str, **data) -> ToolResult:
+    return ToolResult(STATUS_CONFLICT, code, msg, data)
+
+
+def _invalid(code: str, msg: str, **data) -> ToolResult:
+    return ToolResult(STATUS_INVALID, code, msg, data)
+
+
+def _temporary(code: str, msg: str, internal: str = "", **data) -> ToolResult:
+    return ToolResult(STATUS_TEMPORARY, code, msg, data, internal_details=internal)
 
 
 # ─────────────────────────── tool schemas (OpenAI) ───────────────────────────
@@ -166,6 +214,89 @@ OPENAI_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "mark_dnc",
+            "description": "The caller asked not to be contacted again. Records do-not-contact "
+                           "immediately (revokes all consents) and ends the call after your next "
+                           "reply. Call this the moment they clearly ask to stop being contacted.",
+            "parameters": {
+                "type": "object",
+                "properties": {"reason": {"type": "string", "description": "Their words, briefly, e.g. 'asked to stop calling'."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "end_call",
+            "description": "Hang up gracefully after your next reply. Call this once the conversation "
+                           "is complete (after send_notification) or the caller says goodbye.",
+            "parameters": {
+                "type": "object",
+                "properties": {"reason": {"type": "string", "description": "Why the call is ending, e.g. 'booked and confirmed'."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "transfer_call",
+            "description": "Connect the caller to a human team member NOW. Only when they explicitly "
+                           "ask for a person or the situation clearly needs one. If it reports no "
+                           "transfer number is configured, do NOT claim you transferred them — offer "
+                           "a callback or an appointment instead.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "schedule_callback",
+            "description": "The caller wants a call back at a specific later time instead of talking "
+                           "now or booking. Records the callback so the team actually calls then.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "Callback date YYYY-MM-DD."},
+                    "time": {"type": "string", "description": "Callback time, e.g. '2:00 PM' (business timezone unless they said otherwise)."},
+                },
+                "required": ["date", "time"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_appointment",
+            "description": "Cancel the caller's next upcoming appointment (returning callers). "
+                           "Confirm they really want to cancel before calling this.",
+            "parameters": {
+                "type": "object",
+                "properties": {"reason": {"type": "string", "description": "Why they're cancelling, briefly."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_human_followup",
+            "description": "Ask a human team member to follow up when you can't fully help: repeated "
+                           "misunderstanding, a complaint, negotiation, or anything needing human "
+                           "judgment. Include everything the human needs so the caller never has to "
+                           "repeat themselves.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "description": "The brief: who they are, what they need, "
+                                "qualification so far, objections, promised actions."},
+                    "urgency": {"type": "string", "description": "'high', 'normal', or 'low'."},
+                },
+                "required": ["summary"],
+            },
+        },
+    },
 ]
 
 
@@ -222,6 +353,32 @@ class _LookupInfoArgs(_ToolArgs):
     query: str = ""
 
 
+class _MarkDncArgs(_ToolArgs):
+    reason: str = ""
+
+
+class _EndCallArgs(_ToolArgs):
+    reason: str = ""
+
+
+class _TransferCallArgs(_ToolArgs):
+    pass
+
+
+class _ScheduleCallbackArgs(_ToolArgs):
+    date: str = ""
+    time: str = ""
+
+
+class _CancelAppointmentArgs(_ToolArgs):
+    reason: str = ""
+
+
+class _CreateHumanFollowupArgs(_ToolArgs):
+    summary: str = ""
+    urgency: str = "normal"
+
+
 _ARG_SCHEMAS = {
     "check_availability": _CheckAvailabilityArgs,
     "update_scheduling_preferences": _UpdateSchedulingPreferencesArgs,
@@ -231,6 +388,12 @@ _ARG_SCHEMAS = {
     "reschedule_appointment": _RescheduleAppointmentArgs,
     "send_notification": _SendNotificationArgs,
     "lookup_info": _LookupInfoArgs,
+    "mark_dnc": _MarkDncArgs,
+    "end_call": _EndCallArgs,
+    "transfer_call": _TransferCallArgs,
+    "schedule_callback": _ScheduleCallbackArgs,
+    "cancel_appointment": _CancelAppointmentArgs,
+    "create_human_followup": _CreateHumanFollowupArgs,
 }
 
 
@@ -336,8 +499,9 @@ def _check_availability(session, date="", time="", **_):
 
         ok, reason = validate_date_string(date, tenant=tenant)
         if not ok:
-            return (f"That date doesn't look right ({reason}). Use the dated calendar above — "
-                    f"never guess a date — and ask the caller to confirm which day they mean.")
+            return _invalid("invalid_date",
+                            f"That date doesn't look right ({reason}). Use the dated calendar above — "
+                            f"never guess a date — and ask the caller to confirm which day they mean.")
 
     def _two_nearest(on_date=None):
         """The 2 closest openings — same day first if a date is given, else the soonest overall."""
@@ -357,20 +521,30 @@ def _check_availability(session, date="", time="", **_):
         if scheduling.is_free(event_type, requested, tz, tenant=tenant):
             aware = datetime.fromisoformat(requested).replace(tzinfo=ZoneInfo(tz))
             when = _speak_when(aware, tz, lead, session=session)
-            return f"{when} is AVAILABLE. Confirm it in one short sentence, then hold it."
+            return _success("slot_available",
+                            f"{when} is AVAILABLE. Confirm it in one short sentence, then hold it.",
+                            slot=f"{date}T{hm}:00", timezone=tz)
         alts = _two_nearest(date)
         if alts:
-            return (f"{hm} on {_pretty_date(date)} is not available. Apologize briefly and offer ONLY "
-                    f"these two closest times, then let them choose: {_offer(alts)}.")
-        return "That time isn't open and nothing is available soon. Offer to have the team follow up."
+            return _conflict("slot_conflict",
+                             f"{hm} on {_pretty_date(date)} is not available. Apologize briefly and "
+                             f"offer ONLY these two closest times, then let them choose: {_offer(alts)}.",
+                             alternatives=[s.isoformat() for s in alts])
+        return _conflict("no_availability",
+                         "That time isn't open and nothing is available soon. Offer to have the "
+                         "team follow up.")
 
     # No specific time yet → ASK for their preferred day+time (never read a list). Give 2 only as a
     # fallback if they explicitly ask what's open.
     alts = _two_nearest(date or None)
     fallback = f" If they insist on options, offer only: {_offer(alts)}." if alts else ""
     if date:
-        return f"They named a day ({_pretty_date(date)}) but no time. Ask what time that day suits them.{fallback}"
-    return f"No day or time chosen yet. Ask the caller what day and time works best — do not read a list.{fallback}"
+        return _invalid("missing_time",
+                        f"They named a day ({_pretty_date(date)}) but no time. Ask what time that "
+                        f"day suits them.{fallback}")
+    return _invalid("missing_datetime",
+                    f"No day or time chosen yet. Ask the caller what day and time works best — do "
+                    f"not read a list.{fallback}")
 
 
 def _spoken(slots):
@@ -421,8 +595,11 @@ def _update_scheduling_preferences(session, exclude_weekday="", exclude_date="",
             session.caller_timezone_source = "stated"
             noted.append(f"caller timezone {caller_timezone}")
     if not noted:
-        return "No recognizable preference in that — ask the caller to clarify."
-    return f"Noted: {', '.join(noted)}. Every availability check will now respect this."
+        return _invalid("no_preference",
+                        "No recognizable preference in that — ask the caller to clarify.")
+    return _success("preferences_updated",
+                    f"Noted: {', '.join(noted)}. Every availability check will now respect this.",
+                    noted=noted)
 
 
 def _clear_scheduling_preference(session, field="", **_):
@@ -436,11 +613,11 @@ def _clear_scheduling_preference(session, field="", **_):
     if field == "all":
         for attr, default in resettable.items():
             setattr(session, attr, default)
-        return "Cleared all scheduling preferences."
+        return _success("preferences_cleared", "Cleared all scheduling preferences.")
     if field not in resettable:
-        return f"Unknown preference '{field}' — nothing changed."
+        return _invalid("unknown_field", f"Unknown preference '{field}' — nothing changed.")
     setattr(session, field, resettable[field])
-    return f"Cleared: {field}."
+    return _success("preference_cleared", f"Cleared: {field}.", field=field)
 
 
 def _hold_appointment_slot(session, date="", time="", **_):
@@ -449,33 +626,39 @@ def _hold_appointment_slot(session, date="", time="", **_):
     this tool's own return text says so, so the model can't skip straight to booking."""
     lead = get_lead(session)
     if not lead:
-        return "I need the customer's phone number before holding a time."
+        return _invalid("no_lead", "I need the customer's phone number before holding a time.")
     tenant = _session_tenant(session)
     if date:
         from crm.services.datetime_resolver import validate_date_string
 
         ok, reason = validate_date_string(date, tenant=tenant)
         if not ok:
-            return (f"That date doesn't look right ({reason}). Use the dated calendar above "
-                    f"and confirm the exact date with the caller before holding it.")
+            return _invalid("invalid_date",
+                            f"That date doesn't look right ({reason}). Use the dated calendar above "
+                            f"and confirm the exact date with the caller before holding it.")
     start = _compose_start_iso({"date": date, "time": time})
     if not start:
-        return "I need both a date and a time to hold."
+        return _invalid("missing_datetime", "I need both a date and a time to hold.")
 
     tz, event_type = _tz_event(lead)
     try:
         hold = booking.hold_appointment_slot(lead=lead, start=start, event_type=event_type, tz=tz)
     except scheduling.BookingError as exc:
-        return f"That time isn't available ({exc}). Offer another slot from check_availability."
-    except Exception:
+        return _conflict(exc.code,
+                         f"That time isn't available ({exc}). Offer another slot from "
+                         f"check_availability.")
+    except Exception as exc:
         logger.exception("voice hold failed")
-        return "Couldn't hold that slot. Try check_availability again."
+        return _temporary("hold_failed", "Couldn't hold that slot. Try check_availability again.",
+                          internal=str(exc))
 
     session.slot_hold_id = hold.id
     when = _speak_when(hold.start_time, tz, lead, session=session)
-    return (f"HELD (not booked yet) for {when}. Repeat the FULL date and time back to the "
-            f"caller word for word and ask them to confirm — only call finalize_appointment "
-            f"after they explicitly say yes.")
+    return _success("slot_held",
+                    f"HELD (not booked yet) for {when}. Repeat the FULL date and time back to the "
+                    f"caller word for word and ask them to confirm — only call finalize_appointment "
+                    f"after they explicitly say yes.",
+                    hold_id=hold.id, start=hold.start_time.isoformat(), timezone=tz)
 
 
 def _finalize_appointment(session, name="", email="", summary="", **_):
@@ -486,13 +669,16 @@ def _finalize_appointment(session, name="", email="", summary="", **_):
     lead = get_lead(session)
     hold_id = getattr(session, "slot_hold_id", None)
     if not lead or not hold_id:
-        return "There's no held time to finalize — call hold_appointment_slot first."
+        return _invalid("no_active_hold",
+                        "There's no held time to finalize — call hold_appointment_slot first.")
 
     from crm.models import SlotHold, SlotHoldStatus
 
     hold = SlotHold.objects.filter(id=hold_id, lead=lead, status=SlotHoldStatus.ACTIVE).first()
     if not hold:
-        return "That hold isn't active anymore — call hold_appointment_slot again with the time."
+        return _invalid("no_active_hold",
+                        "That hold isn't active anymore — call hold_appointment_slot again with "
+                        "the time.")
 
     first = last = None
     if name:
@@ -505,10 +691,13 @@ def _finalize_appointment(session, name="", email="", summary="", **_):
             summary=(summary or None), is_test=is_test,
         )
     except scheduling.BookingError as exc:
-        return f"I couldn't finalize that ({exc}). Offer to check availability again."
-    except Exception:
+        return _conflict(exc.code,
+                         f"I couldn't finalize that ({exc}). Offer to check availability again.")
+    except Exception as exc:
         logger.exception("voice finalize failed")
-        return "The booking didn't go through. Offer to try another time."
+        return _temporary("booking_failed",
+                          "The booking didn't go through. Offer to try another time.",
+                          internal=str(exc))
 
     session.appointment_id = appt.id
     session.slot_hold_id = None
@@ -521,33 +710,42 @@ def _finalize_appointment(session, name="", email="", summary="", **_):
     )
     when = _speak_when(appt.start_time, hold.timezone, lead, session=session)
     if is_test:
-        return f"BOOKED for {when} (test appointment saved; no real text/email is sent in test mode)."
-    if not is_test:
-        from crm.tasks import notify_booking
+        return _success("booked",
+                        f"BOOKED for {when} (test appointment saved; no real text/email is sent in "
+                        f"test mode).",
+                        appointment_id=appt.id)
+    from crm.tasks import notify_booking
 
-        notify_booking(appt, kind="confirmation")
-    return f"BOOKED for {when}. Tell the customer it's confirmed and they'll get a text and email."
+    notify_booking(appt, kind="confirmation")
+    return _success("booked",
+                    f"BOOKED for {when}. Tell the customer it's confirmed and they'll get a text "
+                    f"and email.",
+                    appointment_id=appt.id)
 
 
 def _reschedule_appointment(session, date="", time="", **_):
     """Move the caller's next upcoming booked appointment (returning-caller flow)."""
     lead = get_lead(session)
     if not lead:
-        return "I couldn't find the caller's record. Ask for the phone number they booked with."
+        return _invalid("no_lead",
+                        "I couldn't find the caller's record. Ask for the phone number they "
+                        "booked with.")
     appt = (lead.appointments.filter(status="booked", start_time__gte=djtz.now())
             .order_by("start_time").first())
     if not appt:
-        return ("No upcoming appointment found for this caller. Offer to book a NEW one "
-                "instead (use check_availability + hold_appointment_slot + finalize_appointment).")
+        return _invalid("no_upcoming_appointment",
+                        "No upcoming appointment found for this caller. Offer to book a NEW one "
+                        "instead (use check_availability + hold_appointment_slot + "
+                        "finalize_appointment).")
 
     start = _compose_start_iso({"date": date, "time": time})
     if not start:
-        return "I need the new date and time to reschedule."
+        return _invalid("missing_datetime", "I need the new date and time to reschedule.")
 
     tz = scheduling.business_timezone(getattr(appt, "tenant", None))
     try:
         scheduling.reschedule_booking(appt, start, tz)
-    except scheduling.BookingError:
+    except scheduling.BookingError as exc:
         # Offer only the two closest alternatives (same policy as check_availability).
         now = djtz.now()
         alts = scheduling.get_slots(appt.event_type, tz, now, now + timedelta(days=10),
@@ -555,9 +753,13 @@ def _reschedule_appointment(session, date="", time="", **_):
                                     **_preference_kwargs(session))
         if alts:
             offer = " or ".join(_speak_when(s, tz, lead, session=session) for s in alts)
-            return (f"That new time isn't available. Apologize briefly and offer ONLY these two: "
-                    f"{offer}.")
-        return "That time isn't available and nothing is open soon. Offer a team follow-up."
+            return _conflict(exc.code,
+                             f"That new time isn't available. Apologize briefly and offer ONLY "
+                             f"these two: {offer}.",
+                             alternatives=[s.isoformat() for s in alts])
+        return _conflict(exc.code,
+                         "That time isn't available and nothing is open soon. Offer a team "
+                         "follow-up.")
 
     session.appointment_id = appt.id
     from tenants import audit
@@ -571,8 +773,10 @@ def _reschedule_appointment(session, date="", time="", **_):
 
         notify_booking(appt, kind="confirmation", email_kind="reschedule_confirm")
     when = _speak_when(appt.start_time, tz, lead, session=session)
-    return (f"RESCHEDULED to {when}. Confirm it in one short sentence — they'll get an "
-            f"updated text and email.")
+    return _success("rescheduled",
+                    f"RESCHEDULED to {when}. Confirm it in one short sentence — they'll get an "
+                    f"updated text and email.",
+                    appointment_id=appt.id)
 
 
 def _send_notification(session, summary="", **_):
@@ -581,7 +785,7 @@ def _send_notification(session, summary="", **_):
     # the agent calls this repeatedly per call, which spammed duplicate rows on the lead.)
     if summary:
         session.summary = str(summary)[:5000]
-    return "Noted."
+    return _success("noted", "Noted.")
 
 
 def _lookup_info(session, query="", **_):
@@ -589,10 +793,170 @@ def _lookup_info(session, query="", **_):
 
     ctx = rag.context_for(query or "", tenant=_session_tenant(session))
     if not ctx:
-        return ("No approved info found. Say you'll have Jahid or the team confirm the details; "
-                "do not guess.")
-    return ("Answer ONLY from the approved info below; do not add anything. If it doesn't cover the "
-            "question, offer to have the team confirm.\n\n" + ctx)
+        return _success("not_found",
+                        "No approved info found. Say you'll have Jahid or the team confirm the "
+                        "details; do not guess.")
+    return _success("found",
+                    "Answer ONLY from the approved info below; do not add anything. If it doesn't "
+                    "cover the question, offer to have the team confirm.\n\n" + ctx)
+
+
+# ─────────────────────────── operational tools (Part P1.9) ───────────────────────────
+
+def _mark_dnc(session, reason="", **_):
+    """The caller asked not to be contacted: revoke everything NOW (crm.utils.consent
+    .revoke_all — flips is_dnc + all consents + writes Consent audit rows), then arm a
+    graceful hangup after the agent's next (goodbye) reply."""
+    lead = get_lead(session)
+    if not lead:
+        return _invalid("no_lead", "No caller record — acknowledge and end the call politely.")
+    from crm.utils.consent import revoke_all
+    from tenants import audit
+
+    revoke_all(lead, source="voice-call", note=(reason or "asked during call")[:500])
+    audit.log("lead.dnc", tenant=getattr(lead, "tenant", None),
+              target_type="lead", target_id=lead.id, via="voice_tool", reason=reason[:200])
+    session.pending_end = {"reason": "hangup"}
+    return _success("dnc_recorded",
+                    "Do-not-contact is recorded — they will not be contacted again. Acknowledge "
+                    "briefly and politely; the call will end after your reply. Do not try to "
+                    "continue the sales conversation.")
+
+
+def _end_call(session, reason="", **_):
+    """Arm a graceful hangup: the relay sends ConversationRelay's `end` message right after
+    the agent's next reply is spoken (voice/relay_server.py), so the goodbye is still heard."""
+    session.pending_end = {"reason": "hangup"}
+    return _success("ending",
+                    "The call will end after your next reply — say a brief, warm goodbye now.")
+
+
+def _transfer_call(session, **_):
+    """Arm a live transfer to the tenant's human number. The actual bridging happens via
+    <Connect action> + <Dial> TwiML after the relay ends the session — see /voice/action.
+    If no number is configured the agent must NOT claim a transfer happened (spec P1.9:
+    'never claims it transferred unless the backend confirms')."""
+    from django.conf import settings as dj_settings
+
+    from voice import tenancy
+
+    tenant = _session_tenant(session)
+    cfg = tenancy.config_for(tenant)
+    number = ((cfg.transfer_number if cfg and cfg.transfer_number else "")
+              or getattr(dj_settings, "TRANSFER_NUMBER_DEFAULT", ""))
+    if not number:
+        return _temporary("no_transfer_number",
+                          "No one is available to transfer to right now — do NOT say you are "
+                          "transferring them. Offer a callback or an appointment instead.")
+    session.pending_end = {"reason": "transfer", "to": number}
+    return _success("transfer_armed",
+                    "Tell the caller you're connecting them to a team member now, briefly — the "
+                    "transfer starts right after your reply.",
+                    to=number)
+
+
+def _schedule_callback(session, date="", time="", **_):
+    """Record a caller-requested callback time on the lead (Lead.callback_datetime already
+    exists for exactly this). Interpreted in the business timezone; validated the same way
+    as any other tool-provided date."""
+    lead = get_lead(session)
+    if not lead:
+        return _invalid("no_lead", "I need the caller's phone number to schedule a callback.")
+    tenant = _session_tenant(session)
+    if date:
+        from crm.services.datetime_resolver import validate_date_string
+
+        ok, reason = validate_date_string(date, tenant=tenant)
+        if not ok:
+            return _invalid("invalid_date",
+                            f"That date doesn't look right ({reason}). Confirm the exact day with "
+                            f"the caller using the dated calendar above.")
+    start = _compose_start_iso({"date": date, "time": time})
+    if not start:
+        return _invalid("missing_datetime", "I need both a date and a time for the callback.")
+
+    tz = scheduling.business_timezone(tenant)
+    when_dt = datetime.fromisoformat(start).replace(tzinfo=ZoneInfo(tz))
+    lead.callback_datetime = when_dt
+    lead.status = "callback"
+    lead.next_action = f"callback requested for {when_dt:%Y-%m-%d %H:%M} {tz}"
+    lead.save(update_fields=["callback_datetime", "status", "next_action", "updated_at"])
+
+    from tenants import audit
+
+    audit.log("lead.callback", tenant=tenant, target_type="lead", target_id=lead.id,
+              via="voice_tool", callback_at=when_dt.isoformat())
+    when = _speak_when(when_dt, tz, lead, session=session)
+    return _success("callback_scheduled",
+                    f"Callback recorded for {when}. Confirm it back in one short sentence.",
+                    callback_at=when_dt.isoformat())
+
+
+def _cancel_appointment(session, reason="", **_):
+    """Cancel the caller's next upcoming booked appointment (frees the slot for others)."""
+    lead = get_lead(session)
+    if not lead:
+        return _invalid("no_lead",
+                        "I couldn't find the caller's record. Ask for the phone number they "
+                        "booked with.")
+    appt = (lead.appointments.filter(status="booked", start_time__gte=djtz.now())
+            .order_by("start_time").first())
+    if not appt:
+        return _invalid("no_upcoming_appointment",
+                        "No upcoming appointment found to cancel. Ask what they'd like to do "
+                        "instead.")
+
+    tz = scheduling.business_timezone(getattr(appt, "tenant", None))
+    when = _speak_when(appt.start_time, tz, lead, session=session)
+    scheduling.cancel_booking(appt)
+    if getattr(session, "appointment_id", None) == appt.id:
+        session.appointment_id = None
+
+    from tenants import audit
+
+    audit.log("appointment.cancel", tenant=getattr(appt, "tenant", None),
+              target_type="appointment", target_id=appt.id, lead_id=lead.id,
+              via="voice_tool", reason=(reason or "")[:200])
+    return _success("cancelled",
+                    f"CANCELLED the appointment that was set for {when}. Confirm the cancellation "
+                    f"in one short sentence, and offer to rebook whenever they're ready.",
+                    appointment_id=appt.id)
+
+
+def _create_human_followup(session, summary="", urgency="normal", **_):
+    """File the salesperson brief as a tenant-scoped Task so a human actually follows up and
+    the caller never has to repeat the conversation (spec P1.9 / feeds P2.3 handoff)."""
+    lead = get_lead(session)
+    if not lead:
+        return _invalid("no_lead", "No caller record to attach the follow-up to.")
+    if not (summary or "").strip():
+        return _invalid("missing_summary",
+                        "Include the brief: who they are, what they need, and what was promised.")
+
+    from crm.models import Task
+
+    tenant = _session_tenant(session)
+    urgency = (urgency or "normal").strip().lower()
+    if urgency not in ("high", "normal", "low"):
+        urgency = "normal"
+    task = Task.objects.create(
+        tenant=tenant,
+        user=getattr(tenant, "owner", None),
+        title=f"[{urgency.upper()}] Follow up: {lead.full_name or lead.phone}",
+        notes=(f"Requested during a voice call.\n\nLead: {lead.full_name or '(no name)'} "
+               f"({lead.phone})\n\n{summary}")[:4000],
+    )
+    lead.next_action = "human follow-up requested"
+    lead.save(update_fields=["next_action", "updated_at"])
+
+    from tenants import audit
+
+    audit.log("lead.human_followup", tenant=tenant, target_type="task", target_id=task.id,
+              lead_id=lead.id, via="voice_tool", urgency=urgency)
+    return _success("followup_created",
+                    "A team member will follow up — tell the caller that plainly (who and roughly "
+                    "when, if you know) and thank them.",
+                    task_id=task.id)
 
 
 _HANDLERS = {
@@ -604,14 +968,36 @@ _HANDLERS = {
     "reschedule_appointment": _reschedule_appointment,
     "send_notification": _send_notification,
     "lookup_info": _lookup_info,
+    "mark_dnc": _mark_dnc,
+    "end_call": _end_call,
+    "transfer_call": _transfer_call,
+    "schedule_callback": _schedule_callback,
+    "cancel_appointment": _cancel_appointment,
+    "create_human_followup": _create_human_followup,
 }
 
 
-def run_tool(session, name: str, args: dict) -> str:
-    """Dispatch a tool call. Returns a short string the LLM uses to phrase its reply."""
+def run_tool(session, name: str, args: dict, tool_call_id: str = "") -> str:
+    """Dispatch a tool call. Returns the structured JSON contract ({status, code,
+    user_message, data}) as a string for the LLM's tool message; internal_details is
+    logged, never sent to the model.
+
+    Idempotent per tool_call_id: a duplicate tool event (model retry, replayed message)
+    replays the exact result already returned for that id instead of re-executing the
+    handler — so a repeated finalize/mark_dnc/send can never double its side effect."""
+    executed = getattr(session, "executed_tool_calls", None)
+    if tool_call_id and executed is not None and tool_call_id in executed:
+        logger.info("tool %s duplicate call_id %s — replaying cached result", name, tool_call_id)
+        return executed[tool_call_id]
+
+    def _remember(payload: str) -> str:
+        if tool_call_id and executed is not None:
+            executed[tool_call_id] = payload
+        return payload
+
     handler = _HANDLERS.get(name)
     if not handler:
-        return f"Unknown tool {name}."
+        return _remember(_invalid("unknown_tool", f"Unknown tool {name}.").to_llm_json())
 
     schema = _ARG_SCHEMAS.get(name)
     validated_args = {}
@@ -620,16 +1006,32 @@ def run_tool(session, name: str, args: dict) -> str:
             validated_args = schema.model_validate(args or {}).model_dump()
         except ValidationError as exc:
             logger.warning("tool %s received malformed arguments (raw=%r): %s", name, args, exc)
-            return "I didn't quite catch that — could you repeat the day and time?"
+            return _remember(_invalid(
+                "malformed_arguments",
+                "I didn't quite catch that — could you repeat the day and time?",
+            ).to_llm_json())
 
+    started = time_mod.monotonic()
     try:
-        return handler(session, **validated_args)
+        result = handler(session, **validated_args)
+        if isinstance(result, str):  # safety net for any not-yet-converted handler
+            result = _success(f"{name}_result", result)
     except scheduling.BookingError as exc:
         logger.info("tool %s booking error: %s", name, exc)
-        return f"That time isn't available ({exc}). Offer another time."
+        result = _conflict(exc.code, f"That time isn't available ({exc}). Offer another time.")
     except (ConnectionError, TimeoutError) as exc:
         logger.warning("tool %s network error: %s", name, exc)
-        return "I'm having trouble reaching our system right now — let me try that again in a moment."
-    except Exception:
+        result = _temporary("network_error",
+                            "I'm having trouble reaching our system right now — let me try that "
+                            "again in a moment.", internal=str(exc))
+    except Exception as exc:
         logger.exception("tool %s failed", name)
-        return "Something went wrong with that step; let me try again."
+        result = _temporary("internal_error",
+                            "Something went wrong with that step; let me try again.",
+                            internal=str(exc))
+
+    latency_ms = int((time_mod.monotonic() - started) * 1000)
+    logger.info("tool %s -> %s/%s in %dms (call_id=%s)%s",
+                name, result.status, result.code, latency_ms, tool_call_id or "-",
+                f" internal: {result.internal_details}" if result.internal_details else "")
+    return _remember(result.to_llm_json())

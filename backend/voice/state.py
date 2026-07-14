@@ -49,6 +49,17 @@ class Session:
     candidate_slots: list = field(default_factory=list)     # ISO datetimes last offered
     slot_hold_id: int | None = None      # active SlotHold awaiting finalize_appointment
 
+    # ── call-control + tool idempotency (Part P1.8/P1.9) ──
+    # Set by end_call/transfer_call/mark_dnc; after the agent's next reply is spoken, the
+    # relay sends ConversationRelay's {"type": "end", "handoffData": ...} and the carrier
+    # hits <Connect action>'s URL, which turns this into <Hangup/> or <Dial> TwiML.
+    # {"reason": "hangup"} or {"reason": "transfer", "to": "+1..."}.
+    pending_end: dict = field(default_factory=dict)
+    # tool_call_id -> serialized result already returned for it. A duplicate tool event
+    # (model retry, replayed webhook) replays the cached result instead of re-executing,
+    # so it can never double-book / double-text / double-DNC.
+    executed_tool_calls: dict = field(default_factory=dict)
+
     def to_json(self) -> str:
         return json.dumps(asdict(self))
 

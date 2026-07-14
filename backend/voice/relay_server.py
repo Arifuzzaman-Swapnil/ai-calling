@@ -132,9 +132,14 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
             f' interruptSensitivity="{cfg.get("INTERRUPT_SENSITIVITY", "high")}"'
         )
 
+    # action: where the carrier goes when the relay ends the session (ConversationRelay's
+    # {"type": "end", "handoffData": ...} message) — /voice/action turns the handoff data
+    # into <Hangup/> (end_call/mark_dnc) or <Dial> (transfer_call) TwiML. Without it the
+    # session just drops; with it, transfer/hangup become real actions the agent can take.
+    action_url = settings.VOICE["PUBLIC_BASE"].rstrip("/") + "/voice/action"
     xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
-        "<Response><Connect>"
+        f'<Response><Connect action="{action_url}">'
         f'<ConversationRelay url="{_wss_url()}" welcomeGreeting="{greeting}"{relay_attrs}>'
         f"{language_el}{params}"
         "</ConversationRelay>"
@@ -186,6 +191,41 @@ async def twiml(request: Request):
 @app.get("/voice/health")
 async def health():
     return {"status": "ok", "wss": _wss_url()}
+
+
+def _handoff_twiml(handoff_raw: str) -> str:
+    """TwiML for <Connect action> after the relay ends a session: <Dial> for an armed
+    transfer, else <Hangup/>. Defaults to <Hangup/> on anything unparseable — a broken
+    handoff payload must never leave the caller in dead air on an open line."""
+    import json as json_mod
+    import re
+
+    try:
+        handoff = json_mod.loads(handoff_raw) if handoff_raw else {}
+    except (ValueError, TypeError):
+        handoff = {}
+    if handoff.get("reason") == "transfer":
+        # Only +/digits may reach the <Dial> body — the number came through JSON on a
+        # carrier round-trip, so sanitize rather than trusting it into markup.
+        to = re.sub(r"[^+0-9]", "", handoff.get("to") or "")
+        if to:
+            return ('<?xml version="1.0" encoding="UTF-8"?>'
+                    f"<Response><Dial>{to}</Dial></Response>")
+    return '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>'
+
+
+@app.api_route("/voice/action", methods=["GET", "POST"])
+async def action(request: Request):
+    """<Connect action> target. The carrier calls this when the ConversationRelay session
+    ends; HandoffData carries what end_call/transfer_call/mark_dnc armed on the session."""
+    handoff_raw = request.query_params.get("HandoffData", "")
+    if not handoff_raw:
+        try:
+            form = await request.form()
+            handoff_raw = form.get("HandoffData", "") or ""
+        except Exception:
+            pass
+    return Response(content=_handoff_twiml(handoff_raw), media_type="text/xml")
 
 
 @app.api_route("/voice/recording-callback", methods=["GET", "POST"])
@@ -307,6 +347,18 @@ async def relay(ws: WebSocket):
                 await ws.send_json(
                     {"type": "text", "token": reply, "last": True, "interruptible": True}
                 )
+                # A tool armed end_call/transfer_call/mark_dnc during this turn: gracefully
+                # end the session AFTER the goodbye above was sent — the carrier then hits
+                # <Connect action> (/voice/action) with this handoff data and gets <Hangup/>
+                # or <Dial> TwiML. Breaking the loop still runs _finalize below.
+                if getattr(session, "pending_end", None):
+                    import json as json_mod
+
+                    await ws.send_json({
+                        "type": "end",
+                        "handoffData": json_mod.dumps(session.pending_end),
+                    })
+                    break
 
             elif mtype == "interrupt":
                 # Caller spoke over the agent: Twilio already muted the TTS. Trim the last

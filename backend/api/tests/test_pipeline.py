@@ -809,7 +809,7 @@ class SchedulingPreferenceToolTests(TestCase):
         self.assertIn(0, session.excluded_weekdays)
 
         result = _check_availability(session)
-        self.assertNotIn("Monday", result)  # the fallback-offer text never names Monday
+        self.assertNotIn("Monday", result.user_message)  # the fallback offer never names Monday
 
     def test_clear_preference_restores_previous_availability(self):
         from voice.tools import _clear_scheduling_preference, _update_scheduling_preferences
@@ -956,7 +956,8 @@ class SlotHoldConfirmationGateTests(TestCase):
         session = _voice_session(self.tenant, self.lead)
         date, time = slot.strftime("%Y-%m-%d"), slot.strftime("%I:%M %p")
         result = _hold_appointment_slot(session, date=date, time=time)
-        self.assertIn("HELD", result)
+        self.assertIn("HELD", result.user_message)
+        self.assertEqual(result.status, "success")
         self.assertIsNotNone(session.slot_hold_id)
         self.assertEqual(Appointment.objects.filter(lead=self.lead).count(), 0)
 
@@ -965,7 +966,8 @@ class SlotHoldConfirmationGateTests(TestCase):
 
         session = _voice_session(self.tenant, self.lead)
         result = _finalize_appointment(session, name="Sam Test", email="sam@example.com")
-        self.assertIn("no held time", result.lower())
+        self.assertIn("no held time", result.user_message.lower())
+        self.assertEqual(result.status, "invalid_request")
 
     def test_hold_then_finalize_tool_flow_books_exactly_once(self):
         from voice.tools import _finalize_appointment, _hold_appointment_slot
@@ -975,7 +977,8 @@ class SlotHoldConfirmationGateTests(TestCase):
         date, time = slot.strftime("%Y-%m-%d"), slot.strftime("%I:%M %p")
         _hold_appointment_slot(session, date=date, time=time)
         result = _finalize_appointment(session, name="Sam Test", email="sam@example.com")
-        self.assertIn("BOOKED", result)
+        self.assertIn("BOOKED", result.user_message)
+        self.assertEqual(result.status, "success")
         self.assertIsNone(session.slot_hold_id)
         self.assertEqual(Appointment.objects.filter(lead=self.lead).count(), 1)
 
@@ -1112,9 +1115,12 @@ class PromptBookingFlowTests(TestCase):
         for stale in ("book_appointment_cal", "appointment_booking", "check_availability_cal"):
             self.assertNotIn(stale, text)
         for name in ("hold_appointment_slot", "finalize_appointment",
-                     "update_scheduling_preferences"):
+                     "update_scheduling_preferences", "mark_dnc", "end_call",
+                     "transfer_call", "schedule_callback", "cancel_appointment",
+                     "create_human_followup"):
             self.assertIn(name, declared)
-            self.assertIn(f"`{name}`", text)
+            # Backtick-prefixed so both `name` and `name(args)` prompt styles match.
+            self.assertIn(f"`{name}", text)
 
     def test_prompt_still_disambiguates_next_weekday(self):
         from voice.agent import _date_context
@@ -1122,3 +1128,234 @@ class PromptBookingFlowTests(TestCase):
         block = _date_context(None, None)
         self.assertIn("next", block.lower())
         self.assertIn("SECOND matching row", block)
+
+
+class StructuredToolContractTests(TestCase):
+    """run_tool returns the {status, code, user_message, data} JSON contract, and a
+    duplicate tool_call_id replays the cached result instead of re-executing the handler
+    (Part P1.8) — a repeated tool event can never double a side effect."""
+
+    def setUp(self):
+        self.tenant = _tenant("contract")
+        self.lead = _lead(self.tenant, 300)
+
+    def test_run_tool_returns_json_contract(self):
+        import json
+
+        from voice.tools import run_tool
+
+        session = _voice_session(self.tenant, self.lead)
+        raw = run_tool(session, "send_notification", {"summary": "recap"}, tool_call_id="tc-1")
+        payload = json.loads(raw)
+        self.assertEqual(payload["status"], "success")
+        self.assertEqual(payload["code"], "noted")
+        self.assertIn("user_message", payload)
+        self.assertIn("data", payload)
+        self.assertNotIn("internal_details", payload)  # logs only, never sent to the model
+
+    def test_unknown_tool_is_structured(self):
+        import json
+
+        from voice.tools import run_tool
+
+        session = _voice_session(self.tenant, self.lead)
+        payload = json.loads(run_tool(session, "not_a_tool", {}, tool_call_id="tc-2"))
+        self.assertEqual(payload["status"], "invalid_request")
+        self.assertEqual(payload["code"], "unknown_tool")
+
+    def test_duplicate_tool_call_id_does_not_reexecute(self):
+        from crm.models import Consent
+        from voice.tools import run_tool
+
+        session = _voice_session(self.tenant, self.lead)
+        run_tool(session, "mark_dnc", {"reason": "asked to stop"}, tool_call_id="dnc-1")
+        first_count = Consent.objects.filter(lead=self.lead).count()
+        self.assertEqual(first_count, 3)  # revoke_all writes one row per channel
+
+        # Same tool_call_id again: replayed from cache — no new Consent rows.
+        replay = run_tool(session, "mark_dnc", {"reason": "asked to stop"}, tool_call_id="dnc-1")
+        self.assertEqual(Consent.objects.filter(lead=self.lead).count(), first_count)
+        self.assertIn("dnc_recorded", replay)
+
+        # A DIFFERENT tool_call_id genuinely re-executes (proves the guard is id-based).
+        run_tool(session, "mark_dnc", {"reason": "again"}, tool_call_id="dnc-2")
+        self.assertEqual(Consent.objects.filter(lead=self.lead).count(), first_count + 3)
+
+    def test_replay_returns_identical_payload(self):
+        from voice.tools import run_tool
+
+        session = _voice_session(self.tenant, self.lead)
+        first = run_tool(session, "lookup_info", {"query": "service area"}, tool_call_id="li-1")
+        second = run_tool(session, "lookup_info", {"query": "totally different"},
+                          tool_call_id="li-1")
+        self.assertEqual(first, second)
+
+
+class OperationalToolTests(TestCase):
+    """The six operational tools (Part P1.9): DNC, end, transfer, callback, cancel,
+    human follow-up — each verifies its real side effect, not just its return text."""
+
+    def setUp(self):
+        self.tenant = _tenant("optools")
+        self.lead = _lead(self.tenant, 301)
+
+    def test_mark_dnc_revokes_everything_and_arms_hangup(self):
+        from crm.models import Consent
+        from voice.tools import _mark_dnc
+
+        self.lead.sms_consent = True
+        self.lead.email_consent = True
+        self.lead.save(update_fields=["sms_consent", "email_consent"])
+
+        session = _voice_session(self.tenant, self.lead)
+        result = _mark_dnc(session, reason="stop calling me")
+        self.assertEqual(result.status, "success")
+
+        self.lead.refresh_from_db()
+        self.assertTrue(self.lead.is_dnc)
+        self.assertFalse(self.lead.voice_consent)
+        self.assertFalse(self.lead.sms_consent)
+        self.assertFalse(self.lead.email_consent)
+        self.assertEqual(Consent.objects.filter(lead=self.lead, action="revoked").count(), 3)
+        self.assertEqual(session.pending_end, {"reason": "hangup"})
+
+    def test_end_call_arms_hangup(self):
+        from voice.tools import _end_call
+
+        session = _voice_session(self.tenant, self.lead)
+        result = _end_call(session, reason="done")
+        self.assertEqual(result.status, "success")
+        self.assertEqual(session.pending_end, {"reason": "hangup"})
+
+    def test_transfer_call_with_configured_number_arms_transfer(self):
+        from tenants.models import TenantConfig
+        from voice.tools import _transfer_call
+
+        cfg, _ = TenantConfig.objects.get_or_create(tenant=self.tenant)
+        cfg.transfer_number = "+12025551234"
+        cfg.save()
+
+        session = _voice_session(self.tenant, self.lead)
+        result = _transfer_call(session)
+        self.assertEqual(result.status, "success")
+        self.assertEqual(session.pending_end, {"reason": "transfer", "to": "+12025551234"})
+
+    def test_transfer_call_without_number_never_claims_transfer(self):
+        from django.test import override_settings
+
+        from voice.tools import _transfer_call
+
+        session = _voice_session(self.tenant, self.lead)
+        with override_settings(TRANSFER_NUMBER_DEFAULT=""):
+            result = _transfer_call(session)
+        self.assertEqual(result.status, "temporary_failure")
+        self.assertEqual(result.code, "no_transfer_number")
+        self.assertIn("do NOT say you are transferring", result.user_message)
+        self.assertEqual(session.pending_end, {})  # nothing armed — no fake transfer
+
+    def test_schedule_callback_sets_lead_fields(self):
+        from datetime import timedelta as td
+
+        from voice.tools import _schedule_callback
+
+        target = timezone.now() + td(days=3)
+        session = _voice_session(self.tenant, self.lead)
+        result = _schedule_callback(session, date=target.strftime("%Y-%m-%d"), time="2:00 PM")
+        self.assertEqual(result.status, "success")
+
+        self.lead.refresh_from_db()
+        self.assertIsNotNone(self.lead.callback_datetime)
+        self.assertEqual(self.lead.status, "callback")
+        self.assertIn("callback", self.lead.next_action)
+
+    def test_schedule_callback_rejects_garbage_and_past_dates(self):
+        from voice.tools import _schedule_callback
+
+        session = _voice_session(self.tenant, self.lead)
+        self.assertEqual(_schedule_callback(session, date="not-a-date", time="2:00 PM").status,
+                         "invalid_request")
+        self.assertEqual(_schedule_callback(session, date="2020-01-01", time="2:00 PM").status,
+                         "invalid_request")
+        self.lead.refresh_from_db()
+        self.assertIsNone(self.lead.callback_datetime)
+
+    def test_cancel_appointment_frees_the_slot(self):
+        from voice.tools import _cancel_appointment
+
+        slot = _next_business_slot()
+        appt = booking.book_for_lead(lead=self.lead, start=slot, event_type=EventType.GENERAL,
+                                     tz="America/New_York")
+        self.assertFalse(scheduling.is_free(EventType.GENERAL, slot, "America/New_York",
+                                            tenant=self.tenant))
+
+        session = _voice_session(self.tenant, self.lead)
+        result = _cancel_appointment(session, reason="changed my mind")
+        self.assertEqual(result.status, "success")
+        appt.refresh_from_db()
+        self.assertEqual(appt.status, "cancelled")
+        # The slot is genuinely bookable again for someone else.
+        self.assertTrue(scheduling.is_free(EventType.GENERAL, slot, "America/New_York",
+                                           tenant=self.tenant))
+
+    def test_cancel_appointment_without_one_is_invalid(self):
+        from voice.tools import _cancel_appointment
+
+        session = _voice_session(self.tenant, self.lead)
+        result = _cancel_appointment(session)
+        self.assertEqual(result.status, "invalid_request")
+        self.assertEqual(result.code, "no_upcoming_appointment")
+
+    def test_create_human_followup_files_the_brief(self):
+        from crm.models import Task
+        from voice.tools import _create_human_followup
+
+        session = _voice_session(self.tenant, self.lead)
+        result = _create_human_followup(
+            session, summary="Wants to negotiate commission; asked twice for a human.",
+            urgency="high")
+        self.assertEqual(result.status, "success")
+
+        task = Task.objects.get(id=result.data["task_id"])
+        self.assertEqual(task.tenant_id, self.tenant.id)
+        self.assertIn("[HIGH]", task.title)
+        self.assertIn("negotiate commission", task.notes)
+        self.assertIn(self.lead.phone, task.notes)
+
+    def test_create_human_followup_requires_summary(self):
+        from voice.tools import _create_human_followup
+
+        session = _voice_session(self.tenant, self.lead)
+        self.assertEqual(_create_human_followup(session, summary="  ").status, "invalid_request")
+
+
+class HandoffTwimlTests(TestCase):
+    """/voice/action turns the relay's handoff data into <Dial> or <Hangup/> TwiML, with a
+    safe <Hangup/> default and a sanitized dial target (Part P1.9)."""
+
+    def test_transfer_handoff_dials_sanitized_number(self):
+        import json
+
+        from voice.relay_server import _handoff_twiml
+
+        xml = _handoff_twiml(json.dumps({"reason": "transfer", "to": "+1 (202) 555-1234"}))
+        self.assertIn("<Dial>+12025551234</Dial>", xml)
+
+    def test_markup_injection_in_number_is_stripped(self):
+        import json
+
+        from voice.relay_server import _handoff_twiml
+
+        xml = _handoff_twiml(json.dumps({"reason": "transfer", "to": "<Redirect/>+1202555"}))
+        self.assertNotIn("<Redirect/>", xml)
+        self.assertIn("<Dial>+1202555</Dial>", xml)
+
+    def test_hangup_and_garbage_default_to_hangup(self):
+        import json
+
+        from voice.relay_server import _handoff_twiml
+
+        self.assertIn("<Hangup/>", _handoff_twiml(json.dumps({"reason": "hangup"})))
+        self.assertIn("<Hangup/>", _handoff_twiml("not json at all"))
+        self.assertIn("<Hangup/>", _handoff_twiml(""))
+        # transfer with an empty/garbage-only number must hang up, never emit an empty Dial
+        self.assertIn("<Hangup/>", _handoff_twiml(json.dumps({"reason": "transfer", "to": "abc"})))
