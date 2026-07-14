@@ -121,6 +121,38 @@ STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / "media"          # KB file uploads (PDF/DOCX) — Part P3
+
+# ─── Call recordings (Part P1.10) ───
+RECORDING_MAX_MB = env("RECORDING_MAX_MB", default=100, cast=int)
+RECORDING_RETENTION_DAYS = env("RECORDING_RETENTION_DAYS", default=90, cast=int)
+# Optional S3-compatible object storage for ALL media (recordings, KB uploads, voice
+# samples). Local disk (MEDIA_ROOT) is the default; set RECORDINGS_S3_BUCKET to switch.
+# Requires `pip install django-storages[s3]` — deliberately NOT in requirements.txt so a
+# default install stays light; the ImproperlyConfigured error below says exactly what to do.
+_RECORDINGS_S3_BUCKET = env("RECORDINGS_S3_BUCKET", default="")
+if _RECORDINGS_S3_BUCKET:
+    try:
+        import storages  # noqa: F401
+    except ImportError:
+        from django.core.exceptions import ImproperlyConfigured
+
+        raise ImproperlyConfigured(
+            "RECORDINGS_S3_BUCKET is set but django-storages is not installed — "
+            "run `pip install django-storages[s3]` (adds boto3)."
+        )
+    STORAGES = {
+        "default": {
+            "BACKEND": "storages.backends.s3.S3Storage",
+            "OPTIONS": {
+                "bucket_name": _RECORDINGS_S3_BUCKET,
+                "region_name": env("RECORDINGS_S3_REGION", default=""),
+                "endpoint_url": env("RECORDINGS_S3_ENDPOINT", default=None),
+                "default_acl": "private",
+                "file_overwrite": False,
+            },
+        },
+        "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Frontend base URL (public SPA) — used to build reschedule/manage links in emails.

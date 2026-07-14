@@ -77,13 +77,22 @@ export default function LeadDetail() {
   const deleteMut = useMutation({
     mutationFn: () => api.deleteLead(Number(id)),
     onSuccess: () => {
-      toast.success("Lead deleted.");
+      toast.success("Lead archived.");
       qc.removeQueries({ queryKey: ["lead", id] });
       qc.invalidateQueries({ queryKey: ["leads"] });
       qc.invalidateQueries({ queryKey: ["metrics"] });
       navigate("/leads");
     },
-    onError: () => toast.error("Could not delete lead."),
+    onError: () => toast.error("Could not archive lead."),
+  });
+
+  const restoreMut = useMutation({
+    mutationFn: () => api.restoreLead(Number(id)),
+    onSuccess: () => {
+      toast.success("Lead restored.");
+      refresh();
+    },
+    onError: () => toast.error("Could not restore lead."),
   });
 
   if (isLoading) return <Spinner />;
@@ -175,31 +184,51 @@ export default function LeadDetail() {
             <Ban className="h-4 w-4" />
             Mark DNC
           </button>
-          <button
-            className="btn-danger"
-            onClick={() => {
-              if (
-                window.confirm(
-                  `Delete ${lead.full_name || lead.phone}? This also removes their calls, appointments, and messages.`,
-                )
-              ) {
-                deleteMut.mutate();
-              }
-            }}
-            disabled={deleteMut.isPending}
-          >
-            {deleteMut.isPending ? (
-              <>
-                <RefreshCw className="h-4 w-4 animate-spin" />
-                Deleting…
-              </>
-            ) : (
-              <>
-                <Trash2 className="h-4 w-4" />
-                Delete
-              </>
-            )}
-          </button>
+          {lead.is_archived ? (
+            <button
+              className="btn-outline"
+              onClick={() => restoreMut.mutate()}
+              disabled={restoreMut.isPending}
+            >
+              {restoreMut.isPending ? (
+                <>
+                  <RefreshCw className="h-4 w-4 animate-spin" />
+                  Restoring…
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="h-4 w-4" />
+                  Restore
+                </>
+              )}
+            </button>
+          ) : (
+            <button
+              className="btn-danger"
+              onClick={() => {
+                if (
+                  window.confirm(
+                    `Archive ${lead.full_name || lead.phone}? They'll leave the active list and all automated workflows, but their history is kept and they can be restored.`,
+                  )
+                ) {
+                  deleteMut.mutate();
+                }
+              }}
+              disabled={deleteMut.isPending}
+            >
+              {deleteMut.isPending ? (
+                <>
+                  <RefreshCw className="h-4 w-4 animate-spin" />
+                  Archiving…
+                </>
+              ) : (
+                <>
+                  <Trash2 className="h-4 w-4" />
+                  Archive
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
 

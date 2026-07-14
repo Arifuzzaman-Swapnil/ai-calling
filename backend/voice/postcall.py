@@ -26,7 +26,7 @@ def save_call(session):
 
     transcript = "\n".join(f"{role}: {text}" for role, text in session.transcript)
     booked = session.appointment_id is not None
-    disposition = Disposition.BOOKED if booked else Disposition.QUALIFIED_MANUAL
+    disposition = _derive_disposition(session, lead, booked)
     tenant = getattr(lead, "tenant", None)
 
     # Reconcile with the dial-time CallLog row instead of creating a duplicate. The provider is
@@ -73,18 +73,38 @@ def save_call(session):
 
         usage.record(tenant, "call_minutes", round(seconds / 60.0, 2), call_log=call_log)
 
-    # Score from disposition (booking already handled inline by the tool).
+    # Score from disposition (booking already handled inline by the tool). Statuses that a
+    # TOOL set mid-call as the caller's explicit choice — dnc (mark_dnc) and callback
+    # (schedule_callback) — are authoritative and must NOT be stomped by the generic
+    # post-call scoring (previously a mid-call "stop calling me" got its status flipped
+    # back to a sales status right here).
     scored = score_lead(disposition=disposition, collected={})
     lead.urgency_score = scored["urgency_score"]
-    if not booked:
+    if not booked and lead.status not in ("dnc", "callback"):
         lead.status = scored["status"]
-    lead.next_action = scored["next_action"]
+    if lead.status not in ("dnc", "callback"):
+        lead.next_action = scored["next_action"]
     lead.disposition = disposition
     lead.next_retry_at = None  # the call connected — cancel any pending no-answer retry
     lead.save(update_fields=["urgency_score", "status", "next_action", "disposition",
                              "next_retry_at", "updated_at"])
-    _post_call_sms(lead, session, summary)
-    logger.info("Voice call saved for lead %s (booked=%s)", lead.id, booked)
+    _post_call_sms(lead, session, summary, disposition)
+    logger.info("Voice call saved for lead %s (disposition=%s)", lead.id, disposition)
+
+
+def _derive_disposition(session, lead, booked: bool) -> str:
+    """The call's real outcome, from end-of-call state (Part P1.12) — previously hardcoded
+    to BOOKED-or-QUALIFIED_MANUAL, which made disposition-based routing impossible and
+    mislabeled DNC/callback/transfer calls as qualified follow-ups."""
+    if booked:
+        return Disposition.BOOKED
+    if lead.is_dnc:
+        return Disposition.DO_NOT_CONTACT
+    if (getattr(session, "pending_end", None) or {}).get("reason") == "transfer":
+        return Disposition.TRANSFERRED
+    if lead.status == "callback" and lead.callback_datetime:
+        return Disposition.CALLBACK
+    return Disposition.QUALIFIED_MANUAL
 
 
 def _short(text: str, limit: int = 240) -> str:
@@ -97,10 +117,15 @@ def _short(text: str, limit: int = 240) -> str:
     return (cut[:dot + 1] if dot > 40 else cut.rstrip() + "…")
 
 
-def _post_call_sms(lead, session, summary: str):
-    """Post-call recap SMS to the lead: AI call summary + meeting time (if booked).
-    Consent/quota/provider fallback (Twilio → Telnyx) handled by send_sms_task.
-    Best-effort — never breaks save_call."""
+def _post_call_sms(lead, session, summary: str, disposition: str):
+    """Post-call SMS routed by the call's actual outcome (Part P1.12) — no more
+    unconditional recap. Consent/quota/quiet-hours/provider fallback handled by
+    send_sms_task. Best-effort — never breaks save_call.
+
+    Routing: BOOKED → recap with meeting time; CALLBACK → callback-time confirmation;
+    QUALIFIED_MANUAL → the existing follow-up template; everything else (DNC, wrong
+    number, spam, transferred, not-ready) → NO message: a wrong number must never get a
+    sales recap, and a DNC request gets silence, not a goodbye text."""
     try:
         if getattr(session, "is_test", False):
             return
@@ -108,6 +133,16 @@ def _post_call_sms(lead, session, summary: str):
             return  # nobody spoke — the no-answer flow covers this
         from crm.models import Appointment, Message
         from crm.tasks import send_sms_task
+
+        if disposition == Disposition.BOOKED:
+            kind = Message.Kind.POST_CALL
+        elif disposition == Disposition.CALLBACK:
+            kind = Message.Kind.CALLBACK_CONFIRM
+        elif disposition == Disposition.QUALIFIED_MANUAL:
+            kind = Message.Kind.FOLLOWUP
+        else:
+            logger.info("No post-call SMS for lead %s (disposition=%s)", lead.id, disposition)
+            return
 
         ctx = {"first_name": lead.first_name, "summary": _short(summary)}
         appt = (Appointment.objects.filter(id=session.appointment_id).first()
@@ -122,7 +157,18 @@ def _post_call_sms(lead, session, summary: str):
             ctx["when"] = local.strftime("%A %b %d, %I:%M %p").replace(" 0", " ")
             ctx["event_type"] = appt.get_event_type_display()
             ctx["meet_link"] = appt.meet_link or ""
-        send_sms_task.delay(lead.id, Message.Kind.POST_CALL, ctx, session.appointment_id)
+        elif kind == Message.Kind.CALLBACK_CONFIRM and lead.callback_datetime:
+            try:
+                from zoneinfo import ZoneInfo
+
+                from crm.services import scheduling
+
+                tz = scheduling.business_timezone(getattr(lead, "tenant", None))
+                local = lead.callback_datetime.astimezone(ZoneInfo(tz))
+            except Exception:
+                local = lead.callback_datetime
+            ctx["when"] = local.strftime("%A %b %d, %I:%M %p").replace(" 0", " ")
+        send_sms_task.delay(lead.id, kind, ctx, session.appointment_id)
     except Exception:
         logger.exception("post-call SMS failed for lead %s", lead.id)
 

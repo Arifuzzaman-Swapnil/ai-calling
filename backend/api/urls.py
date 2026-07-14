@@ -11,6 +11,7 @@ urlpatterns = [
     path("calls/start", views.calls_start, name="calls-start"),
     path("webhooks/retell", views.retell_webhook, name="retell-webhook"),
     path("webhooks/telnyx", views.telnyx_webhook, name="telnyx-webhook"),
+    path("webhooks/sms-status/twilio", views.sms_status_webhook_twilio, name="sms-status-webhook-twilio"),
     path("webhooks/recording/twilio", views.recording_webhook_twilio, name="recording-webhook-twilio"),
     path("webhooks/recording/telnyx", views.recording_webhook_telnyx, name="recording-webhook-telnyx"),
     path("voice/sample-twiml", views.sample_twiml, name="voice-sample-twiml"),
@@ -25,6 +26,8 @@ urlpatterns = [
     # ── Frontend read / action API (Part C-1) ──
     path("leads", views.LeadListView.as_view(), name="leads-list"),
     path("leads/<int:pk>", views.LeadDetailView.as_view(), name="lead-detail"),
+    path("leads/<int:pk>/restore", views.lead_restore, name="lead-restore"),
+    path("leads/<int:pk>/purge", views.lead_purge, name="lead-purge"),
     path("leads/<int:pk>/call", views.lead_call, name="lead-call"),
     path("leads/<int:pk>/dnc", views.lead_dnc, name="lead-dnc"),
     path("leads/<int:pk>/script", views.lead_script, name="lead-script"),

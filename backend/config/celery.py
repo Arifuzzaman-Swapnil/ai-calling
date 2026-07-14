@@ -21,4 +21,8 @@ app.conf.beat_schedule = {
         "task": "crm.tasks.sync_sheets_task",
         "schedule": 300.0,
     },
+    "purge-expired-recordings": {
+        "task": "voice.recording.purge_expired_recordings_task",
+        "schedule": 24 * 3600.0,
+    },
 }

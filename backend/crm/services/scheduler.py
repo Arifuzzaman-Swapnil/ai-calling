@@ -141,7 +141,8 @@ def _run_due_retries(now):
     from crm.models import Lead
     from crm.services.retell import trigger_outbound_call
 
-    due = Lead.objects.filter(next_retry_at__lte=now, is_dnc=False, voice_consent=True)
+    due = Lead.objects.filter(next_retry_at__lte=now, is_dnc=False, voice_consent=True,
+                              is_archived=False)
     dialed = 0
     for lead in due[:10]:  # safety cap per tick
         lead.next_retry_at = None

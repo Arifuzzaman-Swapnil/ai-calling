@@ -347,7 +347,10 @@ export const api = {
   markDnc: (id: number, reason = "") =>
     http.post(`/leads/${id}/dnc`, { reason }).then((r) => r.data),
 
+  // DELETE archives (soft delete, restorable); permanent purge is a separate backend
+  // endpoint requiring typed confirmation and is deliberately not exposed in the UI yet.
   deleteLead: (id: number) => http.delete(`/leads/${id}`).then((r) => r.data),
+  restoreLead: (id: number) => http.post(`/leads/${id}/restore`, {}).then((r) => r.data),
 
   // ── pre-call AI Q&A script ──
   getLeadScript: (id: number) =>

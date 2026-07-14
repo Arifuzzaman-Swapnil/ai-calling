@@ -11,22 +11,39 @@ def can_call(lead) -> tuple[bool, str]:
     """Gate an outbound voice call. Returns (allowed, reason)."""
     if lead.is_dnc:
         return False, "lead marked do-not-contact"
+    if getattr(lead, "is_archived", False):
+        return False, "lead is archived"
     if not lead.voice_consent:
         return False, "no voice consent on record"
+    # Standalone suppression list (Part P1.11): survives lead purge/re-import, so a
+    # purged DNC number can never be dialed again no matter how it re-enters the CRM.
+    from crm.models import SuppressedNumber
+
+    if SuppressedNumber.is_suppressed(lead.phone, tenant=getattr(lead, "tenant", None)):
+        return False, "number is on the suppression list"
     allowed, reason = is_within_calling_window(lead)
     if not allowed:
         return False, reason
     return True, "ok"
 
 
-def can_sms(lead) -> tuple[bool, str]:
-    """Gate an SMS send. Returns (allowed, reason)."""
+def can_sms(lead, respect_quiet_hours: bool = False) -> tuple[bool, str]:
+    """Gate an SMS send. Returns (allowed, reason).
+
+    `respect_quiet_hours` applies the same lead-local-timezone window as voice calls
+    (Part P1.12) — for marketing-adjacent kinds (recaps, follow-ups), not for
+    appointment confirmations/reminders: a 30-minute reminder before an appointment the
+    caller chose must not be silenced by the window."""
     if lead.is_dnc:
         return False, "lead marked do-not-contact"
     if not lead.sms_consent:
         return False, "no SMS consent on record"
     if not lead.phone:
         return False, "no phone number"
+    if respect_quiet_hours:
+        allowed, reason = is_within_calling_window(lead)
+        if not allowed:
+            return False, f"quiet hours: {reason}"
     return True, "ok"
 
 

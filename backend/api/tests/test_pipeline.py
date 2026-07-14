@@ -1359,3 +1359,322 @@ class HandoffTwimlTests(TestCase):
         self.assertIn("<Hangup/>", _handoff_twiml(""))
         # transfer with an empty/garbage-only number must hang up, never emit an empty Dial
         self.assertIn("<Hangup/>", _handoff_twiml(json.dumps({"reason": "transfer", "to": "abc"})))
+
+
+import tempfile as _tempfile  # noqa: E402
+
+from django.test import override_settings  # noqa: E402
+
+_TEST_MEDIA_ROOT = _tempfile.mkdtemp(prefix="test-media-")
+
+
+@override_settings(MEDIA_ROOT=_TEST_MEDIA_ROOT)
+class RecordingHardeningTests(TestCase):
+    """store_recording validation/dedup/checksum, the retention purge, and Range-request
+    playback (Part P1.10)."""
+
+    def setUp(self):
+        from crm.models import CallLog
+
+        self.tenant = _tenant("rec")
+        self.lead = _lead(self.tenant, 400)
+        self.call = CallLog.objects.create(tenant=self.tenant, lead=self.lead,
+                                           call_type="qualify", status="ended")
+
+    def _mock_response(self, content=b"audio-bytes", ctype="audio/mpeg"):
+        from unittest.mock import MagicMock
+
+        resp = MagicMock()
+        resp.content = content
+        resp.headers = {"Content-Type": ctype}
+        resp.raise_for_status = MagicMock()
+        return resp
+
+    def test_store_success_records_checksum(self):
+        import hashlib
+        from unittest.mock import patch
+
+        from voice.recording import store_recording
+
+        body = b"fake mp3 bytes"
+        with patch("voice.recording.requests.get", return_value=self._mock_response(body)):
+            ok = store_recording(self.call, "https://example.com/rec.mp3")
+        self.assertTrue(ok)
+        self.call.refresh_from_db()
+        self.assertEqual(self.call.recording_status, "ready")
+        self.assertEqual(self.call.recording_sha256, hashlib.sha256(body).hexdigest())
+        self.assertTrue(self.call.recording_file)
+
+    def test_duplicate_webhook_produces_one_file(self):
+        from unittest.mock import patch
+
+        from voice.recording import store_recording
+
+        with patch("voice.recording.requests.get", return_value=self._mock_response(b"first")):
+            store_recording(self.call, "https://example.com/rec.mp3")
+        self.call.refresh_from_db()
+        first_name = self.call.recording_file.name
+
+        # Second (duplicate) webhook: must not download at all, let alone overwrite.
+        with patch("voice.recording.requests.get",
+                   side_effect=AssertionError("must not re-download")) as get:
+            ok = store_recording(self.call, "https://example.com/rec.mp3")
+        self.assertTrue(ok)
+        self.assertFalse(get.called)
+        self.call.refresh_from_db()
+        self.assertEqual(self.call.recording_file.name, first_name)
+
+    def test_wrong_content_type_rejected(self):
+        from unittest.mock import patch
+
+        from voice.recording import store_recording
+
+        with patch("voice.recording.requests.get",
+                   return_value=self._mock_response(b"<html>error</html>", ctype="text/html")):
+            ok = store_recording(self.call, "https://example.com/rec.mp3")
+        self.assertFalse(ok)
+        self.call.refresh_from_db()
+        self.assertEqual(self.call.recording_status, "failed")
+        self.assertFalse(self.call.recording_file)
+
+    @override_settings(RECORDING_MAX_MB=1)
+    def test_oversized_recording_rejected(self):
+        from unittest.mock import patch
+
+        from voice.recording import store_recording
+
+        with patch("voice.recording.requests.get",
+                   return_value=self._mock_response(b"x" * (2 * 1024 * 1024))):
+            ok = store_recording(self.call, "https://example.com/rec.mp3")
+        self.assertFalse(ok)
+        self.call.refresh_from_db()
+        self.assertEqual(self.call.recording_status, "failed")
+
+    def test_retention_purges_old_recordings_only(self):
+        from datetime import timedelta as td
+        from unittest.mock import patch
+
+        from crm.models import CallLog
+        from voice.recording import purge_expired_recordings, store_recording
+
+        with patch("voice.recording.requests.get", return_value=self._mock_response(b"old")):
+            store_recording(self.call, "https://example.com/old.mp3")
+        CallLog.objects.filter(id=self.call.id).update(
+            created_at=timezone.now() - td(days=120))
+
+        fresh = CallLog.objects.create(tenant=self.tenant, lead=self.lead,
+                                       call_type="qualify", status="ended")
+        with patch("voice.recording.requests.get", return_value=self._mock_response(b"new")):
+            store_recording(fresh, "https://example.com/new.mp3")
+
+        purged = purge_expired_recordings(retention_days=90)
+        self.assertEqual(purged, 1)
+        self.call.refresh_from_db(); fresh.refresh_from_db()
+        self.assertEqual(self.call.recording_status, "expired")
+        self.assertFalse(self.call.recording_file)
+        self.assertEqual(fresh.recording_status, "ready")
+        self.assertTrue(fresh.recording_file)
+
+    def test_range_request_returns_partial_content(self):
+        from unittest.mock import patch
+
+        from django.contrib.auth.models import User
+        from rest_framework.test import APIClient
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        from tenants.models import TenantMembership
+        from voice.recording import store_recording
+
+        with patch("voice.recording.requests.get",
+                   return_value=self._mock_response(b"0123456789")):
+            store_recording(self.call, "https://example.com/rec.mp3")
+
+        user = User.objects.create_user(username="rec@test.com", password="x")
+        TenantMembership.objects.create(tenant=self.tenant, user=user,
+                                        role=TenantMembership.Role.OWNER)
+        client = APIClient()
+        client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {RefreshToken.for_user(user).access_token}")
+
+        resp = client.get(f"/api/calls/{self.call.id}/recording", HTTP_RANGE="bytes=2-5")
+        self.assertEqual(resp.status_code, 206)
+        self.assertEqual(resp.content, b"2345")
+        self.assertEqual(resp["Content-Range"], "bytes 2-5/10")
+
+        # Unsatisfiable range → 416; no Range header → full 200 with Accept-Ranges.
+        resp = client.get(f"/api/calls/{self.call.id}/recording", HTTP_RANGE="bytes=99-")
+        self.assertEqual(resp.status_code, 416)
+        resp = client.get(f"/api/calls/{self.call.id}/recording")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp["Accept-Ranges"], "bytes")
+
+
+class DispositionRoutingTests(TestCase):
+    """save_call derives the call's real outcome and routes (or suppresses) the post-call
+    SMS accordingly (Part P1.12) — including the DNC status-stomp fix."""
+
+    def setUp(self):
+        self.tenant = _tenant("route")
+        self.lead = _lead(self.tenant, 401)
+        self.lead.first_name = "Sam"
+        self.lead.sms_consent = True
+        self.lead.save(update_fields=["first_name", "sms_consent"])
+
+    def _run_save_call(self, session):
+        from unittest.mock import patch
+
+        from voice.postcall import save_call
+
+        with patch("voice.postcall._ai_summary", return_value="summary"), \
+             patch("crm.tasks.send_sms") as sms:
+            save_call(session)
+        return sms
+
+    def test_dnc_mid_call_gets_no_sms_and_keeps_dnc_status(self):
+        from crm.models import Disposition
+        from crm.utils.consent import revoke_all
+
+        session = _voice_session(self.tenant, self.lead, is_test=False,
+                                 transcript=[("user", "stop calling me")])
+        revoke_all(self.lead, source="voice-call")  # what mark_dnc does mid-call
+        sms = self._run_save_call(session)
+
+        self.assertFalse(sms.called)
+        self.lead.refresh_from_db()
+        self.assertEqual(self.lead.status, "dnc")  # no longer stomped by scoring
+        self.assertEqual(self.lead.disposition, Disposition.DO_NOT_CONTACT)
+
+    def test_callback_gets_callback_confirm_sms(self):
+        from datetime import timedelta as td
+        from unittest.mock import patch
+
+        from crm.models import Disposition, Message
+        from voice.postcall import save_call
+
+        self.lead.status = "callback"
+        self.lead.callback_datetime = timezone.now() + td(days=2)
+        self.lead.save(update_fields=["status", "callback_datetime"])
+        session = _voice_session(self.tenant, self.lead, is_test=False,
+                                 transcript=[("user", "call me back thursday")])
+        with patch("voice.postcall._ai_summary", return_value="wants callback"), \
+             patch("crm.tasks.send_sms") as sms:
+            save_call(session)
+
+        self.assertTrue(sms.called)
+        self.assertEqual(sms.call_args.kwargs["kind"], Message.Kind.CALLBACK_CONFIRM)
+        self.assertIn("call you back on", sms.call_args.kwargs["body"])
+        self.lead.refresh_from_db()
+        self.assertEqual(self.lead.status, "callback")  # preserved, not re-scored
+        self.assertEqual(self.lead.disposition, Disposition.CALLBACK)
+
+    def test_transfer_gets_no_sms(self):
+        from crm.models import Disposition
+
+        session = _voice_session(self.tenant, self.lead, is_test=False,
+                                 transcript=[("user", "let me talk to a person")],
+                                 pending_end={"reason": "transfer", "to": "+12025551234"})
+        sms = self._run_save_call(session)
+        self.assertFalse(sms.called)
+        self.lead.refresh_from_db()
+        self.assertEqual(self.lead.disposition, Disposition.TRANSFERRED)
+
+    def test_qualified_gets_followup_not_recap(self):
+        from crm.models import Message
+
+        session = _voice_session(self.tenant, self.lead, is_test=False,
+                                 transcript=[("user", "tell me more")])
+        sms = self._run_save_call(session)
+        self.assertTrue(sms.called)
+        self.assertEqual(sms.call_args.kwargs["kind"], Message.Kind.FOLLOWUP)
+
+
+class SmsQuietHoursAndIdempotencyTests(TestCase):
+    """Quiet hours gate marketing-adjacent kinds but never appointment reminders; a
+    duplicate send of the same logical message inside the dedup window sends nothing
+    (Part P1.12)."""
+
+    def setUp(self):
+        self.tenant = _tenant("quiet")
+        self.lead = _lead(self.tenant, 402)
+        self.lead.sms_consent = True
+        self.lead.save(update_fields=["sms_consent"])
+
+    def test_quiet_hours_blocks_recap_but_not_reminder(self):
+        from unittest.mock import patch
+
+        from crm.models import Message
+        from crm.tasks import send_sms_task
+
+        with patch("crm.utils.consent.is_within_calling_window",
+                   return_value=(False, "outside allowed hours")):
+            with patch("crm.tasks.send_sms") as sms:
+                send_sms_task(self.lead.id, Message.Kind.POST_CALL, {"first_name": "S"})
+            self.assertFalse(sms.called)  # recap silenced during quiet hours
+
+            with patch("crm.tasks.send_sms") as sms:
+                send_sms_task(self.lead.id, Message.Kind.REMINDER_30M,
+                              {"first_name": "S", "when": "2:00 PM"})
+            self.assertTrue(sms.called)  # reminder goes out regardless
+
+    def test_duplicate_send_deduped_within_window(self):
+        from unittest.mock import patch
+
+        from crm.models import Message
+        from crm.tasks import send_sms_task
+
+        Message.objects.create(tenant=self.tenant, lead=self.lead,
+                               channel=Message.Channel.SMS, kind=Message.Kind.POST_CALL,
+                               destination=self.lead.phone, body="x", status="sent")
+        with patch("crm.tasks.send_sms") as sms:
+            send_sms_task(self.lead.id, Message.Kind.POST_CALL, {"first_name": "S"})
+        self.assertFalse(sms.called)
+
+    def test_failed_message_does_not_block_retry(self):
+        from unittest.mock import patch
+
+        from crm.models import Message
+        from crm.tasks import send_sms_task
+
+        Message.objects.create(tenant=self.tenant, lead=self.lead,
+                               channel=Message.Channel.SMS, kind=Message.Kind.POST_CALL,
+                               destination=self.lead.phone, body="x", status="failed")
+        with patch("crm.tasks.send_sms") as sms:
+            send_sms_task(self.lead.id, Message.Kind.POST_CALL, {"first_name": "S"})
+        self.assertTrue(sms.called)  # a failed attempt must not suppress the retry
+
+
+class SmsStatusWebhookTests(TestCase):
+    """Twilio's delivery callback flips Message.status to the carrier's final word."""
+
+    def setUp(self):
+        from crm.models import Message
+
+        self.tenant = _tenant("smsstat")
+        self.lead = _lead(self.tenant, 403)
+        self.msg = Message.objects.create(
+            tenant=self.tenant, lead=self.lead, channel=Message.Channel.SMS,
+            kind=Message.Kind.POST_CALL, destination=self.lead.phone,
+            body="x", status="sent", provider_sid="SM123")
+
+    def test_delivered_status_recorded(self):
+        from unittest.mock import patch
+
+        from rest_framework.test import APIClient
+
+        with patch("api.views.verify_twilio_webhook", return_value=True):
+            resp = APIClient().post("/api/webhooks/sms-status/twilio",
+                                    {"MessageSid": "SM123", "MessageStatus": "delivered"})
+        self.assertEqual(resp.status_code, 200)
+        self.msg.refresh_from_db()
+        self.assertEqual(self.msg.status, "delivered")
+
+    def test_unknown_status_string_ignored(self):
+        from unittest.mock import patch
+
+        from rest_framework.test import APIClient
+
+        with patch("api.views.verify_twilio_webhook", return_value=True):
+            APIClient().post("/api/webhooks/sms-status/twilio",
+                             {"MessageSid": "SM123", "MessageStatus": "weird_thing"})
+        self.msg.refresh_from_db()
+        self.assertEqual(self.msg.status, "sent")

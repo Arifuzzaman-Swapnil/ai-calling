@@ -226,20 +226,86 @@ def fetch_for_session_task(self, call_sid: str, lead_id=None):
     fetch_for_session(call_sid, lead_id=lead_id)
 
 
+@shared_task
+def purge_expired_recordings_task():
+    """Beat-scheduled daily (config/celery.py): enforce the recording retention window."""
+    return purge_expired_recordings()
+
+
 def store_recording(call_log, download_url: str, auth=None, headers=None) -> bool:
-    """Download a finished recording and attach it to `call_log`. Returns True on success.
-    Never raises — webhook handlers must still 200 so the carrier doesn't retry forever."""
+    """Download a finished recording, validate it, and attach it to `call_log`. Returns
+    True on success. Never raises — webhook handlers must still 200 so the carrier
+    doesn't retry forever.
+
+    Hardening (Part P1.10):
+    - Idempotent: a duplicate carrier webhook (redelivery, both the callback AND the
+      post-hangup poll racing) hits the recording_file guard and produces ONE file.
+    - Size-capped (RECORDING_MAX_MB) and content-type-sanity-checked (audio/* or
+      octet-stream) so a wrong/hostile URL can't fill the disk or store an HTML error
+      page as a "recording".
+    - A sha256 of the stored bytes goes on CallLog.recording_sha256 for later integrity
+      checks (e.g. after a storage migration)."""
+    import hashlib
+
+    from django.conf import settings as dj_settings
     from django.core.files.base import ContentFile
 
+    if call_log.recording_file:
+        logger.info("CallLog %s already has a recording — skipping duplicate store", call_log.pk)
+        return True
+
+    max_bytes = int(getattr(dj_settings, "RECORDING_MAX_MB", 100)) * 1024 * 1024
     try:
         resp = requests.get(download_url, auth=auth, headers=headers, timeout=30)
         resp.raise_for_status()
+
+        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype and not (ctype.startswith("audio/") or ctype == "application/octet-stream"):
+            raise ValueError(f"unexpected content-type {ctype!r} for a recording")
+        if len(resp.content) > max_bytes:
+            raise ValueError(f"recording too large ({len(resp.content)} bytes > {max_bytes})")
+        if not resp.content:
+            raise ValueError("empty recording body")
+
+        call_log.recording_sha256 = hashlib.sha256(resp.content).hexdigest()
         call_log.recording_file.save(f"{call_log.pk}.mp3", ContentFile(resp.content), save=False)
         call_log.recording_status = "ready"
-        call_log.save(update_fields=["recording_file", "recording_status"])
+        call_log.save(update_fields=["recording_file", "recording_status", "recording_sha256"])
         return True
     except Exception:
         logger.exception("Recording download failed for CallLog %s", call_log.pk)
         call_log.recording_status = "failed"
         call_log.save(update_fields=["recording_status"])
         return False
+
+
+def purge_expired_recordings(retention_days: int | None = None) -> int:
+    """Delete recording files older than the retention window (Part P1.10). The CallLog
+    row itself (transcript, summary, metadata) is kept — only the audio is removed, with
+    recording_status flipped to "expired" so the UI explains why playback is gone.
+    Returns the number of recordings purged."""
+    from datetime import timedelta
+
+    from django.conf import settings as dj_settings
+    from django.utils import timezone as djtz
+
+    from crm.models import CallLog
+
+    days = retention_days if retention_days is not None else int(
+        getattr(dj_settings, "RECORDING_RETENTION_DAYS", 90))
+    cutoff = djtz.now() - timedelta(days=days)
+    purged = 0
+    qs = (CallLog.objects.filter(recording_status="ready", created_at__lt=cutoff)
+          .exclude(recording_file=""))
+    for call_log in qs.iterator():
+        try:
+            call_log.recording_file.delete(save=False)
+            call_log.recording_file = ""
+            call_log.recording_status = "expired"
+            call_log.save(update_fields=["recording_file", "recording_status"])
+            purged += 1
+        except Exception:
+            logger.exception("Failed to purge recording for CallLog %s", call_log.pk)
+    if purged:
+        logger.info("Purged %d expired recording(s) (retention %sd)", purged, days)
+    return purged

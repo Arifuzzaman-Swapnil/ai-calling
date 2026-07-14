@@ -21,6 +21,7 @@ export interface LeadListItem {
   sms_consent: boolean;
   target_locations: string;
   call_attempts: number;
+  is_archived: boolean;
   created_at: string;
 }
 

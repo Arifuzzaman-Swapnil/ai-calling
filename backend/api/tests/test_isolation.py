@@ -294,7 +294,9 @@ class TenantSchedulingIsolationTests(TestCase):
 
 
 class TenantLeadDeleteTests(TestCase):
-    """DELETE /api/leads/<id> removes only the tenant's own lead, cascading children."""
+    """DELETE /api/leads/<id> ARCHIVES only the tenant's own lead (Part P1.11): the lead
+    leaves the active list and workflows but its Consent/DNC/audit history is preserved
+    and it can be restored. Permanent removal is the separate typed-confirmation purge."""
 
     def setUp(self):
         self.tenant_a, self.user_a = _make_tenant("del_a")
@@ -303,24 +305,59 @@ class TenantLeadDeleteTests(TestCase):
         self.lead_b = _make_lead(self.tenant_b, 501)
         self.client_a = _auth_client(self.user_a)
 
-    def test_delete_own_lead_cascades(self):
+    def test_delete_archives_and_preserves_history(self):
+        from crm.models import Consent
+
         CallLog.objects.create(
             tenant=self.tenant_a, lead=self.lead_a, call_type="qualify", status="ended"
         )
+        Consent.objects.create(lead=self.lead_a, channel="voice", action="granted",
+                               source="test")
         resp = self.client_a.delete(f"/api/leads/{self.lead_a.id}")
         self.assertEqual(resp.status_code, 204)
-        self.assertFalse(Lead.objects.filter(id=self.lead_a.id).exists())
-        self.assertFalse(CallLog.objects.filter(lead_id=self.lead_a.id).exists())
+        self.lead_a.refresh_from_db()
+        self.assertTrue(self.lead_a.is_archived)
+        self.assertIsNotNone(self.lead_a.archived_at)
+        # Nothing cascaded — the whole point of archive-over-delete.
+        self.assertTrue(CallLog.objects.filter(lead_id=self.lead_a.id).exists())
+        self.assertTrue(Consent.objects.filter(lead_id=self.lead_a.id).exists())
+
+    def test_archived_lead_hidden_from_list_and_uncallable(self):
+        from crm.utils.consent import can_call
+
+        self.client_a.delete(f"/api/leads/{self.lead_a.id}")
+        resp = self.client_a.get("/api/leads")
+        ids = [row["id"] for row in resp.data["results"]]
+        self.assertNotIn(self.lead_a.id, ids)
+        # Visible with the explicit archived filter.
+        resp = self.client_a.get("/api/leads?archived=1")
+        ids = [row["id"] for row in resp.data["results"]]
+        self.assertIn(self.lead_a.id, ids)
+        # And the dial gate refuses it.
+        self.lead_a.refresh_from_db()
+        allowed, reason = can_call(self.lead_a)
+        self.assertFalse(allowed)
+        self.assertIn("archived", reason)
+
+    def test_restore_brings_lead_back(self):
+        self.client_a.delete(f"/api/leads/{self.lead_a.id}")
+        resp = self.client_a.post(f"/api/leads/{self.lead_a.id}/restore")
+        self.assertEqual(resp.status_code, 200)
+        self.lead_a.refresh_from_db()
+        self.assertFalse(self.lead_a.is_archived)
+        self.assertIsNone(self.lead_a.archived_at)
 
     def test_delete_cross_tenant_returns_404(self):
         resp = self.client_a.delete(f"/api/leads/{self.lead_b.id}")
         self.assertEqual(resp.status_code, 404)
-        self.assertTrue(Lead.objects.filter(id=self.lead_b.id).exists())
+        self.lead_b.refresh_from_db()
+        self.assertFalse(self.lead_b.is_archived)
 
     def test_delete_unauthenticated_rejected(self):
         resp = APIClient().delete(f"/api/leads/{self.lead_a.id}")
         self.assertIn(resp.status_code, (401, 403))
-        self.assertTrue(Lead.objects.filter(id=self.lead_a.id).exists())
+        self.lead_a.refresh_from_db()
+        self.assertFalse(self.lead_a.is_archived)
 
     def test_delete_writes_audit_log(self):
         from tenants.models import AuditLog
@@ -329,9 +366,76 @@ class TenantLeadDeleteTests(TestCase):
         self.assertEqual(resp.status_code, 204)
         self.assertTrue(
             AuditLog.objects.filter(
-                action="lead.delete", target_type="lead", target_id=str(self.lead_a.id)
+                action="lead.archive", target_type="lead", target_id=str(self.lead_a.id)
             ).exists()
         )
+
+
+class LeadPurgeSuppressionTests(TestCase):
+    """Permanent purge (Part P1.11): typed confirmation required; a DNC lead's number is
+    written to SuppressedNumber BEFORE the hard delete, and a re-imported suppressed
+    number is born DNC and unroutable — the full archive→purge→re-import demo scenario."""
+
+    def setUp(self):
+        self.tenant, self.user = _make_tenant("purge_a")
+        self.lead = _make_lead(self.tenant, 510)
+        # _make_lead's "555" area code fails phonenumbers validation at the public intake
+        # endpoint — use a normalizable number so the re-import leg of the test works.
+        self.lead.phone = "+12025550510"
+        self.lead.phone_hash = ""  # force re-hash for the new number on save
+        self.lead.save()
+        self.client = _auth_client(self.user)
+
+    def test_purge_requires_typed_confirmation(self):
+        resp = self.client.post(f"/api/leads/{self.lead.id}/purge", {"confirm": "wrong"},
+                                format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data["code"], "confirmation_required")
+        self.assertTrue(Lead.objects.filter(id=self.lead.id).exists())
+
+    def test_purge_dnc_lead_writes_suppression_and_reimport_is_born_dnc(self):
+        from unittest.mock import patch
+
+        from crm.models import SuppressedNumber
+        from crm.utils.consent import revoke_all
+
+        phone = self.lead.phone
+        revoke_all(self.lead, source="test")  # make it a real DNC lead first
+
+        resp = self.client.post(f"/api/leads/{self.lead.id}/purge", {"confirm": phone},
+                                format="json")
+        self.assertEqual(resp.status_code, 204)
+        self.assertFalse(Lead.objects.filter(id=self.lead.id).exists())
+        self.assertTrue(SuppressedNumber.is_suppressed(phone, tenant=self.tenant))
+
+        # Re-import the same number through public intake with full consent claimed —
+        # it must be created DNC with every consent stripped and the call refused.
+        with patch("api.views.trigger_outbound_call") as dial:
+            resp = APIClient().post(
+                "/api/leads/intake",
+                {"tenant": self.tenant.slug, "phone": phone, "first_name": "Back",
+                 "voice_consent": True, "sms_consent": True, "call_now": True},
+                format="json")
+        self.assertEqual(resp.status_code, 201)
+        self.assertFalse(dial.called)  # never dialed
+        reborn = Lead.objects.get(phone=phone, tenant=self.tenant)
+        self.assertTrue(reborn.is_dnc)
+        self.assertFalse(reborn.voice_consent)
+        self.assertFalse(reborn.sms_consent)
+
+        from crm.utils.consent import can_call
+
+        allowed, reason = can_call(reborn)
+        self.assertFalse(allowed)
+
+    def test_purge_non_dnc_lead_does_not_suppress(self):
+        from crm.models import SuppressedNumber
+
+        phone = self.lead.phone
+        resp = self.client.post(f"/api/leads/{self.lead.id}/purge", {"confirm": phone},
+                                format="json")
+        self.assertEqual(resp.status_code, 204)
+        self.assertFalse(SuppressedNumber.is_suppressed(phone, tenant=self.tenant))
 
 
 class TenantCallLogIsolationTests(TestCase):

@@ -17,16 +17,46 @@ from templates_sms.messages import render
 logger = logging.getLogger(__name__)
 
 
+# Marketing-adjacent kinds respect the lead-local quiet-hours window; appointment
+# confirmations/reminders don't (the caller chose the appointment — a reminder 30 minutes
+# before it must not be silenced because it falls outside the calling window).
+_QUIET_HOURS_KINDS = frozenset({
+    Message.Kind.POST_CALL, Message.Kind.FOLLOWUP, Message.Kind.NO_ANSWER,
+    Message.Kind.CALLBACK_CONFIRM,
+})
+
+# A duplicate dispatch of the same logical message inside this window sends nothing —
+# covers a double-fired save_call / redelivered task without a broker-level dedup story.
+_SMS_DEDUP_WINDOW_MINUTES = 10
+
+
 @shared_task
 def send_sms_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | None = None):
-    """Consent-gated, quota-gated SMS send used by all messaging flows."""
+    """Consent-gated, quota-gated, quiet-hours-aware, idempotent SMS send used by all
+    messaging flows."""
+    from datetime import timedelta
+
+    from django.utils import timezone as djtz
+
     lead = Lead.objects.filter(id=lead_id).first()
     if not lead:
         return
-    allowed, reason = can_sms(lead)
+    allowed, reason = can_sms(lead, respect_quiet_hours=(kind in _QUIET_HOURS_KINDS))
     if not allowed:
         logger.info("SMS skipped for lead %s: %s", lead_id, reason)
         return
+
+    # Idempotency (Part P1.12): same (lead, kind, appointment) recently sent → no-op.
+    recent = Message.objects.filter(
+        lead=lead, kind=kind, appointment_id=appointment_id,
+        channel=Message.Channel.SMS,
+        created_at__gte=djtz.now() - timedelta(minutes=_SMS_DEDUP_WINDOW_MINUTES),
+    ).exclude(status="failed")
+    if recent.exists():
+        logger.info("SMS deduped for lead %s (kind=%s, appointment=%s)",
+                    lead_id, kind, appointment_id)
+        return
+
     from tenants import usage
 
     tenant = getattr(lead, "tenant", None)

@@ -58,6 +58,16 @@ def _post_call(ctx):
     return " ".join(parts)
 
 
+def _callback_confirm(ctx):
+    parts = [f"Hi {ctx['first_name']}, thanks for speaking with {_BRAND}."]
+    if ctx["when"]:
+        parts.append(f"We'll call you back on {ctx['when']} as requested.")
+    else:
+        parts.append("We'll call you back as requested.")
+    parts.append(_SIGNOFF)
+    return " ".join(parts)
+
+
 _RENDERERS = {
     Message.Kind.CONFIRMATION: _confirmation,
     Message.Kind.FOLLOWUP: _call_followup,
@@ -66,6 +76,7 @@ _RENDERERS = {
     Message.Kind.REMINDER_30M: _reminder_30m,
     Message.Kind.NO_ANSWER: _no_answer,
     Message.Kind.POST_CALL: _post_call,
+    Message.Kind.CALLBACK_CONFIRM: _callback_confirm,
 }
 
 

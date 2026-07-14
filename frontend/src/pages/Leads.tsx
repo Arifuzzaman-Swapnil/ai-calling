@@ -54,11 +54,11 @@ export default function Leads() {
   const deleteMut = useMutation({
     mutationFn: (id: number) => api.deleteLead(id),
     onSuccess: () => {
-      toast.success("Lead deleted.");
+      toast.success("Lead archived.");
       qc.invalidateQueries({ queryKey: ["leads"] });
       qc.invalidateQueries({ queryKey: ["metrics"] });
     },
-    onError: () => toast.error("Could not delete lead."),
+    onError: () => toast.error("Could not archive lead."),
   });
 
   const set = (patch: Partial<LeadFilters>) =>
@@ -145,13 +145,13 @@ export default function Leads() {
                   <td>
                     <button
                       className="btn-ghost btn-sm text-faint hover:text-danger"
-                      title="Delete lead"
-                      aria-label={`Delete ${l.full_name || l.phone}`}
+                      title="Archive lead"
+                      aria-label={`Archive ${l.full_name || l.phone}`}
                       disabled={deleteMut.isPending}
                       onClick={() => {
                         if (
                           window.confirm(
-                            `Delete ${l.full_name || l.phone}? This also removes their calls, appointments, and messages.`,
+                            `Archive ${l.full_name || l.phone}? They'll leave the active list and all automated workflows, but their history is kept and they can be restored.`,
                           )
                         ) {
                           deleteMut.mutate(l.id);

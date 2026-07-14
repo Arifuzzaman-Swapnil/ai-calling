@@ -65,7 +65,7 @@ class LeadListSerializer(serializers.ModelSerializer):
             "service_interest", "service_interest_display",
             "status", "status_display", "urgency_score", "disposition",
             "next_action", "is_dnc", "voice_consent", "sms_consent",
-            "target_locations", "call_attempts", "created_at",
+            "target_locations", "call_attempts", "is_archived", "created_at",
         )
 
 
@@ -131,7 +131,7 @@ class LeadDetailSerializer(serializers.ModelSerializer):
             "status", "status_display", "urgency_score", "disposition",
             "next_action", "callback_datetime", "timezone", "call_attempts",
             "next_retry_at", "call_script", "call_script_updated_at",
-            "created_at", "updated_at",
+            "is_archived", "archived_at", "created_at", "updated_at",
             "calls", "appointments", "messages",
         )
 

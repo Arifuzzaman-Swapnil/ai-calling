@@ -186,6 +186,12 @@ class Lead(models.Model):
     call_attempts = models.PositiveSmallIntegerField(default=0)
     # No-answer auto-retry: when set, the scheduler re-dials at/after this time (max 2 retries).
     next_retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Soft delete (Part P1.11): the default "Delete" archives — removes the lead from active
+    # workflows (list, retries, campaigns) while preserving its Consent/DNC/audit history.
+    # Hard removal is a separate, typed-confirmation purge that writes a SuppressedNumber
+    # first (see api.views.lead_purge).
+    is_archived = models.BooleanField(default=False, db_index=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -235,6 +241,40 @@ class Consent(models.Model):
         return f"{self.lead_id} {self.channel} {self.action} @ {self.created_at:%Y-%m-%d}"
 
 
+class SuppressedNumber(models.Model):
+    """A phone number that must never be contacted again, independent of any Lead row
+    (Part P1.11). Written when a DNC lead is permanently purged — the Lead and its Consent
+    rows cascade-delete, but this survives, so re-importing the same number (CSV, sheet,
+    web form) can never resurrect it as a callable lead. Keyed by the same sha256 phone
+    hash Lead.phone_hash uses; the raw number is deliberately NOT stored (the purge's
+    whole point is removing the PII)."""
+
+    tenant = _tenant_fk("suppressed_numbers")
+    phone_hash = models.CharField(max_length=64, db_index=True)
+    reason = models.CharField(max_length=200, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "phone_hash"],
+                                    name="uniq_suppressed_number_per_tenant"),
+        ]
+
+    def __str__(self):
+        return f"SuppressedNumber<{self.phone_hash[:12]}… tenant={self.tenant_id}>"
+
+    @classmethod
+    def is_suppressed(cls, phone: str, tenant=None) -> bool:
+        if not phone:
+            return False
+        h = hashlib.sha256(phone.encode()).hexdigest()
+        qs = cls.objects.filter(phone_hash=h)
+        if tenant is not None:
+            qs = qs.filter(tenant=tenant)
+        return qs.exists()
+
+
 # ─────────────────────────── call log ───────────────────────────
 
 class CallLog(models.Model):
@@ -253,7 +293,8 @@ class CallLog(models.Model):
     summary = models.TextField(blank=True)
     recording_url = models.URLField(blank=True)  # legacy Retell hot-link
     recording_file = models.FileField(upload_to="recordings/%Y/%m/", blank=True)
-    recording_status = models.CharField(max_length=20, blank=True)  # pending/ready/failed
+    recording_status = models.CharField(max_length=20, blank=True)  # pending/ready/failed/expired
+    recording_sha256 = models.CharField(max_length=64, blank=True)  # integrity checksum of the stored file
     direction = models.CharField(max_length=8, blank=True)  # inbound/outbound
     collected_fields = models.JSONField(default=dict, blank=True)  # raw structured extraction
     script = models.JSONField(default=dict, blank=True)  # pre-call AI Q&A script snapshot
@@ -365,6 +406,7 @@ class Message(models.Model):
         REMINDER_30M = "reminder_30m", "Reminder 30m"
         NO_ANSWER = "no_answer", "No-answer follow-up"
         POST_CALL = "post_call", "Post-call recap"
+        CALLBACK_CONFIRM = "callback_confirm", "Callback-time confirmation"
         MANUAL = "manual", "Manual message"
 
     tenant = _tenant_fk("messages")

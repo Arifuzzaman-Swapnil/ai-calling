@@ -164,6 +164,12 @@ def leads_intake(request):
             status=status.HTTP_200_OK,
         )
 
+    # Suppression check (Part P1.11): a purged DNC number re-entering via any intake path
+    # is created as DNC-from-birth with every consent stripped — it can never be dialed.
+    from crm.models import SuppressedNumber
+
+    suppressed = SuppressedNumber.is_suppressed(phone, tenant=tenant)
+
     lead = Lead.objects.create(
         tenant=tenant,
         first_name=data["first_name"],
@@ -178,13 +184,21 @@ def leads_intake(request):
         listing_url=data["listing_url"],
         utm_source=data["utm_source"],
         utm_campaign=data["utm_campaign"],
-        voice_consent=data["voice_consent"],
-        sms_consent=data["sms_consent"],
-        email_consent=data["email_consent"],
+        voice_consent=False if suppressed else data["voice_consent"],
+        sms_consent=False if suppressed else data["sms_consent"],
+        email_consent=False if suppressed else data["email_consent"],
+        is_dnc=suppressed,
+        status="dnc" if suppressed else "new",
         timezone=infer_timezone(phone) or "",
     )
 
     call_result = {"started": False, "reason": "call_now disabled"}
+    if suppressed:
+        return Response(
+            {"lead": LeadSummarySerializer(lead).data,
+             "call": {"started": False, "reason": "number is on the suppression list"}},
+            status=status.HTTP_201_CREATED,
+        )
     if data["call_now"]:
         call_result = trigger_outbound_call(lead, call_type="qualify")
 
@@ -365,6 +379,23 @@ def _handle_recording_saved(provider: str, request, payload: dict = None) -> Non
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
+def sms_status_webhook_twilio(request):
+    """Twilio SMS status callback (Part P1.12): flips Message.status to the carrier's
+    final word (delivered/undelivered/failed) by MessageSid. Telnyx delivery webhooks are
+    a flagged follow-up — Telnyx-sent messages stay at sent/failed for now."""
+    if not verify_twilio_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    sid = request.data.get("MessageSid", "")
+    sms_status = (request.data.get("MessageStatus", "") or "").lower()
+    if sid and sms_status in ("delivered", "undelivered", "failed", "sent"):
+        updated = Message.objects.filter(provider_sid=sid).update(status=sms_status)
+        if not updated:
+            logger.info("SMS status callback for unknown MessageSid %s", sid)
+    return Response({"received": True}, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
 def recording_webhook_twilio(request):
     """Twilio's recording-status-callback — fired once a call recording finishes processing."""
     if not verify_twilio_webhook(request):
@@ -401,14 +432,42 @@ def recording_webhook_telnyx(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def call_recording(request, pk):
-    """Stream a call's recorded audio to an authenticated dashboard user (tenant-scoped)."""
-    from django.http import FileResponse
+    """Stream a call's recorded audio to an authenticated dashboard user (tenant-scoped).
+
+    Supports single-range HTTP Range requests (bytes=start-end → 206 + Content-Range) so
+    a long recording is seekable in the player without downloading the whole file
+    (Part P1.10). Anything but a well-formed single range falls back to the full 200."""
+    import re
+
+    from django.http import FileResponse, HttpResponse
 
     tenant = require_tenant(request)
     call = CallLog.objects.filter(pk=pk, tenant=tenant).first()
     if not call or not call.recording_file:
         return Response({"error": "no recording available"}, status=status.HTTP_404_NOT_FOUND)
-    return FileResponse(call.recording_file.open("rb"), content_type="audio/mpeg")
+
+    size = call.recording_file.size
+    range_match = re.fullmatch(r"bytes=(\d*)-(\d*)", request.META.get("HTTP_RANGE", "").strip())
+    if range_match and range_match.group(1):
+        start = int(range_match.group(1))
+        end = min(int(range_match.group(2)), size - 1) if range_match.group(2) else size - 1
+        if start >= size or start > end:
+            resp = HttpResponse(status=416)
+            resp["Content-Range"] = f"bytes */{size}"
+            return resp
+        fh = call.recording_file.open("rb")
+        fh.seek(start)
+        data = fh.read(end - start + 1)
+        fh.close()
+        resp = HttpResponse(data, status=206, content_type="audio/mpeg")
+        resp["Content-Range"] = f"bytes {start}-{end}/{size}"
+        resp["Content-Length"] = str(len(data))
+        resp["Accept-Ranges"] = "bytes"
+        return resp
+
+    resp = FileResponse(call.recording_file.open("rb"), content_type="audio/mpeg")
+    resp["Accept-Ranges"] = "bytes"
+    return resp
 
 
 # ───────────────────────── voice sample generation (Settings preview) ─────────────────────────
@@ -886,6 +945,11 @@ class LeadListView(generics.ListAPIView):
     def get_queryset(self):
         qs = Lead.objects.filter(tenant=require_tenant(self.request)).order_by("-created_at")
         p = self.request.query_params
+        # Archived leads are hidden by default (Part P1.11); ?archived=1 shows ONLY them.
+        if p.get("archived") in ("1", "true"):
+            qs = qs.filter(is_archived=True)
+        else:
+            qs = qs.filter(is_archived=False)
         if p.get("status"):
             qs = qs.filter(status=p["status"])
         if p.get("service_interest"):
@@ -906,8 +970,10 @@ class LeadListView(generics.ListAPIView):
 class LeadDetailView(generics.RetrieveDestroyAPIView):
     """GET /api/leads/<id> — full record with nested calls/appointments/messages.
 
-    DELETE /api/leads/<id> — permanently remove the lead; consents, calls,
-    appointments, and messages cascade at the DB level.
+    DELETE /api/leads/<id> — ARCHIVES the lead (Part P1.11): it disappears from the
+    active list and every automated workflow (retries, callbacks), but its Consent/DNC/
+    audit history is fully preserved and it can be restored. Permanent removal is the
+    separate, typed-confirmation `lead_purge` endpoint.
     """
     serializer_class = LeadDetailSerializer
     permission_classes = [IsAuthenticated]
@@ -919,10 +985,70 @@ class LeadDetailView(generics.RetrieveDestroyAPIView):
         from tenants import audit
 
         audit.log(
-            "lead.delete", request=self.request, tenant=instance.tenant,
+            "lead.archive", request=self.request, tenant=instance.tenant,
             target_type="lead", target_id=instance.id, phone=instance.phone,
         )
-        instance.delete()
+        instance.is_archived = True
+        instance.archived_at = timezone.now()
+        instance.next_retry_at = None       # cancel any pending auto-retry
+        instance.callback_datetime = None   # and any scheduled callback
+        instance.save(update_fields=["is_archived", "archived_at", "next_retry_at",
+                                     "callback_datetime", "updated_at"])
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def lead_restore(request, pk):
+    """POST /api/leads/<id>/restore — bring an archived lead back into active workflows.
+    DNC/consent state is untouched (archive never modified it in the first place)."""
+    tenant = require_tenant(request)
+    lead = Lead.objects.filter(pk=pk, tenant=tenant, is_archived=True).first()
+    if not lead:
+        return Response({"error": "archived lead not found", "code": "not_found"},
+                        status=status.HTTP_404_NOT_FOUND)
+    lead.is_archived = False
+    lead.archived_at = None
+    lead.save(update_fields=["is_archived", "archived_at", "updated_at"])
+
+    from tenants import audit
+
+    audit.log("lead.restore", request=request, tenant=tenant,
+              target_type="lead", target_id=lead.id)
+    return Response(LeadDetailSerializer(lead).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def lead_purge(request, pk):
+    """POST /api/leads/<id>/purge — PERMANENT removal (cascades calls/appointments/
+    messages/consents at the DB level). Requires typed confirmation: the request body's
+    `confirm` must exactly match the lead's phone number, so it can't be triggered by a
+    stray click. A DNC lead's number is written to SuppressedNumber FIRST, so purging can
+    never launder a do-not-contact number back into callability (Part P1.11)."""
+    from crm.models import SuppressedNumber
+
+    tenant = require_tenant(request)
+    lead = Lead.objects.filter(pk=pk, tenant=tenant).first()
+    if not lead:
+        return Response({"error": "lead not found", "code": "not_found"},
+                        status=status.HTTP_404_NOT_FOUND)
+    if (request.data or {}).get("confirm", "") != lead.phone:
+        return Response(
+            {"error": "confirmation mismatch — send the lead's exact phone number as `confirm`",
+             "code": "confirmation_required"},
+            status=status.HTTP_400_BAD_REQUEST)
+
+    if lead.is_dnc and lead.phone_hash:
+        SuppressedNumber.objects.get_or_create(
+            tenant=tenant, phone_hash=lead.phone_hash,
+            defaults={"reason": "purged DNC lead"})
+
+    from tenants import audit
+
+    audit.log("lead.purge", request=request, tenant=tenant,
+              target_type="lead", target_id=lead.id, was_dnc=lead.is_dnc)
+    lead.delete()
+    return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 @api_view(["POST"])
