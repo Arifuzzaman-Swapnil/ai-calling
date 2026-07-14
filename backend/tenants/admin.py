@@ -10,6 +10,7 @@ from .models import (
     TenantMembership,
     TenantPhoneNumber,
     UsageRecord,
+    VoiceSample,
 )
 
 
@@ -75,6 +76,20 @@ class UsageRecordAdmin(admin.ModelAdmin):
 
     def has_add_permission(self, request):
         return False
+
+
+@admin.register(VoiceSample)
+class VoiceSampleAdmin(admin.ModelAdmin):
+    """Ops visibility into which curated voices have a generated preview sample
+    (see `python manage.py generate_voice_samples`)."""
+    list_display = ("provider", "voice_id", "has_audio", "generated_at")
+    list_filter = ("provider",)
+    search_fields = ("voice_id",)
+    readonly_fields = ("generated_at",)
+
+    @admin.display(boolean=True, description="Audio")
+    def has_audio(self, obj):
+        return bool(obj.audio_file)
 
 
 @admin.register(AuditLog)

@@ -210,6 +210,52 @@ async def recording_callback(request: Request):
     return {"received": True}
 
 
+def _start_sample_recording(call_sid: str) -> None:
+    """Best-effort: arm Telnyx call recording for a `generate_voice_samples` call, called from
+    sample_twiml right as Telnyx fetches the TwiML — the one moment we KNOW the call is
+    genuinely answered (Telnyx only fetches TeXML once a call is in-progress), so this is more
+    reliable than the calling script guessing timing from a separate process."""
+    try:
+        import requests
+
+        cfg = settings.TELNYX
+        account_sid = cfg.get("ACCOUNT_SID", "")
+        if not (cfg.get("API_KEY") and account_sid):
+            return
+        url = f"https://api.telnyx.com/v2/texml/Accounts/{account_sid}/Calls/{call_sid}/Recordings.json"
+        requests.post(
+            url, headers={"Authorization": f"Bearer {cfg['API_KEY']}"},
+            json={"RecordingChannels": "single"}, timeout=10,
+        )
+    except Exception:
+        logger.exception("sample recording-start failed for call %s", call_sid)
+
+
+@app.api_route("/voice/sample-twiml", methods=["GET", "POST"])
+async def sample_twiml(request: Request):
+    """Static TwiML/TeXML for `generate_voice_samples`: speak one fixed line in the given
+    voice, then hang up. Lives on the relay (not the Django API) because in a typical
+    single-tunnel dev setup only VOICE_PUBLIC_BASE is exposed — see api.views.sample_twiml
+    for the Django-side twin, used if PUBLIC_BASE_URL is separately tunneled."""
+    voice = request.query_params.get("voice", "")
+    text = (request.query_params.get("text", "Hello.")
+            .replace("&", "and").replace("<", "").replace(">", "").replace('"', "'"))
+    call_sid = request.query_params.get("call_sid", "")
+    if not call_sid:
+        try:
+            form = await request.form()
+            call_sid = form.get("CallSid", "") or ""
+        except Exception:
+            pass
+    if call_sid:
+        await asyncio.to_thread(_start_sample_recording, call_sid)
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<Response><Say voice="{voice}">{text}</Say><Pause length="1"/><Hangup/></Response>'
+    )
+    return Response(content=xml, media_type="text/xml")
+
+
 @app.websocket("/voice/relay")
 async def relay(ws: WebSocket):
     await ws.accept()

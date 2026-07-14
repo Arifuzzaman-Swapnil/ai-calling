@@ -70,6 +70,8 @@ class TenantConfig(models.Model):
 
     # Voice (Twilio ConversationRelay voice id)
     tts_voice = models.CharField(max_length=80, default="en-US-Journey-O")
+    # Voice (Telnyx ConversationRelay voice id) — used when the tenant's active provider is Telnyx.
+    telnyx_tts_voice = models.CharField(max_length=80, blank=True, default="Telnyx.NaturalHD.astra")
 
     # Telephony (per-tenant Twilio — encrypted at rest)
     twilio_account_sid = EncryptedTextField(blank=True, default="")
@@ -244,3 +246,28 @@ class PlatformSetting(models.Model):
     def load(cls):
         obj, _ = cls.objects.get_or_create(pk=1)
         return obj
+
+
+class VoiceSample(models.Model):
+    """A pre-recorded real-carrier audio sample for one curated TTS voice (Settings voice
+    preview). Global, not per-tenant — generated once via `generate_voice_samples` by placing
+    a short real Twilio/Telnyx call and recording it, so the preview is byte-identical to what
+    callers actually hear (not an approximation from an unrelated TTS engine)."""
+
+    class Provider(models.TextChoices):
+        TWILIO = "twilio", "Twilio"
+        TELNYX = "telnyx", "Telnyx"
+
+    provider = models.CharField(max_length=16, choices=Provider.choices)
+    voice_id = models.CharField(max_length=80)
+    audio_file = models.FileField(upload_to="voice_samples/", blank=True)
+    sample_text = models.TextField(blank=True)
+    generated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["provider", "voice_id"], name="uniq_voice_sample"),
+        ]
+
+    def __str__(self):
+        return f"VoiceSample<{self.provider}:{self.voice_id}>"

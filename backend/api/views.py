@@ -367,6 +367,51 @@ def call_recording(request, pk):
     return FileResponse(call.recording_file.open("rb"), content_type="audio/mpeg")
 
 
+# ───────────────────────── voice sample generation (Settings preview) ─────────────────────────
+
+def _start_sample_recording(call_sid: str) -> None:
+    """Best-effort: arm Telnyx call recording for a `generate_voice_samples` call, called from
+    sample_twiml right as Telnyx fetches the TwiML — the one moment we KNOW the call is
+    genuinely answered (Telnyx only fetches TeXML once a call is in-progress), so this is more
+    reliable than the calling script guessing timing from a separate process."""
+    import requests
+    from django.conf import settings
+
+    try:
+        cfg = settings.TELNYX
+        account_sid = cfg.get("ACCOUNT_SID", "")
+        if not (cfg.get("API_KEY") and account_sid):
+            return
+        url = f"https://api.telnyx.com/v2/texml/Accounts/{account_sid}/Calls/{call_sid}/Recordings.json"
+        requests.post(
+            url, headers={"Authorization": f"Bearer {cfg['API_KEY']}"},
+            json={"RecordingChannels": "single"}, timeout=10,
+        )
+    except Exception:
+        logger.exception("sample recording-start failed for call %s", call_sid)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
+def sample_twiml(request):
+    """Static TwiML/TeXML for `generate_voice_samples`: speak one fixed line in the given
+    voice, then hang up. No ConversationRelay — this is a one-shot announcement, not a
+    conversation, so the `generate_voice_samples` command can record exactly what the voice
+    sounds like without needing the relay/OpenAI stack running."""
+    from django.http import HttpResponse
+
+    voice = request.GET.get("voice", "")
+    text = request.GET.get("text", "Hello.").replace("&", "and").replace("<", "").replace(">", "").replace('"', "'")
+    call_sid = request.GET.get("call_sid", "") or request.POST.get("CallSid", "")
+    if call_sid:
+        _start_sample_recording(call_sid)
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<Response><Say voice="{voice}">{text}</Say><Pause length="1"/><Hangup/></Response>'
+    )
+    return HttpResponse(xml, content_type="text/xml")
+
+
 def _infer_disposition(analysis: dict) -> str:
     """Fallback disposition if the agent didn't set one explicitly."""
     if analysis.get("call_successful") is False:

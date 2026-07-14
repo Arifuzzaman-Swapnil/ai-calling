@@ -12,6 +12,7 @@ urlpatterns = [
     path("webhooks/telnyx", views.telnyx_webhook, name="telnyx-webhook"),
     path("webhooks/recording/twilio", views.recording_webhook_twilio, name="recording-webhook-twilio"),
     path("webhooks/recording/telnyx", views.recording_webhook_telnyx, name="recording-webhook-telnyx"),
+    path("voice/sample-twiml", views.sample_twiml, name="voice-sample-twiml"),
     path("functions/check-availability", views.fn_check_availability, name="fn-check-availability"),
     path("functions/book-appointment", views.fn_book_appointment, name="fn-book-appointment"),
     path("functions/appointment-booking", views.fn_appointment_booking, name="fn-appointment-booking"),
