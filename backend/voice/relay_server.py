@@ -117,7 +117,7 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
             f' interruptSensitivity="{cfg.get("INTERRUPT_SENSITIVITY", "high")}"'
         )
 
-    return (
+    xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response><Connect>"
         f'<ConversationRelay url="{_wss_url()}" welcomeGreeting="{greeting}"{relay_attrs}>'
@@ -125,6 +125,9 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
         "</ConversationRelay>"
         "</Connect></Response>"
     )
+    # lead_id is returned too (inbound resolves it from caller-ID above) so the caller can
+    # tag the call recording with it for CallLog reconciliation.
+    return xml, lead_id
 
 
 @app.api_route("/voice/twiml", methods=["GET", "POST"])
@@ -137,20 +140,59 @@ async def twiml(request: Request):
     provider = request.query_params.get("provider") or settings.VOICE.get("PROVIDER", "twilio")
     to_number = request.query_params.get("To", "")
     from_number = request.query_params.get("From", "")
-    if not to_number or not from_number:
+    call_sid = request.query_params.get("CallSid", "")
+    if not to_number or not from_number or not call_sid:
         try:
             form = await request.form()
             to_number = to_number or form.get("To", "") or ""
             from_number = from_number or form.get("From", "") or ""
+            call_sid = call_sid or form.get("CallSid", "") or ""
         except Exception:
             pass
-    xml = await asyncio.to_thread(_twiml, lead_id, tenant_id, to_number, provider, from_number)
+    xml, resolved_lead_id = await asyncio.to_thread(
+        _twiml, lead_id, tenant_id, to_number, provider, from_number
+    )
+    # Start call recording HERE, not at websocket setup: this TeXML fetch carries the
+    # `v3:…` CallSid that Telnyx's recording API requires — the ws setup callSid is a UUID
+    # it rejects (422, confirmed live). Covers inbound and outbound alike. Best-effort
+    # daemon thread so the TwiML response is never delayed.
+    if provider == "telnyx" and call_sid:
+        import threading
+
+        from voice import recording
+
+        threading.Thread(
+            target=recording.start_telnyx_recording,
+            args=(call_sid, resolved_lead_id),
+            daemon=True,
+        ).start()
     return Response(content=xml, media_type="text/xml")
 
 
 @app.get("/voice/health")
 async def health():
     return {"status": "ok", "wss": _wss_url()}
+
+
+@app.api_route("/voice/recording-callback", methods=["GET", "POST"])
+async def recording_callback(request: Request):
+    """Telnyx RecordingStatusCallback target (stamped by voice/recording.py when the
+    recording was started). Lives on the relay because its tunnel is the one guaranteed
+    to be publicly reachable. We ignore the callback's own payload shape and just pull the
+    recording via the verified Recordings.json path, keyed by our own query params."""
+    call_sid = request.query_params.get("call_sid", "")
+    lead_id = request.query_params.get("lead_id") or None
+    if call_sid:
+        import threading
+
+        from voice import recording
+
+        threading.Thread(
+            target=recording.fetch_telnyx_recording,
+            args=(call_sid, lead_id),
+            daemon=True,
+        ).start()
+    return {"received": True}
 
 
 @app.websocket("/voice/relay")
@@ -174,6 +216,11 @@ async def relay(ws: WebSocket):
                 )
                 await asyncio.to_thread(agent.init_session, session)
                 await asyncio.to_thread(state.save, session)
+                # Best-effort call recording — one hook covers both inbound and outbound
+                # (a dial-time hook in telephony.py/telephony_telnyx.py can't reach inbound).
+                from voice import recording
+
+                await asyncio.to_thread(recording.start_recording, session)
 
             elif mtype == "prompt":
                 if session is None:
@@ -231,3 +278,13 @@ def _finalize(session):
         save_call(session)
     except Exception:
         logger.exception("post-call save failed")
+    # Post-hangup backstop pull of the call recording (Telnyx) in case the
+    # RecordingStatusCallback never lands. Daemon thread: polling can take up to a minute
+    # and must not hold the websocket-teardown thread. fetch_for_session derives the real
+    # `v3:…` CallSid from the CallLog — the ws session's callSid is a UUID Telnyx rejects.
+    if getattr(session, "provider", "") == "telnyx" and not getattr(session, "is_test", False):
+        import threading
+
+        from voice import recording
+
+        threading.Thread(target=recording.fetch_for_session, args=(session,), daemon=True).start()

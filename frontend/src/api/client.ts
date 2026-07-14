@@ -216,6 +216,8 @@ export const api = {
     http.patch<AgentSettings>("/settings/agent", p).then((r) => r.data),
   getVoices: () =>
     http.get<{ voices: VoiceOption[] }>("/settings/voices").then((r) => r.data.voices),
+  getCallRecording: (callId: number) =>
+    http.get(`/calls/${callId}/recording`, { responseType: "blob" }).then((r) => r.data as Blob),
   getTelephony: (validate = false) =>
     http
       .get<TelephonyStatus>("/settings/telephony", { params: validate ? { validate: 1 } : {} })

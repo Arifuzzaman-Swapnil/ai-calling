@@ -279,7 +279,92 @@ def telnyx_webhook(request):
             else:
                 call.status = "ended"
                 call.save(update_fields=["status"])
+    elif event == "call.recording.saved" and call_id:
+        _handle_recording_saved("telnyx", request, payload)
     return Response({"received": event}, status=status.HTTP_200_OK)
+
+
+# ───────────────────────── call recording webhooks ─────────────────────────
+
+def _handle_recording_saved(provider: str, request, payload: dict = None) -> None:
+    """Shared by both providers' recording-finished webhooks. We don't trust the carrier's
+    own call-id fields for reconciliation (Telnyx exposes two different ids for the same
+    call) — instead we resolve via OUR OWN `call_sid`/`lead_id` query params, stamped onto
+    the callback URL when the recording was started (voice/recording.py:_callback_url)."""
+    from voice import tenancy
+    from voice.recording import find_call_log, store_recording
+
+    call_sid = request.query_params.get("call_sid", "")
+    lead_id = request.query_params.get("lead_id") or None
+    if not call_sid:
+        return
+    call_log = find_call_log(provider, call_sid, lead_id=lead_id)
+    if not call_log:
+        logger.warning("Recording webhook: no CallLog match for %s:%s (lead_id=%s)",
+                       provider, call_sid, lead_id)
+        return
+
+    if provider == "twilio":
+        recording_url = request.data.get("RecordingUrl", "")
+        if not recording_url:
+            return
+        account_sid, auth_token, _from = tenancy.twilio_creds(call_log.tenant)
+        store_recording(call_log, recording_url + ".mp3", auth=(account_sid, auth_token))
+    else:
+        # Telnyx's recording-saved payload shape — defensive lookup across the field names
+        # documented across API versions; verify against the live payload during setup.
+        urls = (payload or {}).get("recording_urls") or (payload or {}).get("public_recording_urls") or {}
+        recording_url = urls.get("mp3") or (payload or {}).get("recording_url", "")
+        if not recording_url:
+            logger.warning("Telnyx recording.saved: no download URL in payload for call %s", call_sid)
+            return
+        # Confirmed live: Telnyx's mp3 url is a pre-signed S3 URL (self-authenticating via its
+        # query string) — sending a Telnyx Bearer header alongside it makes S3 reject the
+        # request with 400 (conflicting auth), so no headers here.
+        store_recording(call_log, recording_url)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def recording_webhook_twilio(request):
+    """Twilio's recording-status-callback — fired once a call recording finishes processing."""
+    if not verify_twilio_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    if request.data.get("RecordingStatus", "completed") == "completed":
+        _handle_recording_saved("twilio", request)
+    return Response({"received": True}, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def recording_webhook_telnyx(request):
+    """Telnyx TeXML RecordingStatusCallback — the URL voice/recording.py stamps when starting
+    a recording. Rather than parsing the callback's own payload shape (which drifts between
+    Telnyx API versions), reuse the verified pull path: list the call's recordings and
+    download the pre-signed mp3. Redundant with the relay's post-hangup poll — whichever
+    runs first wins, the other no-ops on recording_file."""
+    if not verify_telnyx_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    call_sid = request.query_params.get("call_sid", "")
+    lead_id = request.query_params.get("lead_id") or None
+    if call_sid:
+        from voice.recording import fetch_telnyx_recording
+
+        fetch_telnyx_recording(call_sid, lead_id=lead_id, timeout_s=15)
+    return Response({"received": True}, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def call_recording(request, pk):
+    """Stream a call's recorded audio to an authenticated dashboard user (tenant-scoped)."""
+    from django.http import FileResponse
+
+    tenant = require_tenant(request)
+    call = CallLog.objects.filter(pk=pk, tenant=tenant).first()
+    if not call or not call.recording_file:
+        return Response({"error": "no recording available"}, status=status.HTTP_404_NOT_FOUND)
+    return FileResponse(call.recording_file.open("rb"), content_type="audio/mpeg")
 
 
 def _infer_disposition(analysis: dict) -> str:

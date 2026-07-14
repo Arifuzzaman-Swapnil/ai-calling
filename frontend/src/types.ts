@@ -47,6 +47,8 @@ export interface CallLog {
   summary: string;
   transcript: string;
   recording_url: string;
+  has_recording: boolean;
+  recording_status: string;
   sentiment: string;
   duration_seconds: number | null;
   script?: CallScript;

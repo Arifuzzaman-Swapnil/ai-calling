@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Clock,
   FileText,
+  Loader2,
   Mail,
   MessageSquare,
   Pencil,
@@ -20,7 +21,7 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
@@ -788,6 +789,9 @@ function MessageItem({ message }: { message: Message }) {
 
 function CallItem({ call }: { call: CallLog }) {
   const [open, setOpen] = useState(false);
+  // Only trust the explicit backend status — an ended call with no recording_status simply
+  // never had recording started (e.g. pre-feature calls) and should show nothing.
+  const stillProcessing = !call.has_recording && call.recording_status === "pending";
   return (
     <li className="rounded-lg border border-line p-4">
       <div className="flex items-center justify-between gap-2">
@@ -799,18 +803,20 @@ function CallItem({ call }: { call: CallLog }) {
         <span className="text-xs text-faint">{formatDate(call.created_at)}</span>
       </div>
       {call.summary && <p className="mt-2 text-sm text-muted">{call.summary}</p>}
+
+      {call.has_recording ? (
+        <RecordingPlayer callId={call.id} />
+      ) : stillProcessing ? (
+        <p className="mt-2 flex items-center gap-1.5 text-xs text-faint">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Recording processing…
+        </p>
+      ) : call.recording_url ? (
+        <a href={call.recording_url} target="_blank" rel="noreferrer" className="link mt-2 inline-flex items-center gap-1 text-xs">
+          <Play className="h-3.5 w-3.5" /> Recording
+        </a>
+      ) : null}
+
       <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
-        {call.recording_url && (
-          <a
-            href={call.recording_url}
-            target="_blank"
-            rel="noreferrer"
-            className="link inline-flex items-center gap-1"
-          >
-            <Play className="h-3.5 w-3.5" />
-            Recording
-          </a>
-        )}
         {call.transcript && (
           <button
             onClick={() => setOpen((o) => !o)}
@@ -828,6 +834,47 @@ function CallItem({ call }: { call: CallLog }) {
         </pre>
       )}
     </li>
+  );
+}
+
+// Recording audio is served through an authenticated API route (JWT Bearer), so a bare
+// <audio src> can't fetch it directly — pull it as a blob once, then play from an object URL.
+function RecordingPlayer({ callId }: { callId: number }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const toast = useToast();
+
+  useEffect(() => {
+    // Revoke the object URL on unmount/callId change to avoid leaking memory across a long
+    // call-history list.
+    return () => { if (src) URL.revokeObjectURL(src); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [src]);
+
+  async function load() {
+    setLoading(true);
+    try {
+      const blob = await api.getCallRecording(callId);
+      setSrc(URL.createObjectURL(blob));
+    } catch {
+      toast.error("Couldn’t load the recording");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  if (src) {
+    return <audio className="mt-2 h-9 w-full max-w-sm" controls autoPlay src={src} />;
+  }
+  return (
+    <button
+      onClick={load}
+      disabled={loading}
+      className="btn-outline btn-sm mt-2 inline-flex items-center gap-1.5"
+    >
+      {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+      {loading ? "Loading…" : "Play recording"}
+    </button>
   );
 }
 

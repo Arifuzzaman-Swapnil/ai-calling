@@ -223,6 +223,11 @@ TELNYX = {
     "FROM_NUMBER": env("TELNYX_FROM_NUMBER", default=""),
     # TeXML Application ID — the {connection_id} path param in POST /v2/texml/calls/{id}.
     "TEXML_APP_ID": env("TELNYX_TEXML_APP_ID", default=""),
+    # Telnyx ACCOUNT sid (distinct from TEXML_APP_ID/connection id!) — the {account_sid} path
+    # param the Recordings sub-resource needs (POST/GET /v2/texml/Accounts/{account_sid}/
+    # Calls/{CallSid}/Recordings.json). Not documented clearly anywhere; the reliable way to
+    # get it is the `AccountSid` form field Telnyx sends when it POSTs to fetch your TeXML.
+    "ACCOUNT_SID": env("TELNYX_ACCOUNT_SID", default=""),
     # ConversationRelay TTS voice + STT engine (Telnyx-flavored; NOT Twilio voice ids).
     "TTS_VOICE": env("TELNYX_TTS_VOICE", default="Telnyx.Natural.abbie"),
     "TRANSCRIPTION_PROVIDER": env("TELNYX_TRANSCRIPTION_PROVIDER", default="deepgram"),

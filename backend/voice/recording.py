@@ -1,0 +1,211 @@
+"""
+Call audio recording — start it carrier-side, receive the finished file via webhook,
+download it into our own storage, and resolve it back to the right CallLog row.
+
+ConversationRelay only ever gives the relay text (carrier-side STT/TTS) — the relay process
+never sees raw audio — so recording MUST be requested from the carrier (Twilio/Telnyx REST)
+and consumed via a webhook, exactly like any IVR call-recording setup. This module is the
+one place that logic lives; `voice/relay_server.py` calls `start_recording` at call setup
+(the one hook that fires for both inbound and outbound), and `api/views.py`'s webhooks call
+`store_recording` when the carrier reports a finished recording.
+
+We never trust the carrier's own call-id fields for reconciliation (Telnyx in particular
+exposes two different ids for the same call — see voice/postcall.py's comment on the same
+problem). Instead we stamp OUR OWN identifiers (provider, call_sid, lead_id) onto the
+recording_status_callback URL when we start the recording, so the webhook always knows
+exactly which call a finished recording belongs to without guessing at carrier payload shape.
+"""
+import logging
+
+import requests
+from django.conf import settings
+
+logger = logging.getLogger(__name__)
+
+
+def start_recording(session) -> None:
+    """Best-effort: ask the carrier to record this call. Never raises — a recording
+    failure must never break the call itself.
+
+    Twilio only. Telnyx recording is started earlier, at TwiML-fetch time
+    (start_telnyx_recording, called from the relay's /voice/twiml handler) — the websocket
+    `setup` callSid Telnyx sends here is a UUID that its recording API rejects with
+    422 "Invalid Call Control ID" (confirmed live); only the `v3:…` TeXML CallSid works,
+    and the TeXML fetch is where we receive it."""
+    try:
+        provider = getattr(session, "provider", "") or settings.VOICE.get("PROVIDER", "twilio")
+        if provider == "twilio" and _start_twilio_recording(session):
+            _mark_pending("twilio", session.call_sid, session.lead_id)
+    except Exception:
+        logger.exception("start_recording failed for call %s (provider=%s)",
+                         getattr(session, "call_sid", "?"), getattr(session, "provider", "?"))
+
+
+def _mark_pending(provider: str, call_sid: str, lead_id=None) -> None:
+    """Mark the matched CallLog "pending" so the UI shows a real in-progress state — the
+    frontend renders the processing spinner ONLY for this status, never guesses."""
+    call_log = find_call_log(provider, call_sid, lead_id=lead_id)
+    if call_log and not call_log.recording_file:
+        call_log.recording_status = "pending"
+        call_log.save(update_fields=["recording_status"])
+
+
+def _callback_url(provider: str, session) -> str:
+    # The recording webhook lives on the Django API (not the FastAPI voice relay), whose
+    # public base is PUBLIC_BASE_URL — may be the same ngrok host as VOICE["PUBLIC_BASE"] in
+    # a single-process dev setup, but they're configured independently.
+    api_base = settings.PUBLIC_BASE_URL.rstrip("/")
+    lead_q = f"&lead_id={session.lead_id}" if session.lead_id else ""
+    return (f"{api_base}/api/webhooks/recording/{provider}"
+            f"?call_sid={session.call_sid}{lead_q}")
+
+
+def _start_twilio_recording(session) -> bool:
+    from twilio.rest import Client
+
+    from voice import tenancy
+
+    tenant = tenancy.resolve_tenant(session.tenant_id)
+    account_sid, auth_token, _from = tenancy.twilio_creds(tenant)
+    if not (account_sid and auth_token):
+        return False
+    Client(account_sid, auth_token).calls(session.call_sid).recordings.create(
+        recording_channels="dual",
+        recording_status_callback=_callback_url("twilio", session),
+        recording_status_callback_event=["completed"],
+    )
+    return True
+
+
+def start_telnyx_recording(call_sid: str, lead_id=None) -> None:
+    """Start recording a live Telnyx call. `call_sid` MUST be the `v3:…` TeXML CallSid —
+    from either the TeXML-fetch form (inbound + outbound, the relay's /voice/twiml handler)
+    or the dial response — NOT the websocket setup callSid (a UUID Telnyx rejects with 422).
+    Called in a thread from the TwiML handler; never raises."""
+    try:
+        cfg = settings.TELNYX
+        api_key, account_sid = cfg.get("API_KEY", ""), cfg.get("ACCOUNT_SID", "")
+        if not (api_key and account_sid):
+            return
+        # TeXML's Recordings sub-resource mirrors Twilio's Compatibility API. {account_sid}
+        # is the Telnyx ACCOUNT sid (settings.TELNYX ACCOUNT_SID) — confirmed by decoding a
+        # live TeXML fetch request; the TeXML app/connection id silently fails here.
+        url = f"https://api.telnyx.com/v2/texml/Accounts/{account_sid}/Calls/{call_sid}/Recordings.json"
+        # Callback goes to the RELAY's public base — the one tunnel guaranteed live (Telnyx
+        # is already fetching TwiML from it); PUBLIC_BASE_URL (Django) may not be exposed.
+        relay_base = settings.VOICE["PUBLIC_BASE"].rstrip("/")
+        lead_q = f"&lead_id={lead_id}" if lead_id else ""
+        r = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            data={
+                "RecordingChannels": "dual",
+                "RecordingStatusCallback":
+                    f"{relay_base}/voice/recording-callback?call_sid={call_sid}{lead_q}",
+            },
+            timeout=10,
+        )
+        if r.status_code not in (200, 201):
+            logger.warning("Telnyx recording-start failed for call %s: %s %s",
+                           call_sid, r.status_code, r.text[:300])
+            return
+        _mark_pending("telnyx", call_sid, lead_id)
+    except Exception:
+        logger.exception("start_telnyx_recording failed for call %s", call_sid)
+
+
+# ─────────────────────── receiving + storing the finished recording ───────────────────────
+
+def find_call_log(provider: str, call_sid: str, lead_id=None):
+    """Resolve the CallLog a finished recording belongs to. Tiered, same spirit as
+    voice/postcall.save_call's matcher, but must also match rows already `ended` — the
+    recording callback typically lands seconds after hangup, once save_call already ran."""
+    from crm.models import CallLog
+
+    key = f"{provider}:{call_sid}"
+    call_log = CallLog.objects.filter(retell_call_id=key).first()
+    if call_log or not lead_id:
+        return call_log
+    return (CallLog.objects.filter(lead_id=lead_id, provider=provider)
+            .order_by("-created_at").first())
+
+
+def fetch_telnyx_recording(call_sid: str, lead_id=None, timeout_s: int = 60) -> None:
+    """Pull a finished Telnyx recording: poll the TeXML Recordings list for this call and
+    download the mp3 once it appears. `call_sid` must be the `v3:…` TeXML CallSid. Fired
+    from the relay's /voice/recording-callback (Telnyx says it's ready) and as a
+    post-hangup backstop from _finalize — whichever runs first wins, the other no-ops on
+    recording_file. Runs in a background thread; never raises.
+
+    The CallLog is re-resolved inside the loop, not just once: for inbound calls the row is
+    only created by save_call at hangup, which can land AFTER the recording-ready callback."""
+    import time
+
+    try:
+        cfg = settings.TELNYX
+        api_key, account_sid = cfg.get("API_KEY", ""), cfg.get("ACCOUNT_SID", "")
+        if not (api_key and account_sid):
+            return
+        url = f"https://api.telnyx.com/v2/texml/Accounts/{account_sid}/Calls/{call_sid}/Recordings.json"
+        headers = {"Authorization": f"Bearer {api_key}"}
+        call_log, media = None, ""
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            if call_log is None:
+                call_log = find_call_log("telnyx", call_sid, lead_id=lead_id)
+                if call_log is not None and call_log.recording_file:
+                    return
+            if not media:
+                r = requests.get(url, headers=headers, timeout=15)
+                if r.status_code == 200:
+                    items = (r.json() or {}).get("recordings") or (r.json() or {}).get("data") or []
+                    if items:
+                        media = (items[0].get("recording_urls", {}).get("mp3")
+                                 or items[0].get("media_url", ""))
+            if call_log is not None and media:
+                # Pre-signed S3 URL — self-authenticating; adding our Bearer header makes
+                # S3 reject it with 400 (confirmed live), so no headers here.
+                store_recording(call_log, media)
+                return
+            time.sleep(3)
+        if call_log is not None and call_log.recording_status == "pending":
+            call_log.recording_status = "failed"
+            call_log.save(update_fields=["recording_status"])
+        logger.warning("Telnyx recording for call %s not stored within %ss (call_log=%s, media=%s)",
+                       call_sid, timeout_s, getattr(call_log, "pk", None), bool(media))
+    except Exception:
+        logger.exception("fetch_telnyx_recording failed for call %s", call_sid)
+
+
+def fetch_for_session(session) -> None:
+    """Post-hangup backstop for the relay's _finalize: derive the `v3:…` TeXML CallSid from
+    the CallLog (the ws-session callSid is a useless UUID for Telnyx's recording API) and
+    pull the recording. Outbound rows carry the dial-time `telnyx:v3:…` id; inbound rows
+    carry the UUID → nothing to derive, and the /voice/recording-callback path covers them."""
+    try:
+        call_log = find_call_log("telnyx", session.call_sid, lead_id=session.lead_id)
+        rid = getattr(call_log, "retell_call_id", "") or ""
+        sid = rid.split(":", 1)[1] if rid.startswith("telnyx:") else ""
+        if sid and sid != session.call_sid:
+            fetch_telnyx_recording(sid, lead_id=session.lead_id)
+    except Exception:
+        logger.exception("fetch_for_session failed for call %s", session.call_sid)
+
+
+def store_recording(call_log, download_url: str, auth=None, headers=None) -> bool:
+    """Download a finished recording and attach it to `call_log`. Returns True on success.
+    Never raises — webhook handlers must still 200 so the carrier doesn't retry forever."""
+    from django.core.files.base import ContentFile
+
+    try:
+        resp = requests.get(download_url, auth=auth, headers=headers, timeout=30)
+        resp.raise_for_status()
+        call_log.recording_file.save(f"{call_log.pk}.mp3", ContentFile(resp.content), save=False)
+        call_log.recording_status = "ready"
+        call_log.save(update_fields=["recording_file", "recording_status"])
+        return True
+    except Exception:
+        logger.exception("Recording download failed for CallLog %s", call_log.pk)
+        call_log.recording_status = "failed"
+        call_log.save(update_fields=["recording_status"])
+        return False
