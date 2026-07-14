@@ -26,6 +26,10 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 STALE_CALL_MINUTES = 3      # dial happened, relay never connected → treat as no-answer
+LIVE_SESSION_MAX_SILENCE_SECONDS = 300  # a live session must heartbeat at least this often
+                                        # (state.save() on every relay message) or it stops
+                                        # protecting its call — bounds a crashed/orphaned
+                                        # in-memory session from blocking the sweep forever
 RETRY_DELAY = timedelta(hours=2)
 RETRY_MAX = 2               # retries AFTER the first attempt (so 3 dials max)
 REMINDER_WINDOW_MIN = 30
@@ -67,27 +71,51 @@ def mark_no_answer(call, now=None):
 def _sweep_stale_calls(now):
     """Detect never-answered dials and mark lead + call 'didn't pick up' with a retry.
 
-    A LIVE call also has status='ongoing' and an empty transcript (the transcript is only
-    written at hangup), so leads with an active relay session are skipped — otherwise any
-    conversation longer than STALE_CALL_MINUTES would be killed mid-call. Session visibility
-    requires running inside the relay process (default) or Redis-backed sessions when using
-    `manage.py run_scheduler` as a separate process."""
+    Provider webhooks are the final authority on call status: a hangup webhook already
+    flips CallLog.status away from "ongoing" (see api.views.telnyx_webhook), so this sweep
+    only ever considers rows no webhook has resolved yet — an ongoing, empty-transcript row
+    genuinely in progress (the transcript is only written at hangup) vs. one that was
+    actually never answered. For that ambiguous window, a live relay session is the
+    disambiguating signal, checked two ways:
+
+      1. Exact call-id match (CallLog.retell_call_id == "{provider}:{session.call_sid}")
+         when the two id systems align — the precise signal, immune to two overlapping
+         calls sharing one lead.
+      2. Falling back to lead_id, bounded by how recently that session actually
+         heartbeated (LIVE_SESSION_MAX_SILENCE_SECONDS) rather than trusting mere
+         presence in the registry — needed because Telnyx's outbound dial-time call id
+         differs from its relay-websocket id (voice/state.py's _session_summary), so
+         exact-id matching alone would silently stop protecting live Telnyx outbound calls.
+
+    Session visibility requires running inside the relay process (default) or Redis-backed
+    sessions when using `manage.py run_scheduler` as a separate process."""
     from crm.models import CallLog
 
     try:
         from voice import state
 
-        live_leads = state.active_lead_ids()
+        live = state.active_sessions()
     except Exception:
         logger.exception("scheduler: could not read active sessions — skipping sweep")
         return 0
 
+    live_exact_keys = {s["exact_key"] for s in live if s["exact_key"]}
+    live_lead_heartbeats: dict[int, float] = {}
+    for s in live:
+        if s["lead_id"] is not None:
+            live_lead_heartbeats[s["lead_id"]] = max(
+                live_lead_heartbeats.get(s["lead_id"], 0.0), s["last_activity"])
+
     cutoff = now - timedelta(minutes=STALE_CALL_MINUTES)
+    now_epoch = now.timestamp()
     stale = CallLog.objects.filter(status="ongoing", transcript="", created_at__lt=cutoff)
     handled = 0
     for call in stale.select_related("lead"):
-        if call.lead_id and call.lead_id in live_leads:
-            continue  # relay session is live — the call is genuinely in progress
+        if call.retell_call_id in live_exact_keys:
+            continue  # exact match — unambiguously this call's own live session
+        heartbeat = live_lead_heartbeats.get(call.lead_id) if call.lead_id else None
+        if heartbeat is not None and (now_epoch - heartbeat) < LIVE_SESSION_MAX_SILENCE_SECONDS:
+            continue  # a live session for this lead heartbeated recently — treat as in progress
         mark_no_answer(call, now)
         handled += 1
     if handled:
@@ -102,8 +130,8 @@ def _no_answer_followup(lead):
         from crm.tasks import send_email_task, send_sms_task
 
         ctx = {"first_name": lead.first_name}
-        send_sms_task(lead.id, Message.Kind.NO_ANSWER, ctx)
-        send_email_task(lead.id, "no_answer", ctx)
+        send_sms_task.delay(lead.id, Message.Kind.NO_ANSWER, ctx)
+        send_email_task.delay(lead.id, "no_answer", ctx)
     except Exception:
         logger.exception("no-answer follow-up failed for lead %s", lead.id)
 
@@ -157,8 +185,8 @@ def _send_30min_reminders(now):
             "reschedule_url": appt.manage_url,
             "meet_link": appt.meet_link or "",
         }
-        send_email_task(appt.lead_id, "reminder_30m", ctx, appt.id)
-        send_sms_task(appt.lead_id, Message.Kind.REMINDER_30M, ctx, appt.id)
+        send_email_task.delay(appt.lead_id, "reminder_30m", ctx, appt.id)
+        send_sms_task.delay(appt.lead_id, Message.Kind.REMINDER_30M, ctx, appt.id)
         sent += 1
     if sent:
         logger.info("scheduler: sent %d 30-minute reminder(s)", sent)

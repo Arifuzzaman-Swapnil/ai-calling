@@ -62,16 +62,25 @@ def send_email_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | No
     usage.record(getattr(lead, "tenant", None), "email", 1)
 
 
-def notify_booking(appointment, *, kind="confirmation", email_kind=None):
+@shared_task
+def notify_booking_task(appointment_id: int, *, kind="confirmation", email_kind=None):
     """
-    Fire the SMS + email for a booking event (confirmation / reschedule / cancel).
-    Central helper so every booking path sends both channels consistently.
+    Fire the SMS + email for a booking event (confirmation / reschedule / cancel), and push
+    the Google Calendar event first if connected. Runs entirely in a worker — the caller
+    (voice tool handler on the live-call thread, or an HTTP request thread) never blocks on
+    Google/Twilio/SMTP network calls. Takes an id, not the ORM object, per Celery convention
+    (task args must be serializable, and a worker may run in a different process).
 
     Also the single hook for Google Calendar two-way sync: if the tenant's Google account
     is connected, the booking is pushed as a Calendar event with a **Google Meet link**
     (create on first confirmation, patch on reschedule), and the link is included in the
-    messages so both the lead and the user can join.
+    messages so both the lead and the user can join. The calendar push runs BEFORE the
+    messages are rendered so meet_link reflects what was actually just created — the two
+    steps must stay in this order within one task, not two independently-scheduled ones.
     """
+    appointment = Appointment.objects.filter(id=appointment_id).select_related("lead").first()
+    if not appointment:
+        return
     lead = appointment.lead
 
     # ── Google Calendar push + Meet link (best-effort, never blocks messaging) ──
@@ -109,8 +118,25 @@ def notify_booking(appointment, *, kind="confirmation", email_kind=None):
     }
     # SMS uses Message.Kind values; email may use the same or a special key.
     sms_kind = kind if kind in dict(Message.Kind.choices) else Message.Kind.CONFIRMATION
-    send_sms_task(lead.id, sms_kind, ctx, appointment.id)
-    send_email_task(lead.id, email_kind or kind, ctx, appointment.id)
+    send_sms_task.delay(lead.id, sms_kind, ctx, appointment.id)
+    send_email_task.delay(lead.id, email_kind or kind, ctx, appointment.id)
+
+
+def notify_booking(appointment, *, kind="confirmation", email_kind=None):
+    """Dispatch notify_booking_task to a worker once the current transaction commits (fires
+    immediately if no transaction is open) — every existing call site (voice tools, REST
+    booking/reschedule views) keeps working unchanged; only the sync-vs-async dispatch
+    point moves here.
+
+    Test-writer note: Django's TestCase wraps each test in a transaction that's rolled back,
+    never committed — on_commit() callbacks registered inside one never fire. A test that
+    needs to assert on notify_booking_task's effects should use
+    django.test.TestCase.captureOnCommitCallbacks (or call notify_booking_task directly)."""
+    from django.db import transaction
+
+    transaction.on_commit(
+        lambda: notify_booking_task.delay(appointment.id, kind=kind, email_kind=email_kind)
+    )
 
 
 @shared_task
@@ -119,6 +145,18 @@ def sync_sheets_task():
     from crm.services.sheets_sync import sync_all
 
     return sync_all()
+
+
+@shared_task
+def run_scheduler_tick_task():
+    """Beat-scheduled entry point for the existing DB-driven scheduler (stale-call sweep,
+    due retries, 30-min reminders) — see crm.services.scheduler.run_pending, unchanged.
+    In production this is the durable alternative to the thread embedded in the relay
+    process (SCHEDULER_ENABLED=False there disables the thread so this doesn't double-run
+    the same tick); a worker restart doesn't lose a tick the way a killed thread would."""
+    from crm.services import scheduler
+
+    return scheduler.run_pending()
 
 
 # No-answer retry backoff (spec §3.1): attempt 2 → +12m, attempt 3 → +24h.
@@ -145,6 +183,6 @@ def retry_call_task(lead_id: int, attempt: int):
         return
     if attempt > 3:
         # Exhausted voice attempts → switch to SMS follow-up.
-        send_sms_task(lead_id, Message.Kind.NO_ANSWER, {"first_name": lead.first_name})
+        send_sms_task.delay(lead_id, Message.Kind.NO_ANSWER, {"first_name": lead.first_name})
         return
     trigger_outbound_call(lead, call_type="follow-up")

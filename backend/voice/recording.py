@@ -177,19 +177,53 @@ def fetch_telnyx_recording(call_sid: str, lead_id=None, timeout_s: int = 60) -> 
         logger.exception("fetch_telnyx_recording failed for call %s", call_sid)
 
 
-def fetch_for_session(session) -> None:
+def fetch_for_session(call_sid: str, lead_id=None) -> None:
     """Post-hangup backstop for the relay's _finalize: derive the `v3:…` TeXML CallSid from
     the CallLog (the ws-session callSid is a useless UUID for Telnyx's recording API) and
     pull the recording. Outbound rows carry the dial-time `telnyx:v3:…` id; inbound rows
-    carry the UUID → nothing to derive, and the /voice/recording-callback path covers them."""
+    carry the UUID → nothing to derive, and the /voice/recording-callback path covers them.
+
+    Takes primitives, not a Session object — this is Celery-task-dispatched (see
+    fetch_for_session_task below) and task args must be JSON-serializable."""
     try:
-        call_log = find_call_log("telnyx", session.call_sid, lead_id=session.lead_id)
+        call_log = find_call_log("telnyx", call_sid, lead_id=lead_id)
         rid = getattr(call_log, "retell_call_id", "") or ""
         sid = rid.split(":", 1)[1] if rid.startswith("telnyx:") else ""
-        if sid and sid != session.call_sid:
-            fetch_telnyx_recording(sid, lead_id=session.lead_id)
+        if sid and sid != call_sid:
+            fetch_telnyx_recording(sid, lead_id=lead_id)
     except Exception:
-        logger.exception("fetch_for_session failed for call %s", session.call_sid)
+        logger.exception("fetch_for_session failed for call %s", call_sid)
+
+
+# ─────────────────────── Celery dispatch (durability across process restarts) ───────────────────────
+# The functions above are all "never raises" by design (best-effort against a long tail of
+# carrier-API quirks) and stay that way — these wrappers don't change their behavior, they
+# just move *where* the call happens: onto the broker-backed queue instead of a bare
+# threading.Thread, whose in-flight work is lost outright if the relay process restarts
+# before it runs. `bind=True`/`max_retries` are wired for forward compatibility (a future
+# change that lets the wrapped functions raise on transient errors gets automatic retry for
+# free); today's durability gain is the broker redelivering the task to another worker after
+# a crash, not exception-triggered retry. Callers pass a deterministic task_id so an
+# accidental duplicate dispatch for the same call is at least visible as the same task in
+# Celery's bookkeeping, not full duplicate-suppression (that's Phase 4's recording-hardening
+# job — checksum/dedup/retention).
+
+from celery import shared_task  # noqa: E402
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=10)
+def start_telnyx_recording_task(self, call_sid: str, lead_id=None):
+    start_telnyx_recording(call_sid, lead_id)
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=10)
+def fetch_telnyx_recording_task(self, call_sid: str, lead_id=None, timeout_s: int = 60):
+    fetch_telnyx_recording(call_sid, lead_id=lead_id, timeout_s=timeout_s)
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=10)
+def fetch_for_session_task(self, call_sid: str, lead_id=None):
+    fetch_for_session(call_sid, lead_id=lead_id)
 
 
 def store_recording(call_log, download_url: str, auth=None, headers=None) -> bool:

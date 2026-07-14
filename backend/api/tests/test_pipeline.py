@@ -159,7 +159,7 @@ class SchedulerTests(TestCase):
             sent2 = scheduler._send_30min_reminders(timezone.now())
         self.assertEqual(sent1, 1)
         self.assertEqual(sent2, 0)  # Message row exists → never re-sent
-        self.assertTrue(email.called)
+        self.assertTrue(email.delay.called)  # dispatched via Celery .delay(), not called directly
 
 
 class CallDirectionTests(TestCase):
@@ -421,3 +421,271 @@ class CallScriptShapeTests(TestCase):
         self.assertIn("busy", block)
         self.assertEqual(_script_context({}), "")
         self.assertEqual(_script_context(None), "")
+
+
+class ToolValidationTests(TestCase):
+    """Malformed tool-call arguments from the LLM must be rejected gracefully, never crash
+    the handler or fall through unvalidated via **kwargs (Phase 1a)."""
+
+    def setUp(self):
+        self.tenant = _tenant("tval")
+        self.lead = _lead(self.tenant, 90)
+
+    def _session(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(call_sid="cs-tv", lead_id=self.lead.id, tenant_id=self.tenant.id,
+                               phone=self.lead.phone, provider="telnyx", is_test=True,
+                               appointment_id=None)
+
+    def test_malformed_nested_args_rejected_gracefully(self):
+        from voice.tools import run_tool
+
+        result = run_tool(self._session(), "check_availability",
+                          {"date": {"nested": "object"}, "time": "2:00 PM"})
+        self.assertIsInstance(result, str)
+        self.assertIn("repeat", result.lower())
+
+    def test_unknown_extra_keys_ignored_not_rejected(self):
+        from voice.tools import run_tool
+
+        result = run_tool(self._session(), "lookup_info",
+                          {"query": "hours", "unexpected_key": {"a": 1}})
+        # The extra key is dropped (extra="ignore"); the declared field still validates.
+        self.assertNotIn("didn't quite catch", result)
+
+    def test_unknown_tool_name(self):
+        from voice.tools import run_tool
+
+        result = run_tool(self._session(), "not_a_real_tool", {})
+        self.assertIn("Unknown tool", result)
+
+
+class BookingErrorCodeTests(TestCase):
+    """BookingError carries a machine-readable `code` distinct from its free-text message,
+    so REST responses can build a stable contract instead of string-matching (Phase 1a)."""
+
+    def setUp(self):
+        self.tenant = _tenant("errcode")
+        self.lead = _lead(self.tenant, 91)
+
+    def test_slot_conflict_has_distinct_code(self):
+        slot = _next_business_slot()
+        booking.book_for_lead(lead=self.lead, start=slot, event_type=EventType.GENERAL,
+                              tz="America/New_York")
+        other = _lead(self.tenant, 191)
+        with self.assertRaises(scheduling.BookingError) as ctx:
+            scheduling.create_booking(lead=other, start=slot, event_type=EventType.GENERAL,
+                                      tz="America/New_York")
+        self.assertEqual(ctx.exception.code, "slot_conflict")
+
+    def test_too_soon_has_distinct_code(self):
+        from datetime import timedelta as td
+        from zoneinfo import ZoneInfo
+
+        ny = ZoneInfo("America/New_York")
+        tomorrow = (timezone.now().astimezone(ny) + td(days=1)).replace(
+            hour=11, minute=0, second=0, microsecond=0)
+        if tomorrow.weekday() < 5:
+            with self.assertRaises(scheduling.BookingError) as ctx:
+                scheduling.create_booking(lead=self.lead, start=tomorrow,
+                                          event_type=EventType.GENERAL, tz="America/New_York")
+            self.assertEqual(ctx.exception.code, "too_soon")
+
+    def test_invalid_start_time_has_distinct_code(self):
+        with self.assertRaises(scheduling.BookingError) as ctx:
+            scheduling.create_booking(lead=self.lead, start="not-a-date",
+                                      event_type=EventType.GENERAL, tz="America/New_York")
+        self.assertEqual(ctx.exception.code, "invalid_start_time")
+
+
+class LiveCallHeartbeatTests(TestCase):
+    """The stale-call sweep's live-session signal: exact call-id match (precise, immune to
+    two overlapping calls sharing one lead), and the lead-id fallback bounded by heartbeat
+    age rather than mere registry presence (Phase 1b)."""
+
+    def setUp(self):
+        self.tenant = _tenant("hb")
+        self.lead = _lead(self.tenant, 92)
+
+    def test_exact_key_match_protects_call_with_no_lead_match(self):
+        from crm.models import CallLog
+        from crm.services import scheduler
+        from voice import state
+
+        call = CallLog.objects.create(tenant=self.tenant, lead=self.lead, provider="telnyx",
+                                      retell_call_id="telnyx:v3:exact1", status="ongoing")
+        CallLog.objects.filter(id=call.id).update(
+            created_at=timezone.now() - timedelta(minutes=10))
+
+        # No lead_id on the session at all — only the exact call-id key can protect this
+        # call, isolating that code path from the lead-id fallback.
+        state.get_or_create("v3:exact1", lead_id=None, tenant_id=self.tenant.id,
+                            provider="telnyx")
+        try:
+            swept = scheduler._sweep_stale_calls(timezone.now())
+            call.refresh_from_db()
+            self.assertEqual(swept, 0)
+            self.assertEqual(call.status, "ongoing")
+        finally:
+            state.pop("v3:exact1")
+
+    def test_stale_heartbeat_lead_fallback_does_not_protect(self):
+        from crm.models import CallLog
+        from crm.services import scheduler
+        from voice import state
+
+        call = CallLog.objects.create(tenant=self.tenant, lead=self.lead, provider="telnyx",
+                                      retell_call_id="telnyx:different-id", status="ongoing")
+        CallLog.objects.filter(id=call.id).update(
+            created_at=timezone.now() - timedelta(minutes=10))
+
+        session = state.get_or_create("relay-uuid-old", lead_id=str(self.lead.id))
+        # Simulate an orphaned/crashed session that never heartbeated again after creation.
+        session.last_activity = (
+            timezone.now().timestamp() - scheduler.LIVE_SESSION_MAX_SILENCE_SECONDS - 60)
+        try:
+            swept = scheduler._sweep_stale_calls(timezone.now())
+            call.refresh_from_db()
+            self.assertEqual(swept, 1)
+            self.assertEqual(call.status, "no_answer")
+        finally:
+            state.pop("relay-uuid-old")
+
+    def test_recent_heartbeat_lead_fallback_protects(self):
+        from crm.models import CallLog
+        from crm.services import scheduler
+        from voice import state
+
+        call = CallLog.objects.create(tenant=self.tenant, lead=self.lead, provider="telnyx",
+                                      retell_call_id="telnyx:different-id2", status="ongoing")
+        CallLog.objects.filter(id=call.id).update(
+            created_at=timezone.now() - timedelta(minutes=10))
+
+        state.get_or_create("relay-uuid-fresh", lead_id=str(self.lead.id))
+        try:
+            swept = scheduler._sweep_stale_calls(timezone.now())
+            call.refresh_from_db()
+            self.assertEqual(swept, 0)
+            self.assertEqual(call.status, "ongoing")
+        finally:
+            state.pop("relay-uuid-fresh")
+
+
+class CeleryDispatchTests(TestCase):
+    """Background work (SMS/email/Google Calendar) is dispatched through Celery's task
+    machinery (.delay()/.apply_async()), not called directly — durable once a real worker
+    is in the loop, still synchronous in eager-mode dev/test (Phase 1c)."""
+
+    def setUp(self):
+        self.tenant = _tenant("celery")
+        self.lead = _lead(self.tenant, 93)
+
+    def test_no_answer_followup_dispatches_via_delay(self):
+        from unittest.mock import patch
+
+        from crm.services.scheduler import _no_answer_followup
+
+        with patch("crm.tasks.send_sms_task") as sms, patch("crm.tasks.send_email_task") as email:
+            _no_answer_followup(self.lead)
+        self.assertTrue(sms.delay.called)
+        self.assertTrue(email.delay.called)
+        self.assertFalse(sms.called)    # never invoked directly, only via .delay
+        self.assertFalse(email.called)
+
+    def test_notify_booking_dispatches_after_transaction_commit(self):
+        from unittest.mock import patch
+
+        from crm.tasks import notify_booking
+
+        slot = _next_business_slot()
+        appt = Appointment.objects.create(
+            tenant=self.tenant, lead=self.lead, event_type=EventType.GENERAL,
+            start_time=slot, timezone="America/New_York", status="booked",
+        )
+        # Order matters: patch must be the OUTER context manager so it's still active when
+        # captureOnCommitCallbacks' own __exit__ runs the captured callback (context
+        # managers exit in reverse/LIFO order — patch entered first exits last).
+        with patch("crm.tasks.notify_booking_task") as task, \
+             self.captureOnCommitCallbacks(execute=True):
+            notify_booking(appt, kind="confirmation")
+        task.delay.assert_called_once_with(appt.id, kind="confirmation", email_kind=None)
+
+
+class HealthWorkersTests(TestCase):
+    """GET /api/health/workers reports the Celery worker pool's reachability — the runtime
+    counterpart to the boot-time CELERY_ENABLED guard, checkable continuously (Phase 1c)."""
+
+    def test_eager_mode_reports_healthy_no_workers(self):
+        from rest_framework.test import APIClient
+
+        resp = APIClient().get("/api/health/workers")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.data["healthy"])
+        self.assertFalse(resp.data["celery_enabled"])
+
+    def test_celery_enabled_but_unreachable_returns_503(self):
+        from unittest.mock import MagicMock, patch
+
+        from rest_framework.test import APIClient
+
+        mock_inspect = MagicMock()
+        mock_inspect.ping.side_effect = ConnectionError("no broker")
+        with patch("django.conf.settings.CELERY_ENABLED", True), \
+             patch("config.celery.app.control.inspect", return_value=mock_inspect):
+            resp = APIClient().get("/api/health/workers")
+        self.assertEqual(resp.status_code, 503)
+        self.assertFalse(resp.data["healthy"])
+
+    def test_celery_enabled_workers_respond_healthy(self):
+        from unittest.mock import MagicMock, patch
+
+        from rest_framework.test import APIClient
+
+        mock_inspect = MagicMock()
+        mock_inspect.ping.return_value = {"worker1@host": {"ok": "pong"}}
+        with patch("django.conf.settings.CELERY_ENABLED", True), \
+             patch("config.celery.app.control.inspect", return_value=mock_inspect):
+            resp = APIClient().get("/api/health/workers")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.data["healthy"])
+        self.assertEqual(resp.data["workers"], ["worker1@host"])
+
+
+class CeleryProductionGuardTests(TestCase):
+    """Production (DJANGO_DEBUG=False) refuses to boot with Celery disabled (Phase 1c).
+    Verified via a subprocess: Django settings load once per process, so this can't be
+    exercised by reimporting config.settings in-process."""
+
+    def _run(self, *, debug: str, celery_enabled: str):
+        import os
+        import subprocess
+        import sys
+
+        backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        env = os.environ.copy()
+        env["DJANGO_SETTINGS_MODULE"] = "config.settings"
+        env["DJANGO_DEBUG"] = debug
+        env["CELERY_ENABLED"] = celery_enabled
+        # Force-set (not setdefault): the inherited environment may carry the literal
+        # dev-insecure defaults these settings.py guards reject in production, which would
+        # make this test fail for the wrong reason.
+        env["DJANGO_SECRET_KEY"] = "test-secret-key-not-the-dev-insecure-default-value"
+        env["FIELD_ENCRYPTION_KEY"] = "wsGnUDknEMIqyOXUmrY6kuR0oJY9tXrPsqZ12AmNzp0="
+        return subprocess.run(
+            [sys.executable, "-c", "import django; django.setup()"],
+            cwd=backend_dir, env=env, capture_output=True, text=True, timeout=30,
+        )
+
+    def test_boot_fails_without_celery_in_production(self):
+        result = self._run(debug="False", celery_enabled="False")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CELERY_ENABLED must be true in production", result.stderr)
+
+    def test_boot_succeeds_with_celery_enabled_in_production(self):
+        result = self._run(debug="False", celery_enabled="True")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_boot_succeeds_in_debug_regardless_of_celery(self):
+        result = self._run(debug="True", celery_enabled="False")
+        self.assertEqual(result.returncode, 0, result.stderr)

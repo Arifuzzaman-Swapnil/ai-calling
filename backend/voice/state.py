@@ -12,6 +12,7 @@ write-back for Redis). `pop()` finalizes and removes it.
 """
 import json
 import logging
+import time
 from dataclasses import asdict, dataclass, field
 
 from django.conf import settings
@@ -34,6 +35,7 @@ class Session:
     summary: str = ""   # agent's end-of-call recap (from send_notification) → folded into CallLog
     ended: bool = False
     is_test: bool = False   # browser "Test your agent" — sandbox (no real Appointment/CallLog writes)
+    last_activity: float = 0.0  # epoch seconds — refreshed on every relay message, not just setup/final
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))
@@ -77,12 +79,16 @@ def get_or_create(call_sid: str, **kw) -> Session:
     s = _SESSIONS.get(call_sid)
     if s is None:
         s = Session(call_sid=call_sid, **kw)
+        s.last_activity = time.time()
         _SESSIONS[call_sid] = s
     return s
 
 
 def save(session: Session) -> None:
-    """Persist a session. No-op for in-memory (object is shared); write-back for Redis."""
+    """Persist a session. No-op for in-memory (object is shared); write-back for Redis.
+    Always stamps last_activity, so every save() call site — setup, each prompt (interim
+    AND final), interrupt — doubles as the call's heartbeat for the stale-call sweep."""
+    session.last_activity = time.time()
     if _USE_REDIS:
         _redis.set(_KEY.format(session.call_sid), session.to_json(), ex=settings.VOICE_SESSION_TTL)
 
@@ -96,27 +102,50 @@ def pop(call_sid: str) -> Session | None:
     return _SESSIONS.pop(call_sid, None)
 
 
-def active_lead_ids() -> set[int]:
-    """Lead ids with a live relay session. The stale-call sweep checks this so a call
-    that is genuinely in progress (transcript arrives only at hangup) is never marked
-    no-answer mid-conversation. Telnyx exposes different ids at dial time vs. relay
-    setup, so leads — not call sids — are the reliable join key."""
-    # NOTE: session.lead_id arrives as a STRING (TeXML customParameters) — normalize to
-    # int so the sweep's DB comparison (integer lead_id) actually matches.
-    ids: set[int] = set()
+def _session_summary(data: dict) -> dict:
+    """Reduce a session's raw fields to what the stale-call sweep needs to identify it."""
+    lead_id = data.get("lead_id")
+    try:
+        lead_id = int(lead_id) if lead_id else None
+    except (TypeError, ValueError):
+        lead_id = None
+    provider, call_sid = data.get("provider") or "", data.get("call_sid") or ""
+    return {
+        # Matches CallLog.retell_call_id's "{provider}:{call_sid}" format exactly — but
+        # ONLY when the provider's dial-time id and the relay-websocket id are the same
+        # value. Telnyx exposes two different ids for one outbound call (the `v3:…` TeXML
+        # CallSid the CallLog row is keyed by, vs. the UUID the websocket `setup` message
+        # carries — see voice/recording.py's find_call_log for the same problem solved
+        # the same way), so this key legitimately won't match for Telnyx outbound calls;
+        # lead_id below is the fallback that works across both id systems.
+        "exact_key": f"{provider}:{call_sid}" if provider and call_sid else "",
+        "lead_id": lead_id,
+        "last_activity": data.get("last_activity") or 0.0,
+    }
+
+
+def active_sessions() -> list[dict]:
+    """Live (non-ended) relay sessions, summarized for the stale-call sweep: an exact call
+    key (matches CallLog.retell_call_id when the two id systems align), a lead_id fallback
+    (the reliable cross-provider join key — see _session_summary), and last_activity (epoch
+    seconds, refreshed by every state.save() — i.e. every relay message, not just setup and
+    the final transcript) so a call that's genuinely still in progress isn't misclassified
+    as no-answer, and a session's protection doesn't outlive its own heartbeat."""
+    out: list[dict] = []
     if _USE_REDIS:
         try:
             for key in _redis.scan_iter(match=_KEY.format("*")):
-                data = json.loads(_redis.get(key) or "{}")
-                if data.get("lead_id") and not data.get("ended"):
-                    ids.add(int(data["lead_id"]))
+                raw = _redis.get(key)
+                if not raw:
+                    continue
+                data = json.loads(raw)
+                if data.get("ended"):
+                    continue
+                out.append(_session_summary(data))
         except Exception:
-            logger.exception("active_lead_ids: redis scan failed")
-        return ids
+            logger.exception("active_sessions: redis scan failed")
+        return out
     for s in _SESSIONS.values():
-        if s.lead_id and not s.ended:
-            try:
-                ids.add(int(s.lead_id))
-            except (TypeError, ValueError):
-                continue
-    return ids
+        if not s.ended:
+            out.append(_session_summary(asdict(s)))
+    return out

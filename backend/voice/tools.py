@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.utils import timezone as djtz
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 # Reuse the helpers + mappers already written for the REST function views.
 from api.views import (
@@ -119,6 +120,56 @@ OPENAI_TOOLS = [
 ]
 
 
+# ─────────────────────────── tool argument validation ───────────────────────────
+# The LLM's function-calling JSON is untrusted input (it's model output, not a fixed
+# contract) — a malformed field (wrong type, garbage nesting) must never reach a handler
+# as a raw kwarg. Extra keys are ignored rather than rejected: a stray field the model
+# adds shouldn't fail an otherwise-fine call.
+
+class _ToolArgs(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+
+class _CheckAvailabilityArgs(_ToolArgs):
+    date: str = ""
+    time: str = ""
+
+
+class _BookAppointmentArgs(_ToolArgs):
+    date: str = ""
+    time: str = ""
+    name: str = ""
+    email: str = ""
+    summary: str = ""
+
+
+class _ConfirmBookingArgs(_ToolArgs):
+    pass
+
+
+class _RescheduleAppointmentArgs(_ToolArgs):
+    date: str = ""
+    time: str = ""
+
+
+class _SendNotificationArgs(_ToolArgs):
+    summary: str = ""
+
+
+class _LookupInfoArgs(_ToolArgs):
+    query: str = ""
+
+
+_ARG_SCHEMAS = {
+    "check_availability": _CheckAvailabilityArgs,
+    "book_appointment": _BookAppointmentArgs,
+    "reschedule_appointment": _RescheduleAppointmentArgs,
+    "confirm_booking": _ConfirmBookingArgs,
+    "send_notification": _SendNotificationArgs,
+    "lookup_info": _LookupInfoArgs,
+}
+
+
 # ─────────────────────────── lead resolution ───────────────────────────
 
 def _session_tenant(session):
@@ -131,7 +182,10 @@ def get_lead(session) -> Lead | None:
     """Resolve the session's lead by id, else by phone (create if needed), tenant-scoped."""
     tenant = _session_tenant(session)
     if session.lead_id:
-        lead = Lead.objects.filter(id=session.lead_id).first()
+        qs = Lead.objects.filter(id=session.lead_id)
+        if tenant is not None:
+            qs = qs.filter(tenant=tenant)
+        lead = qs.first()
         if lead:
             return lead
     e164 = normalize_phone(session.phone) if session.phone else None
@@ -258,6 +312,13 @@ def _book_appointment(session, date="", time="", name="", email="", summary="", 
         return "The booking didn't go through. Offer to try another time."
 
     session.appointment_id = appt.id
+    from tenants import audit
+
+    audit.log(
+        "appointment.book", tenant=getattr(lead, "tenant", None),
+        target_type="appointment", target_id=appt.id, lead_id=lead.id,
+        is_test=is_test, via="voice_tool",
+    )
     when = _speak_when(appt.start_time, tz, lead)
     if is_test:
         return f"BOOKED for {when} (test appointment saved; no real text/email is sent in test mode)."
@@ -294,6 +355,12 @@ def _reschedule_appointment(session, date="", time="", **_):
         return "That time isn't available and nothing is open soon. Offer a team follow-up."
 
     session.appointment_id = appt.id
+    from tenants import audit
+
+    audit.log(
+        "appointment.reschedule", tenant=getattr(appt, "tenant", None),
+        target_type="appointment", target_id=appt.id, lead_id=lead.id, via="voice_tool",
+    )
     if not getattr(session, "is_test", False):
         from crm.tasks import notify_booking
 
@@ -352,8 +419,18 @@ def run_tool(session, name: str, args: dict) -> str:
     handler = _HANDLERS.get(name)
     if not handler:
         return f"Unknown tool {name}."
+
+    schema = _ARG_SCHEMAS.get(name)
+    validated_args = {}
+    if schema is not None:
+        try:
+            validated_args = schema.model_validate(args or {}).model_dump()
+        except ValidationError as exc:
+            logger.warning("tool %s received malformed arguments (raw=%r): %s", name, args, exc)
+            return "I didn't quite catch that — could you repeat the day and time?"
+
     try:
-        return handler(session, **(args or {}))
+        return handler(session, **validated_args)
     except scheduling.BookingError as exc:
         logger.info("tool %s booking error: %s", name, exc)
         return f"That time isn't available ({exc}). Offer another time."

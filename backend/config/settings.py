@@ -293,11 +293,24 @@ KB = {
 CALL_WINDOW_START_HOUR = env("CALL_WINDOW_START_HOUR")
 CALL_WINDOW_END_HOUR = env("CALL_WINDOW_END_HOUR")
 
-# ─── Celery (optional in MVP) ───
+# ─── Celery (optional in MVP; REQUIRED once DEBUG=False) ───
 CELERY_ENABLED = env("CELERY_ENABLED")
 CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="redis://localhost:6379/0")
 CELERY_RESULT_BACKEND = env("CELERY_RESULT_BACKEND", default="redis://localhost:6379/1")
-# When Celery is disabled, tasks execute eagerly (synchronously) — no worker needed.
+# When Celery is disabled, tasks execute eagerly (synchronously) — no worker needed. That's
+# fine for local dev, but in production it means SMS/email/Google Calendar/recording network
+# calls block whatever thread triggered them (the live-call websocket, an HTTP request) —
+# refuse to boot rather than silently degrade to that. Broker/worker *reachability* (as
+# opposed to this static flag) is a runtime concern, checked continuously by
+# /api/health/workers, not a one-time boot check.
+if not DEBUG and not CELERY_ENABLED:
+    from django.core.exceptions import ImproperlyConfigured
+
+    raise ImproperlyConfigured(
+        "CELERY_ENABLED must be true in production (DJANGO_DEBUG=False) — background work "
+        "(SMS, email, Google Calendar, call recording) must run on a durable worker queue, "
+        "not synchronously on the request/call thread."
+    )
 CELERY_TASK_ALWAYS_EAGER = not CELERY_ENABLED
 
 LOGGING = {

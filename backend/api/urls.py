@@ -4,6 +4,7 @@ from api import views
 
 urlpatterns = [
     path("health", views.health, name="health"),
+    path("health/workers", views.health_workers, name="health-workers"),
 
     # ── Retell / intake (write) ──
     path("leads/intake", views.leads_intake, name="leads-intake"),

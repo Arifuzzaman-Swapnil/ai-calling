@@ -169,18 +169,17 @@ async def twiml(request: Request):
     )
     # Start call recording HERE, not at websocket setup: this TeXML fetch carries the
     # `v3:…` CallSid that Telnyx's recording API requires — the ws setup callSid is a UUID
-    # it rejects (422, confirmed live). Covers inbound and outbound alike. Best-effort
-    # daemon thread so the TwiML response is never delayed.
+    # it rejects (422, confirmed live). Covers inbound and outbound alike. Dispatched to a
+    # Celery worker (not a bare thread) so the TwiML response is never delayed AND the work
+    # survives a relay-process restart.
     if provider == "telnyx" and call_sid:
-        import threading
+        from voice.recording import start_telnyx_recording_task
 
-        from voice import recording
-
-        threading.Thread(
-            target=recording.start_telnyx_recording,
+        await asyncio.to_thread(
+            start_telnyx_recording_task.apply_async,
             args=(call_sid, resolved_lead_id),
-            daemon=True,
-        ).start()
+            task_id=f"start-recording:telnyx:{call_sid}",
+        )
     return Response(content=xml, media_type="text/xml")
 
 
@@ -198,15 +197,13 @@ async def recording_callback(request: Request):
     call_sid = request.query_params.get("call_sid", "")
     lead_id = request.query_params.get("lead_id") or None
     if call_sid:
-        import threading
+        from voice.recording import fetch_telnyx_recording_task
 
-        from voice import recording
-
-        threading.Thread(
-            target=recording.fetch_telnyx_recording,
+        await asyncio.to_thread(
+            fetch_telnyx_recording_task.apply_async,
             args=(call_sid, lead_id),
-            daemon=True,
-        ).start()
+            task_id=f"fetch-recording:telnyx:{call_sid}",
+        )
     return {"received": True}
 
 
@@ -291,7 +288,11 @@ async def relay(ws: WebSocket):
                 text = msg.get("voicePrompt", "") or ""
                 if not msg.get("last", True):
                     # Interim transcript: keep the most complete partial and wait for the final.
+                    # Still heartbeats (state.save stamps last_activity) — a long uninterrupted
+                    # utterance must keep protecting the call from the stale-call sweep, not
+                    # just the moment a final transcript lands.
                     partial = text or partial
+                    await asyncio.to_thread(state.save, session)
                     continue
                 # Final turn: prefer the provider's complete utterance, fall back to the last
                 # interim if the final arrived empty (so partial speech is never dropped).
@@ -341,12 +342,16 @@ def _finalize(session):
     except Exception:
         logger.exception("post-call save failed")
     # Post-hangup backstop pull of the call recording (Telnyx) in case the
-    # RecordingStatusCallback never lands. Daemon thread: polling can take up to a minute
-    # and must not hold the websocket-teardown thread. fetch_for_session derives the real
+    # RecordingStatusCallback never lands. Dispatched to a Celery worker — polling can take
+    # up to a minute and must not hold the websocket-teardown thread, and (unlike a bare
+    # thread) the work survives a relay-process restart. fetch_for_session derives the real
     # `v3:…` CallSid from the CallLog — the ws session's callSid is a UUID Telnyx rejects.
+    # _finalize runs sync (inside asyncio.to_thread already), so apply_async is called
+    # directly rather than awaited.
     if getattr(session, "provider", "") == "telnyx" and not getattr(session, "is_test", False):
-        import threading
+        from voice.recording import fetch_for_session_task
 
-        from voice import recording
-
-        threading.Thread(target=recording.fetch_for_session, args=(session,), daemon=True).start()
+        fetch_for_session_task.apply_async(
+            args=(session.call_sid, session.lead_id),
+            task_id=f"fetch-for-session:telnyx:{session.call_sid}",
+        )

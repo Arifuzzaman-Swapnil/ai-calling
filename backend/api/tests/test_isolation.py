@@ -358,3 +358,95 @@ class TenantCallLogIsolationTests(TestCase):
         self.assertNotIn(self.log_b.id, a_ids)
         self.assertIn(self.log_b.id, b_ids)
         self.assertNotIn(self.log_a.id, b_ids)
+
+
+class VoiceToolTenantIsolationTests(TestCase):
+    """The voice-call path (tools.get_lead, postcall.save_call, the Retell webhook) must
+    never resolve a lead belonging to a different tenant than the session/webhook claims,
+    even when a crafted/mistaken lead_id from another tenant is supplied (Phase 1a fix —
+    these previously did `Lead.objects.filter(id=session.lead_id)` with no tenant filter)."""
+
+    def setUp(self):
+        self.tenant_a, self.user_a = _make_tenant("vt_a")
+        self.tenant_b, self.user_b = _make_tenant("vt_b")
+        self.lead_a = _make_lead(self.tenant_a, 600)
+        self.lead_b = _make_lead(self.tenant_b, 601)
+        # _make_lead's "555" area code fails phonenumbers.is_valid_number() (555 isn't a
+        # real assigned NANP area code) — override with a normalizable number so the
+        # phone-fallback path below (which round-trips through normalize_phone) works.
+        self.lead_a.phone = "+12025550600"
+        self.lead_a.save(update_fields=["phone"])
+
+    def _session(self, **over):
+        from types import SimpleNamespace
+
+        base = dict(call_sid="cs-iso", lead_id=None, tenant_id=None, phone="",
+                    provider="telnyx", is_test=False, transcript=[])
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    def test_get_lead_cross_tenant_id_falls_back_to_same_tenant_match(self):
+        from voice.tools import get_lead
+
+        # Session claims tenant A but supplies tenant B's lead id (spoofed/stale lead_id).
+        session = self._session(lead_id=self.lead_b.id, tenant_id=self.tenant_a.id,
+                                phone=self.lead_a.phone)
+        lead = get_lead(session)
+        # Must not resolve to tenant B's lead — falls back to the phone-based lookup,
+        # scoped to tenant A, which finds lead_a.
+        self.assertIsNotNone(lead)
+        self.assertEqual(lead.id, self.lead_a.id)
+        self.assertNotEqual(lead.id, self.lead_b.id)
+
+    def test_get_lead_cross_tenant_id_no_fallback_never_leaks(self):
+        from voice.tools import get_lead
+
+        session = self._session(lead_id=self.lead_b.id, tenant_id=self.tenant_a.id,
+                                phone="+12025559999")
+        lead = get_lead(session)
+        # No existing tenant-A lead matches this phone → a NEW lead is created for tenant A;
+        # tenant B's lead is never returned.
+        self.assertIsNotNone(lead)
+        self.assertNotEqual(lead.id, self.lead_b.id)
+        self.assertEqual(lead.tenant_id, self.tenant_a.id)
+
+    def test_save_call_cross_tenant_lead_id_writes_nothing(self):
+        from voice.postcall import save_call
+
+        session = self._session(lead_id=self.lead_b.id, tenant_id=self.tenant_a.id,
+                                transcript=[("user", "hi")])
+        before = CallLog.objects.count()
+        save_call(session)
+        # Cross-tenant lead_id resolves to nothing under tenant A → save_call bails out
+        # early rather than silently attaching the call to tenant B's lead.
+        self.assertEqual(CallLog.objects.count(), before)
+        self.assertFalse(CallLog.objects.filter(lead=self.lead_b).exists())
+
+    def test_retell_webhook_cross_tenant_metadata_rejected(self):
+        payload = {
+            "event": "call_analyzed",
+            "call": {
+                "call_id": "retell-cross-1",
+                "metadata": {"lead_id": str(self.lead_b.id), "tenant_id": str(self.tenant_a.id)},
+                "call_analysis": {},
+            },
+        }
+        with patch("api.views.verify_retell_webhook", return_value=True):
+            resp = APIClient().post("/api/webhooks/retell", payload, format="json")
+        self.assertEqual(resp.status_code, 404)
+        self.assertFalse(CallLog.objects.filter(retell_call_id="retell-cross-1").exists())
+
+    def test_retell_webhook_correct_tenant_still_works(self):
+        payload = {
+            "event": "call_analyzed",
+            "call": {
+                "call_id": "retell-correct-1",
+                "metadata": {"lead_id": str(self.lead_a.id), "tenant_id": str(self.tenant_a.id)},
+                "call_analysis": {"call_summary": "ok"},
+            },
+        }
+        with patch("api.views.verify_retell_webhook", return_value=True):
+            resp = APIClient().post("/api/webhooks/retell", payload, format="json")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(CallLog.objects.filter(retell_call_id="retell-correct-1",
+                                               tenant=self.tenant_a).exists())

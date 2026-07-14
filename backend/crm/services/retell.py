@@ -72,7 +72,10 @@ def trigger_outbound_call(lead, call_type: str = "qualify") -> dict:
             to_number=lead.phone,
             override_agent_id=settings.RETELL["AGENT_ID"] or None,
             retell_llm_dynamic_variables=build_dynamic_variables(lead),
-            metadata={"lead_id": str(lead.id), "call_type": call_type},
+            metadata={
+                "lead_id": str(lead.id), "call_type": call_type,
+                "tenant_id": str(lead.tenant_id) if lead.tenant_id else "",
+            },
         )
     except Exception as exc:  # network/SDK/credential error
         logger.exception("Retell call creation failed for lead %s", lead.id)

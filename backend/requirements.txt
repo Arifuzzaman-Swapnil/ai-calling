@@ -14,6 +14,7 @@ openai==1.51.0
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
 websockets==12.0
+pydantic==2.13.4           # voice tool argument validation (voice/tools.py) — also a fastapi dep
 
 # Knowledge base RAG (website HTML → text) — Part N
 beautifulsoup4==4.12.3

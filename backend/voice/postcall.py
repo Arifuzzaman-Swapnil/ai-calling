@@ -12,7 +12,15 @@ logger = logging.getLogger(__name__)
 
 def save_call(session):
     """Write the transcript + disposition + lead score after a voice call ends."""
-    lead = Lead.objects.filter(id=session.lead_id).first() if session.lead_id else None
+    lead = None
+    if session.lead_id:
+        from voice import tenancy
+
+        session_tenant = tenancy.resolve_tenant(getattr(session, "tenant_id", None))
+        qs = Lead.objects.filter(id=session.lead_id)
+        if session_tenant is not None:
+            qs = qs.filter(tenant=session_tenant)
+        lead = qs.first()
     if not lead:
         return
 
@@ -114,7 +122,7 @@ def _post_call_sms(lead, session, summary: str):
             ctx["when"] = local.strftime("%A %b %d, %I:%M %p").replace(" 0", " ")
             ctx["event_type"] = appt.get_event_type_display()
             ctx["meet_link"] = appt.meet_link or ""
-        send_sms_task(lead.id, Message.Kind.POST_CALL, ctx, session.appointment_id)
+        send_sms_task.delay(lead.id, Message.Kind.POST_CALL, ctx, session.appointment_id)
     except Exception:
         logger.exception("post-call SMS failed for lead %s", lead.id)
 

@@ -20,7 +20,15 @@ from crm.models import Appointment, EventType, TimeOff
 
 
 class BookingError(Exception):
-    """Raised when a slot can't be booked (taken / outside hours / bad input)."""
+    """Raised when a slot can't be booked (taken / outside hours / bad input).
+
+    Carries a machine-readable `code` alongside the human-readable message so callers
+    (REST views, voice tools) can build a stable API contract instead of string-matching
+    the message, which is free to reword."""
+
+    def __init__(self, message: str, code: str = "booking_error"):
+        super().__init__(message)
+        self.code = code
 
 
 # Per-event-type duration (minutes). Falls back to settings default.
@@ -207,14 +215,15 @@ def create_booking(*, lead, start, event_type: str, tz: str, notes: str = "",
     """
     start_dt = _parse_dt(start, tz)
     if start_dt is None:
-        raise BookingError("invalid start time")
+        raise BookingError("invalid start time", code="invalid_start_time")
 
     dur = duration_minutes(event_type)
     start_utc = start_dt.astimezone(ZoneInfo("UTC"))
     end_utc = start_utc + timedelta(minutes=dur)
     tenant = getattr(lead, "tenant", None)
     if start_utc < min_start(tenant).astimezone(ZoneInfo("UTC")):
-        raise BookingError("too soon — appointments start no earlier than the day after tomorrow")
+        raise BookingError("too soon — appointments start no earlier than the day after tomorrow",
+                           code="too_soon")
 
     with transaction.atomic():
         # Lock real booked rows overlapping this window so concurrent bookings serialize.
@@ -230,7 +239,7 @@ def create_booking(*, lead, start, event_type: str, tz: str, notes: str = "",
         # Conflict re-check (double-book guard + day-off block), tenant-scoped.
         if _overlaps(start_utc, end_utc,
                      _busy_intervals(start_utc - timedelta(hours=4), end_utc, tenant=tenant)):
-            raise BookingError("slot already booked")
+            raise BookingError("slot already booked", code="slot_conflict")
 
         return Appointment.objects.create(
             tenant=tenant,
@@ -248,9 +257,9 @@ def reschedule_booking(appt, new_start, tz: str):
     """Move an existing appointment to new_start (conflict-checked). Raises BookingError."""
     start_dt = _parse_dt(new_start, tz)
     if start_dt is None:
-        raise BookingError("invalid start time")
+        raise BookingError("invalid start time", code="invalid_start_time")
     if not is_free(appt.event_type, start_dt, tz, tenant=getattr(appt, "tenant", None)):
-        raise BookingError("slot not available")
+        raise BookingError("slot not available", code="slot_conflict")
     appt.start_time = start_dt.astimezone(ZoneInfo("UTC"))
     appt.timezone = tz or settings.TIME_ZONE
     appt.status = "booked"

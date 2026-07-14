@@ -100,6 +100,39 @@ def health(request):
     return Response({"status": "ok"})
 
 
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def health_workers(request):
+    """Readiness probe for the Celery worker pool. In production, background work (SMS,
+    email, Google Calendar, call recording) only actually runs on a worker — CELERY_ENABLED
+    is enforced at settings load (see config/settings.py), but that only proves the *flag*
+    is set, not that a worker is actually alive and reachable. This is the runtime check:
+    ops can alert on it continuously, unlike a one-time boot check."""
+    from django.conf import settings as dj_settings
+
+    if not dj_settings.CELERY_ENABLED:
+        # Eager mode (dev): "healthy" in the sense that dispatched work does run, just
+        # inline rather than on a worker. Distinct from the production-required case above.
+        return Response({"healthy": True, "celery_enabled": False, "workers": []})
+
+    from config.celery import app as celery_app
+
+    try:
+        pong = celery_app.control.inspect(timeout=2.0).ping() or {}
+    except Exception as exc:
+        logger.warning("Celery worker health check failed: %s", exc)
+        return Response(
+            {"healthy": False, "celery_enabled": True, "workers": [], "error": str(exc)},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    workers = list(pong.keys())
+    healthy = bool(workers)
+    return Response(
+        {"healthy": healthy, "celery_enabled": True, "workers": workers},
+        status=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+
+
 # ───────────────────────── intake ─────────────────────────
 
 @api_view(["POST"])
@@ -197,10 +230,16 @@ def retell_webhook(request):
         return Response({"received": event}, status=status.HTTP_200_OK)
 
     call_id = call.get("call_id", "")
-    lead_id = (call.get("metadata") or {}).get("lead_id")
-    lead = Lead.objects.filter(id=lead_id).first()
+    metadata = call.get("metadata") or {}
+    lead_id = metadata.get("lead_id")
+    tenant_id = metadata.get("tenant_id") or None
+    lead_qs = Lead.objects.filter(id=lead_id)
+    if tenant_id:
+        lead_qs = lead_qs.filter(tenant_id=tenant_id)
+    lead = lead_qs.first()
     if not lead:
-        logger.warning("Retell webhook for unknown lead_id=%s call=%s", lead_id, call_id)
+        logger.warning("Retell webhook for unknown lead_id=%s tenant_id=%s call=%s",
+                       lead_id, tenant_id, call_id)
         return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
 
     analysis = call.get("call_analysis", {}) or {}
@@ -348,9 +387,14 @@ def recording_webhook_telnyx(request):
     call_sid = request.query_params.get("call_sid", "")
     lead_id = request.query_params.get("lead_id") or None
     if call_sid:
-        from voice.recording import fetch_telnyx_recording
+        # Dispatched to a worker, not run inline — this poll can take up to 15s and the
+        # carrier expects a prompt 200 (a slow webhook response risks it retrying us).
+        from voice.recording import fetch_telnyx_recording_task
 
-        fetch_telnyx_recording(call_sid, lead_id=lead_id, timeout_s=15)
+        fetch_telnyx_recording_task.apply_async(
+            args=(call_sid,), kwargs={"lead_id": lead_id, "timeout_s": 15},
+            task_id=f"fetch-recording:telnyx:{call_sid}",
+        )
     return Response({"received": True}, status=status.HTTP_200_OK)
 
 
@@ -1014,7 +1058,8 @@ class AppointmentListCreateView(generics.ListCreateAPIView):
                 notes=request.data.get("notes", ""),
             )
         except scheduling.BookingError as exc:
-            return Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
+            logger.info("booking rejected for lead %s: %s", lead.id, exc)
+            return Response({"error": str(exc), "code": exc.code}, status=status.HTTP_409_CONFLICT)
         lead.status = "booked"
         lead.disposition = Disposition.BOOKED
         lead.save(update_fields=["status", "disposition", "updated_at"])
@@ -1110,7 +1155,8 @@ def manage_reschedule(request, token):
     try:
         scheduling.reschedule_booking(appt, new_start, tz)
     except scheduling.BookingError as exc:
-        return Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
+        logger.info("self-serve reschedule rejected for appointment %s: %s", appt.id, exc)
+        return Response({"error": str(exc), "code": exc.code}, status=status.HTTP_409_CONFLICT)
 
     from crm.tasks import notify_booking
     notify_booking(appt, kind="confirmation", email_kind="reschedule_confirm")
@@ -1383,7 +1429,8 @@ def google_connect(request):
     try:
         url = google_calendar.authorization_url(request.user, tenant=tenant)
     except google_calendar.GoogleNotConfigured as exc:
-        return Response({"error": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        logger.warning("Google OAuth authorization_url failed for tenant %s: %s", tenant.id, exc)
+        return Response({"error": str(exc), "code": exc.code}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response({"auth_url": url})
 
 
@@ -1431,7 +1478,8 @@ def google_sync(request):
     try:
         count = google_calendar.sync_events(account)
     except (google_calendar.GoogleSyncError, google_calendar.GoogleNotConfigured) as exc:
-        return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+        logger.warning("Google Calendar sync failed for tenant %s: %s", tenant.id, exc)
+        return Response({"error": str(exc), "code": exc.code}, status=status.HTTP_502_BAD_GATEWAY)
     return Response({"ok": True, "imported": count, "last_synced": account.last_synced.isoformat() if account.last_synced else None})
 
 
