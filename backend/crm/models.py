@@ -311,6 +311,43 @@ class Appointment(models.Model):
         return f"{settings.FRONTEND_BASE_URL}/manage/{self.reschedule_token}"
 
 
+class SlotHoldStatus(models.TextChoices):
+    ACTIVE = "active", "Active"
+    FINALIZED = "finalized", "Finalized"
+    EXPIRED = "expired", "Expired"
+    CANCELLED = "cancelled", "Cancelled"
+
+
+class SlotHold(models.Model):
+    """A temporary hold on a slot between the caller picking a time and confirming the
+    read-back (spec P1.3 confirmation gate). No appointment is ever created without one of
+    these being finalized first — it's what makes "I do not want Monday" and a full,
+    heard-and-confirmed read-back binding on the AI, not just the prompt's word.
+
+    Two overlapping calls can hold the same slot; only one finalize wins (create_booking's
+    existing select_for_update re-check inside finalize_appointment is the actual guard) —
+    the hold itself is an early, cheap rejection, not the source of truth for conflicts.
+    """
+    tenant = _tenant_fk("slot_holds")
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="slot_holds")
+    event_type = models.CharField(max_length=40, choices=EventType.choices)
+    start_time = models.DateTimeField()  # UTC, same convention as Appointment.start_time
+    timezone = models.CharField(max_length=64)  # business tz the slot was computed in
+    idempotency_key = models.CharField(max_length=140, unique=True, db_index=True)
+    status = models.CharField(max_length=20, choices=SlotHoldStatus.choices,
+                              default=SlotHoldStatus.ACTIVE)
+    expires_at = models.DateTimeField()
+    appointment = models.ForeignKey(Appointment, null=True, blank=True,
+                                    on_delete=models.SET_NULL, related_name="slot_hold")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"SlotHold<{self.status} {self.event_type} for lead {self.lead_id} @ {self.start_time}>"
+
+
 # ─────────────────────────── message ───────────────────────────
 
 class Message(models.Model):

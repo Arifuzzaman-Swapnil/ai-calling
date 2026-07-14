@@ -52,16 +52,56 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "book_appointment",
-            "description": "Book the chosen slot. Confirm the customer's name and email first, then pass them.",
+            "name": "update_scheduling_preferences",
+            "description": "Record a scheduling constraint the caller just stated, so every future "
+                           "availability check respects it. Call this the moment they say something "
+                           "like 'not Monday', 'only afternoons', 'nothing before 2pm', or state their "
+                           "own timezone/location. Only pass the field(s) they actually mentioned.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "exclude_weekday": {"type": "string", "description": "A weekday to AVOID, e.g. 'Monday'."},
+                    "exclude_date": {"type": "string", "description": "A specific date to avoid, YYYY-MM-DD."},
+                    "prefer_weekday": {"type": "string", "description": "A weekday the caller WANTS, e.g. 'Friday'."},
+                    "preferred_period": {"type": "string", "description": "'morning', 'afternoon', or 'evening'."},
+                    "earliest_time": {"type": "string", "description": "Nothing before this time, 24h HH:MM, business timezone."},
+                    "latest_time": {"type": "string", "description": "Nothing after this time, 24h HH:MM, business timezone."},
+                    "caller_timezone": {"type": "string", "description": "The caller's own IANA timezone if "
+                                        "they stated where they are or what timezone they mean, e.g. "
+                                        "'Asia/Dhaka', 'America/Los_Angeles'."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clear_scheduling_preference",
+            "description": "Remove a previously recorded scheduling constraint when the caller changes "
+                           "their mind, e.g. 'actually Monday works now'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "field": {"type": "string", "description": "Which preference to clear: "
+                              "'excluded_weekdays', 'excluded_dates', 'preferred_weekdays', "
+                              "'preferred_period', 'earliest_time', 'latest_time', or 'all'."},
+                },
+                "required": ["field"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "hold_appointment_slot",
+            "description": "Hold the chosen date/time — this does NOT book it yet. Call this after the "
+                           "caller names ONE specific day and time. You MUST then read the full date and "
+                           "time back and get an explicit yes before calling finalize_appointment.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "date": {"type": "string", "description": "Chosen date YYYY-MM-DD."},
                     "time": {"type": "string", "description": "Chosen time, e.g. '2:00 PM'."},
-                    "name": {"type": "string", "description": "Customer's confirmed full name."},
-                    "email": {"type": "string", "description": "Customer's confirmed email."},
-                    "summary": {"type": "string", "description": "One line of what they want."},
                 },
                 "required": ["date", "time"],
             },
@@ -70,9 +110,18 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "confirm_booking",
-            "description": "Finalize the just-booked appointment and send the text/email confirmation.",
-            "parameters": {"type": "object", "properties": {}},
+            "name": "finalize_appointment",
+            "description": "Actually book the held slot. Call this ONLY after reading the full date and "
+                           "time back and the caller explicitly said yes. Confirm the customer's name and "
+                           "email first, then pass them.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Customer's confirmed full name."},
+                    "email": {"type": "string", "description": "Customer's confirmed email."},
+                    "summary": {"type": "string", "description": "One line of what they want."},
+                },
+            },
         },
     },
     {
@@ -135,16 +184,29 @@ class _CheckAvailabilityArgs(_ToolArgs):
     time: str = ""
 
 
-class _BookAppointmentArgs(_ToolArgs):
+class _UpdateSchedulingPreferencesArgs(_ToolArgs):
+    exclude_weekday: str = ""
+    exclude_date: str = ""
+    prefer_weekday: str = ""
+    preferred_period: str = ""
+    earliest_time: str = ""
+    latest_time: str = ""
+    caller_timezone: str = ""
+
+
+class _ClearSchedulingPreferenceArgs(_ToolArgs):
+    field: str = ""
+
+
+class _HoldAppointmentSlotArgs(_ToolArgs):
     date: str = ""
     time: str = ""
+
+
+class _FinalizeAppointmentArgs(_ToolArgs):
     name: str = ""
     email: str = ""
     summary: str = ""
-
-
-class _ConfirmBookingArgs(_ToolArgs):
-    pass
 
 
 class _RescheduleAppointmentArgs(_ToolArgs):
@@ -162,9 +224,11 @@ class _LookupInfoArgs(_ToolArgs):
 
 _ARG_SCHEMAS = {
     "check_availability": _CheckAvailabilityArgs,
-    "book_appointment": _BookAppointmentArgs,
+    "update_scheduling_preferences": _UpdateSchedulingPreferencesArgs,
+    "clear_scheduling_preference": _ClearSchedulingPreferenceArgs,
+    "hold_appointment_slot": _HoldAppointmentSlotArgs,
+    "finalize_appointment": _FinalizeAppointmentArgs,
     "reschedule_appointment": _RescheduleAppointmentArgs,
-    "confirm_booking": _ConfirmBookingArgs,
     "send_notification": _SendNotificationArgs,
     "lookup_info": _LookupInfoArgs,
 }
@@ -216,12 +280,20 @@ def _tz_event(lead):
     return scheduling.business_timezone(tenant), _event_type_for_lead(lead)
 
 
-def _speak_when(dt, tz: str, lead=None) -> str:
-    """'Friday Jul 17 at 11:00 AM EDT' + the caller's local equivalent when their
-    timezone differs from the business timezone."""
+def _speak_when(dt, tz: str, lead=None, session=None) -> str:
+    """'Friday Jul 17 at 11:00 AM Eastern Time' + the caller's local equivalent when their
+    timezone differs from the business timezone. Always a named zone ("Eastern Time"),
+    never a bare offset or a DST-ambiguous abbreviation like "EST" (Part P1.1). The
+    caller's own timezone prefers session.caller_timezone (explicitly stated this call,
+    highest confidence) over the lead's on-file timezone (inferred from area code at
+    intake, can be wrong) when both are available."""
+    from crm.services.datetime_resolver import spoken_zone_name
+
     local = dt.astimezone(ZoneInfo(tz))
-    out = f"{local.strftime('%A %b %d at %I:%M %p').replace(' 0', ' ')} {local.strftime('%Z')}"
-    lead_tz = (getattr(lead, "timezone", "") or "") if lead is not None else ""
+    out = (f"{local.strftime('%A %b %d at %I:%M %p').replace(' 0', ' ')} "
+           f"{spoken_zone_name(tz, at=dt)}")
+    caller_tz = (getattr(session, "caller_timezone", "") or "") if session is not None else ""
+    lead_tz = caller_tz or ((getattr(lead, "timezone", "") or "") if lead is not None else "")
     if lead_tz and lead_tz != tz:
         try:
             theirs = dt.astimezone(ZoneInfo(lead_tz))
@@ -230,6 +302,20 @@ def _speak_when(dt, tz: str, lead=None) -> str:
         except Exception:
             pass
     return out
+
+
+def _preference_kwargs(session) -> dict:
+    """The caller's currently-active scheduling constraints (Part P1.2), ready to splat
+    into any scheduling.get_slots call so a stated exclusion/preference is never silently
+    dropped on a later availability check within the same call."""
+    return {
+        "excluded_weekdays": list(getattr(session, "excluded_weekdays", []) or []),
+        "excluded_dates": list(getattr(session, "excluded_dates", []) or []),
+        "preferred_weekdays": list(getattr(session, "preferred_weekdays", []) or []),
+        "preferred_period": getattr(session, "preferred_period", "") or None,
+        "earliest_time": getattr(session, "earliest_time", "") or None,
+        "latest_time": getattr(session, "latest_time", "") or None,
+    }
 
 
 def _check_availability(session, date="", time="", **_):
@@ -243,6 +329,15 @@ def _check_availability(session, date="", time="", **_):
     date = (date or "").strip()
     hm = _norm_time(time or "")
     now = djtz.now()
+    prefs = _preference_kwargs(session)
+
+    if date:
+        from crm.services.datetime_resolver import validate_date_string
+
+        ok, reason = validate_date_string(date, tenant=tenant)
+        if not ok:
+            return (f"That date doesn't look right ({reason}). Use the dated calendar above — "
+                    f"never guess a date — and ask the caller to confirm which day they mean.")
 
     def _two_nearest(on_date=None):
         """The 2 closest openings — same day first if a date is given, else the soonest overall."""
@@ -250,18 +345,19 @@ def _check_availability(session, date="", time="", **_):
             day = _day_slots(event_type, tz, on_date, tenant=tenant)
             if day:
                 return day[:2]
-        return scheduling.get_slots(event_type, tz, now, now + timedelta(days=10), limit=2, tenant=tenant)
+        return scheduling.get_slots(event_type, tz, now, now + timedelta(days=10), limit=2,
+                                    tenant=tenant, **prefs)
 
     def _offer(slots):
-        return " or ".join(_speak_when(s, tz, lead) for s in slots)
+        return " or ".join(_speak_when(s, tz, lead, session=session) for s in slots)
 
     # A specific date AND time was requested → check exactly that slot.
     if date and hm:
         requested = f"{date}T{hm}:00"
         if scheduling.is_free(event_type, requested, tz, tenant=tenant):
             aware = datetime.fromisoformat(requested).replace(tzinfo=ZoneInfo(tz))
-            when = _speak_when(aware, tz, lead)
-            return f"{when} is AVAILABLE. Confirm it in one short sentence, then book it."
+            when = _speak_when(aware, tz, lead, session=session)
+            return f"{when} is AVAILABLE. Confirm it in one short sentence, then hold it."
         alts = _two_nearest(date)
         if alts:
             return (f"{hm} on {_pretty_date(date)} is not available. Apologize briefly and offer ONLY "
@@ -282,36 +378,140 @@ def _spoken(slots):
         else "no open slots soon"
 
 
-def _book_appointment(session, date="", time="", name="", email="", summary="", **_):
-    is_test = getattr(session, "is_test", False)
-    start = _compose_start_iso({"date": date, "time": time})
+def _weekday_from_name(name: str) -> int | None:
+    names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    name = (name or "").strip().lower()
+    return names.index(name) if name in names else None
+
+
+def _update_scheduling_preferences(session, exclude_weekday="", exclude_date="",
+                                   prefer_weekday="", preferred_period="", earliest_time="",
+                                   latest_time="", caller_timezone="", **_):
+    """Record a caller-stated scheduling constraint on the session (Part P1.2) — every
+    subsequent check_availability/hold_appointment_slot call respects it until cleared."""
+    noted = []
+    if exclude_weekday:
+        wd = _weekday_from_name(exclude_weekday)
+        if wd is not None and wd not in session.excluded_weekdays:
+            session.excluded_weekdays.append(wd)
+            noted.append(f"no {exclude_weekday}")
+    if exclude_date:
+        if exclude_date not in session.excluded_dates:
+            session.excluded_dates.append(exclude_date)
+            noted.append(f"not {exclude_date}")
+    if prefer_weekday:
+        wd = _weekday_from_name(prefer_weekday)
+        if wd is not None and wd not in session.preferred_weekdays:
+            session.preferred_weekdays.append(wd)
+            noted.append(f"prefer {prefer_weekday}")
+    if preferred_period:
+        session.preferred_period = preferred_period.strip().lower()
+        noted.append(f"{session.preferred_period}s only")
+    if earliest_time:
+        session.earliest_time = _norm_time(earliest_time) or earliest_time
+        noted.append(f"not before {session.earliest_time}")
+    if latest_time:
+        session.latest_time = _norm_time(latest_time) or latest_time
+        noted.append(f"not after {session.latest_time}")
+    if caller_timezone:
+        from crm.services.datetime_resolver import is_valid_zone
+
+        if is_valid_zone(caller_timezone):
+            session.caller_timezone = caller_timezone
+            session.caller_timezone_source = "stated"
+            noted.append(f"caller timezone {caller_timezone}")
+    if not noted:
+        return "No recognizable preference in that — ask the caller to clarify."
+    return f"Noted: {', '.join(noted)}. Every availability check will now respect this."
+
+
+def _clear_scheduling_preference(session, field="", **_):
+    """Undo a previously recorded preference (Part P1.2) — e.g. the caller says 'actually
+    Monday works now'. `field='all'` resets every preference on the session."""
+    resettable = {
+        "excluded_weekdays": [], "excluded_dates": [], "preferred_weekdays": [],
+        "preferred_period": "", "earliest_time": "", "latest_time": "",
+    }
+    field = (field or "").strip().lower()
+    if field == "all":
+        for attr, default in resettable.items():
+            setattr(session, attr, default)
+        return "Cleared all scheduling preferences."
+    if field not in resettable:
+        return f"Unknown preference '{field}' — nothing changed."
+    setattr(session, field, resettable[field])
+    return f"Cleared: {field}."
+
+
+def _hold_appointment_slot(session, date="", time="", **_):
+    """Soft-hold the caller's chosen slot — does NOT book it. The agent must read the full
+    date/time back and get an explicit yes before calling finalize_appointment (Part P1.3);
+    this tool's own return text says so, so the model can't skip straight to booking."""
     lead = get_lead(session)
     if not lead:
-        return "I need the customer's phone number before booking."
+        return "I need the customer's phone number before holding a time."
+    tenant = _session_tenant(session)
+    if date:
+        from crm.services.datetime_resolver import validate_date_string
+
+        ok, reason = validate_date_string(date, tenant=tenant)
+        if not ok:
+            return (f"That date doesn't look right ({reason}). Use the dated calendar above "
+                    f"and confirm the exact date with the caller before holding it.")
+    start = _compose_start_iso({"date": date, "time": time})
     if not start:
-        return "I need both a date and a time to book."
+        return "I need both a date and a time to hold."
+
+    tz, event_type = _tz_event(lead)
+    try:
+        hold = booking.hold_appointment_slot(lead=lead, start=start, event_type=event_type, tz=tz)
+    except scheduling.BookingError as exc:
+        return f"That time isn't available ({exc}). Offer another slot from check_availability."
+    except Exception:
+        logger.exception("voice hold failed")
+        return "Couldn't hold that slot. Try check_availability again."
+
+    session.slot_hold_id = hold.id
+    when = _speak_when(hold.start_time, tz, lead, session=session)
+    return (f"HELD (not booked yet) for {when}. Repeat the FULL date and time back to the "
+            f"caller word for word and ask them to confirm — only call finalize_appointment "
+            f"after they explicitly say yes.")
+
+
+def _finalize_appointment(session, name="", email="", summary="", **_):
+    """Convert the active hold into a real, confirmed Appointment (Part P1.3) — the ONLY
+    way an Appointment is ever created from a live call. Fails cleanly (structured
+    BookingError) if the hold expired, was already used, or lost the slot to a competing
+    finalize — see crm.services.booking.finalize_appointment for the transactional guard."""
+    lead = get_lead(session)
+    hold_id = getattr(session, "slot_hold_id", None)
+    if not lead or not hold_id:
+        return "There's no held time to finalize — call hold_appointment_slot first."
+
+    from crm.models import SlotHold, SlotHoldStatus
+
+    hold = SlotHold.objects.filter(id=hold_id, lead=lead, status=SlotHoldStatus.ACTIVE).first()
+    if not hold:
+        return "That hold isn't active anymore — call hold_appointment_slot again with the time."
 
     first = last = None
     if name:
         first, last = _split_name(name)
-    tz, event_type = _tz_event(lead)
+    is_test = getattr(session, "is_test", False)
     try:
-        # Single source of truth (shared with the REST path) — handles persisting the
-        # confirmed name/email, the conflict-checked booking, and marking the lead booked.
-        # is_test bookings are saved but excluded from real availability.
-        appt = booking.book_for_lead(
-            lead=lead, start=start, event_type=event_type, tz=tz,
-            first_name=first, last_name=last,
+        appt = booking.finalize_appointment(
+            hold, first_name=first, last_name=last,
             email=(normalize_email(email) if email else None),
             summary=(summary or None), is_test=is_test,
         )
     except scheduling.BookingError as exc:
-        return f"That time isn't available ({exc}). Offer another slot."
+        return f"I couldn't finalize that ({exc}). Offer to check availability again."
     except Exception:
-        logger.exception("voice booking failed")
+        logger.exception("voice finalize failed")
         return "The booking didn't go through. Offer to try another time."
 
     session.appointment_id = appt.id
+    session.slot_hold_id = None
     from tenants import audit
 
     audit.log(
@@ -319,9 +519,13 @@ def _book_appointment(session, date="", time="", name="", email="", summary="", 
         target_type="appointment", target_id=appt.id, lead_id=lead.id,
         is_test=is_test, via="voice_tool",
     )
-    when = _speak_when(appt.start_time, tz, lead)
+    when = _speak_when(appt.start_time, hold.timezone, lead, session=session)
     if is_test:
         return f"BOOKED for {when} (test appointment saved; no real text/email is sent in test mode)."
+    if not is_test:
+        from crm.tasks import notify_booking
+
+        notify_booking(appt, kind="confirmation")
     return f"BOOKED for {when}. Tell the customer it's confirmed and they'll get a text and email."
 
 
@@ -334,7 +538,7 @@ def _reschedule_appointment(session, date="", time="", **_):
             .order_by("start_time").first())
     if not appt:
         return ("No upcoming appointment found for this caller. Offer to book a NEW one "
-                "instead (use check_availability + book_appointment).")
+                "instead (use check_availability + hold_appointment_slot + finalize_appointment).")
 
     start = _compose_start_iso({"date": date, "time": time})
     if not start:
@@ -347,9 +551,10 @@ def _reschedule_appointment(session, date="", time="", **_):
         # Offer only the two closest alternatives (same policy as check_availability).
         now = djtz.now()
         alts = scheduling.get_slots(appt.event_type, tz, now, now + timedelta(days=10),
-                                    limit=2, tenant=_session_tenant(session))
+                                    limit=2, tenant=_session_tenant(session),
+                                    **_preference_kwargs(session))
         if alts:
-            offer = " or ".join(_speak_when(s, tz, lead) for s in alts)
+            offer = " or ".join(_speak_when(s, tz, lead, session=session) for s in alts)
             return (f"That new time isn't available. Apologize briefly and offer ONLY these two: "
                     f"{offer}.")
         return "That time isn't available and nothing is open soon. Offer a team follow-up."
@@ -365,23 +570,9 @@ def _reschedule_appointment(session, date="", time="", **_):
         from crm.tasks import notify_booking
 
         notify_booking(appt, kind="confirmation", email_kind="reschedule_confirm")
-    when = _speak_when(appt.start_time, tz, lead)
+    when = _speak_when(appt.start_time, tz, lead, session=session)
     return (f"RESCHEDULED to {when}. Confirm it in one short sentence — they'll get an "
             f"updated text and email.")
-
-
-def _confirm_booking(session, **_):
-    lead = get_lead(session)
-    appt = lead.appointments.order_by("-created_at").first() if lead else None
-    if not appt:
-        return "No appointment to confirm yet."
-    if getattr(session, "is_test", False):
-        # Real appointment exists, but never message a real person during a test.
-        return "The appointment is saved. (Test mode — no text/email was actually sent.)"
-    from crm.tasks import notify_booking
-
-    notify_booking(appt, kind="confirmation")
-    return "Confirmation sent by text and email."
 
 
 def _send_notification(session, summary="", **_):
@@ -406,9 +597,11 @@ def _lookup_info(session, query="", **_):
 
 _HANDLERS = {
     "check_availability": _check_availability,
-    "book_appointment": _book_appointment,
+    "update_scheduling_preferences": _update_scheduling_preferences,
+    "clear_scheduling_preference": _clear_scheduling_preference,
+    "hold_appointment_slot": _hold_appointment_slot,
+    "finalize_appointment": _finalize_appointment,
     "reschedule_appointment": _reschedule_appointment,
-    "confirm_booking": _confirm_booking,
     "send_notification": _send_notification,
     "lookup_info": _lookup_info,
 }

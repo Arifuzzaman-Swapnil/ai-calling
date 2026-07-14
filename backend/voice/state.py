@@ -37,6 +37,18 @@ class Session:
     is_test: bool = False   # browser "Test your agent" — sandbox (no real Appointment/CallLog writes)
     last_activity: float = 0.0  # epoch seconds — refreshed on every relay message, not just setup/final
 
+    # ── scheduling preferences + confirmation gate (Part P1.2/P1.3) ──
+    caller_timezone: str = ""            # IANA zone the caller explicitly stated this call
+    caller_timezone_source: str = ""     # "stated" | "inferred" | "default" | "" (unresolved)
+    excluded_weekdays: list = field(default_factory=list)   # ints 0-6 (Mon=0), e.g. "not Monday"
+    excluded_dates: list = field(default_factory=list)      # ["YYYY-MM-DD", ...]
+    preferred_weekdays: list = field(default_factory=list)  # ints 0-6
+    preferred_period: str = ""           # "morning" | "afternoon" | "evening" | ""
+    earliest_time: str = ""              # "HH:MM" 24h, business-tz local
+    latest_time: str = ""                # "HH:MM" 24h, business-tz local
+    candidate_slots: list = field(default_factory=list)     # ISO datetimes last offered
+    slot_hold_id: int | None = None      # active SlotHold awaiting finalize_appointment
+
     def to_json(self) -> str:
         return json.dumps(asdict(self))
 

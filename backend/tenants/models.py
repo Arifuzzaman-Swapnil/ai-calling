@@ -79,10 +79,23 @@ class TenantConfig(models.Model):
     twilio_from_number = models.CharField(max_length=32, blank=True)
     transfer_number = models.CharField(max_length=32, blank=True)
 
-    # Scheduling overrides (fall back to settings.SCHEDULING when blank)
+    # Scheduling overrides (fall back to settings.SCHEDULING when blank) — Part P1.4
     timezone = models.CharField(max_length=64, default="America/New_York")
     open_hour = models.PositiveSmallIntegerField(null=True, blank=True)
     close_hour = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Working weekdays, Mon=0..Sun=6. Empty list = use settings.SCHEDULING's default (Mon-Fri).
+    workdays = models.JSONField(default=list, blank=True)
+    # Appointments start no earlier than this many days out. None = use SCHED_MIN_LEAD_DAYS.
+    min_lead_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Nothing bookable beyond this many days out. None = a sane global default (90).
+    max_booking_window_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    slot_step_minutes = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Minimum notice before a slot is offered at all (on top of min_lead_days' whole-day rule).
+    buffer_minutes = models.PositiveSmallIntegerField(null=True, blank=True)
+    # {event_type: minutes} overriding crm.services.scheduling's per-type defaults.
+    event_durations = models.JSONField(default=dict, blank=True)
+    # ["YYYY-MM-DD", ...] fully blocked regardless of workdays/hours.
+    holidays = models.JSONField(default=list, blank=True)
 
     # Knowledge base
     kb_website_url = models.URLField(blank=True)

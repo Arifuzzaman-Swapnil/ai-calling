@@ -689,3 +689,436 @@ class CeleryProductionGuardTests(TestCase):
     def test_boot_succeeds_in_debug_regardless_of_celery(self):
         result = self._run(debug="True", celery_enabled="False")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+def _voice_session(tenant, lead, **over):
+    """A real voice.state.Session (not a SimpleNamespace) so every Phase 2 preference field
+    (excluded_weekdays, caller_timezone, slot_hold_id, ...) gets its real dataclass default
+    instead of needing to be listed by hand at every call site."""
+    from voice.state import Session
+
+    base = dict(call_sid=f"cs-{lead.id}", lead_id=lead.id, tenant_id=tenant.id,
+               phone=lead.phone, provider="telnyx", is_test=True)
+    base.update(over)
+    return Session(**base)
+
+
+class DatetimeResolverTests(TestCase):
+    """Structured caller-timezone resolution with provenance, and spoken zone names that
+    are never a bare offset or a DST-ambiguous abbreviation (Part P1.1)."""
+
+    def setUp(self):
+        self.tenant = _tenant("dtr")
+        self.lead = _lead(self.tenant, 200)
+
+    def test_stated_zone_wins_with_high_confidence(self):
+        from crm.services.datetime_resolver import resolve_caller_timezone
+
+        result = resolve_caller_timezone(stated="Asia/Dhaka", lead=self.lead)
+        self.assertEqual(result.tz, "Asia/Dhaka")
+        self.assertEqual(result.source, "stated")
+        self.assertEqual(result.confidence, "high")
+
+    def test_invalid_stated_zone_falls_back_to_inferred(self):
+        from crm.services.datetime_resolver import resolve_caller_timezone
+
+        self.lead.timezone = "America/Los_Angeles"
+        self.lead.save(update_fields=["timezone"])
+        result = resolve_caller_timezone(stated="not a real zone", lead=self.lead)
+        self.assertEqual(result.tz, "America/Los_Angeles")
+        self.assertEqual(result.source, "inferred")
+        self.assertEqual(result.confidence, "medium")
+
+    def test_no_stated_no_lead_falls_back_to_business_default(self):
+        from crm.services.datetime_resolver import resolve_caller_timezone
+
+        self.lead.timezone = ""
+        self.lead.save(update_fields=["timezone"])
+        result = resolve_caller_timezone(stated="", lead=self.lead)
+        self.assertEqual(result.tz, "America/New_York")
+        self.assertEqual(result.source, "default")
+        self.assertEqual(result.confidence, "low")
+
+    def test_spoken_zone_name_never_a_bare_offset(self):
+        from crm.services.datetime_resolver import spoken_zone_name
+
+        self.assertEqual(spoken_zone_name("America/New_York"), "Eastern Time")
+        self.assertNotIn("-0", spoken_zone_name("America/New_York"))
+        self.assertNotIn("EST", spoken_zone_name("America/New_York"))
+        self.assertNotIn("EDT", spoken_zone_name("America/New_York"))
+
+    def test_spoken_zone_name_stable_across_dst(self):
+        """The SPOKEN name never flips between EST/EDT across a DST boundary — only the
+        underlying UTC instant changes. Jan 15 (standard time) vs Jul 15 (daylight time)."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from crm.services.datetime_resolver import spoken_zone_name
+
+        winter = datetime(2026, 1, 15, 12, 0, tzinfo=ZoneInfo("America/New_York"))
+        summer = datetime(2026, 7, 15, 12, 0, tzinfo=ZoneInfo("America/New_York"))
+        self.assertEqual(spoken_zone_name("America/New_York", at=winter), "Eastern Time")
+        self.assertEqual(spoken_zone_name("America/New_York", at=summer), "Eastern Time")
+
+    def test_validate_date_string_rejects_garbage_and_past_dates(self):
+        from crm.services.datetime_resolver import validate_date_string
+
+        ok, reason = validate_date_string("not-a-date", tenant=self.tenant)
+        self.assertFalse(ok)
+        self.assertIn("valid", reason)
+
+        ok, reason = validate_date_string("2020-01-01", tenant=self.tenant)
+        self.assertFalse(ok)
+        self.assertIn("past", reason)
+
+    def test_validate_date_string_rejects_beyond_window(self):
+        from datetime import timedelta as td
+
+        from crm.services.datetime_resolver import validate_date_string
+
+        far = (timezone.now() + td(days=400)).date().isoformat()
+        ok, reason = validate_date_string(far, tenant=self.tenant)
+        self.assertFalse(ok)
+        self.assertIn("days out", reason)
+
+    def test_validate_date_string_accepts_near_term_date(self):
+        from datetime import timedelta as td
+
+        from crm.services.datetime_resolver import validate_date_string
+
+        near = (timezone.now() + td(days=5)).date().isoformat()
+        ok, reason = validate_date_string(near, tenant=self.tenant)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "")
+
+
+class SchedulingPreferenceToolTests(TestCase):
+    """update_scheduling_preferences / clear_scheduling_preference record caller-stated
+    constraints on the session, and every subsequent availability check respects them —
+    including after the caller changes their mind mid-call (Part P1.2)."""
+
+    def setUp(self):
+        self.tenant = _tenant("prefs")
+        self.lead = _lead(self.tenant, 201)
+
+    def test_exclude_weekday_removes_it_from_offered_slots(self):
+        from voice.tools import _check_availability, _update_scheduling_preferences
+
+        session = _voice_session(self.tenant, self.lead)
+        _update_scheduling_preferences(session, exclude_weekday="Monday")
+        self.assertIn(0, session.excluded_weekdays)
+
+        result = _check_availability(session)
+        self.assertNotIn("Monday", result)  # the fallback-offer text never names Monday
+
+    def test_clear_preference_restores_previous_availability(self):
+        from voice.tools import _clear_scheduling_preference, _update_scheduling_preferences
+
+        session = _voice_session(self.tenant, self.lead)
+        _update_scheduling_preferences(session, exclude_weekday="Monday")
+        self.assertEqual(session.excluded_weekdays, [0])
+        _clear_scheduling_preference(session, field="excluded_weekdays")
+        self.assertEqual(session.excluded_weekdays, [])
+
+    def test_clear_all_resets_every_preference(self):
+        from voice.tools import _clear_scheduling_preference, _update_scheduling_preferences
+
+        session = _voice_session(self.tenant, self.lead)
+        _update_scheduling_preferences(session, exclude_weekday="Monday",
+                                       preferred_period="afternoon", earliest_time="2:00 PM")
+        _clear_scheduling_preference(session, field="all")
+        self.assertEqual(session.excluded_weekdays, [])
+        self.assertEqual(session.preferred_period, "")
+        self.assertEqual(session.earliest_time, "")
+
+    def test_caller_timezone_stated_is_recorded_with_source(self):
+        from voice.tools import _update_scheduling_preferences
+
+        session = _voice_session(self.tenant, self.lead)
+        _update_scheduling_preferences(session, caller_timezone="Asia/Dhaka")
+        self.assertEqual(session.caller_timezone, "Asia/Dhaka")
+        self.assertEqual(session.caller_timezone_source, "stated")
+
+    def test_invalid_caller_timezone_is_ignored(self):
+        from voice.tools import _update_scheduling_preferences
+
+        session = _voice_session(self.tenant, self.lead)
+        _update_scheduling_preferences(session, caller_timezone="not/a/zone")
+        self.assertEqual(session.caller_timezone, "")
+
+    def test_get_slots_respects_preferred_period(self):
+        now = timezone.now()
+        morning = scheduling.get_slots(EventType.GENERAL, "America/New_York", now,
+                                       now + timedelta(days=14), limit=5,
+                                       tenant=self.tenant, preferred_period="morning")
+        for s in morning:
+            local = s.astimezone(scheduling._resolve_tz("America/New_York"))
+            self.assertLess(local.hour, 12)
+
+    def test_get_slots_respects_excluded_weekdays(self):
+        now = timezone.now()
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", now,
+                                     now + timedelta(days=14), limit=10, tenant=self.tenant,
+                                     excluded_weekdays=[0])  # no Monday
+        for s in slots:
+            local = s.astimezone(scheduling._resolve_tz("America/New_York"))
+            self.assertNotEqual(local.weekday(), 0)
+
+
+class SlotHoldConfirmationGateTests(TestCase):
+    """No Appointment is ever created without a hold being finalized first, and two
+    competing finalizes on the same slot resolve to exactly one winner (Part P1.3)."""
+
+    def setUp(self):
+        self.tenant = _tenant("hold")
+        self.lead = _lead(self.tenant, 202)
+
+    def test_hold_does_not_create_an_appointment(self):
+        slot = _next_business_slot()
+        hold = booking.hold_appointment_slot(
+            lead=self.lead, start=slot, event_type=EventType.GENERAL, tz="America/New_York")
+        self.assertEqual(hold.status, "active")
+        self.assertEqual(Appointment.objects.filter(lead=self.lead).count(), 0)
+
+    def test_finalize_creates_exactly_one_appointment(self):
+        slot = _next_business_slot()
+        hold = booking.hold_appointment_slot(
+            lead=self.lead, start=slot, event_type=EventType.GENERAL, tz="America/New_York")
+        appt = booking.finalize_appointment(hold, is_test=True)
+        self.assertEqual(Appointment.objects.filter(lead=self.lead).count(), 1)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, "finalized")
+        self.assertEqual(hold.appointment_id, appt.id)
+
+    def test_expired_hold_cannot_be_finalized(self):
+        from datetime import timedelta as td
+
+        slot = _next_business_slot()
+        hold = booking.hold_appointment_slot(
+            lead=self.lead, start=slot, event_type=EventType.GENERAL, tz="America/New_York")
+        hold.expires_at = timezone.now() - td(minutes=1)
+        hold.save(update_fields=["expires_at"])
+        with self.assertRaises(scheduling.BookingError) as ctx:
+            booking.finalize_appointment(hold, is_test=True)
+        self.assertEqual(ctx.exception.code, "hold_expired")
+        self.assertEqual(Appointment.objects.filter(lead=self.lead).count(), 0)
+
+    def test_already_finalized_hold_cannot_be_reused(self):
+        slot = _next_business_slot()
+        hold = booking.hold_appointment_slot(
+            lead=self.lead, start=slot, event_type=EventType.GENERAL, tz="America/New_York")
+        booking.finalize_appointment(hold, is_test=True)
+        with self.assertRaises(scheduling.BookingError) as ctx:
+            booking.finalize_appointment(hold, is_test=True)
+        self.assertEqual(ctx.exception.code, "hold_already_used")
+
+    def test_new_hold_cancels_the_leads_previous_active_hold(self):
+        slot = _next_business_slot()
+        other_lead = _lead(self.tenant, 203)
+        first = booking.hold_appointment_slot(
+            lead=self.lead, start=slot, event_type=EventType.GENERAL, tz="America/New_York")
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", timezone.now(),
+                                     timezone.now() + timedelta(days=14), limit=5,
+                                     tenant=self.tenant)
+        second_slot = next(s for s in slots if s != slot) if len(slots) > 1 else slot
+        booking.hold_appointment_slot(
+            lead=self.lead, start=second_slot, event_type=EventType.GENERAL, tz="America/New_York")
+        first.refresh_from_db()
+        self.assertEqual(first.status, "cancelled")
+
+    def test_two_callers_finalize_same_slot_only_one_succeeds(self):
+        """Two overlapping calls hold and then finalize the same exact slot. Both holds
+        succeed (holds are cheap/soft); create_booking's transactional row-lock inside
+        finalize is the actual guard — only one finalize wins."""
+        slot = _next_business_slot()
+        lead_a = self.lead
+        lead_b = _lead(self.tenant, 204)
+
+        hold_a = booking.hold_appointment_slot(
+            lead=lead_a, start=slot, event_type=EventType.GENERAL, tz="America/New_York")
+        hold_b = booking.hold_appointment_slot(
+            lead=lead_b, start=slot, event_type=EventType.GENERAL, tz="America/New_York")
+
+        # is_test=False: create_booking's conflict re-check explicitly excludes is_test rows
+        # (TestModeBookingTests), so a real (non-test) booking is required to actually
+        # exercise the guard here — otherwise hold_b's finalize would wrongly succeed too.
+        booking.finalize_appointment(hold_a, is_test=False)
+        with self.assertRaises(scheduling.BookingError) as ctx:
+            booking.finalize_appointment(hold_b, is_test=False)
+        self.assertEqual(ctx.exception.code, "slot_conflict")
+        self.assertEqual(
+            Appointment.objects.filter(start_time=hold_a.start_time, status="booked").count(), 1)
+
+    def test_hold_appointment_slot_tool_sets_session_hold_id(self):
+        from voice.tools import _hold_appointment_slot
+
+        slot = _next_business_slot()
+        session = _voice_session(self.tenant, self.lead)
+        date, time = slot.strftime("%Y-%m-%d"), slot.strftime("%I:%M %p")
+        result = _hold_appointment_slot(session, date=date, time=time)
+        self.assertIn("HELD", result)
+        self.assertIsNotNone(session.slot_hold_id)
+        self.assertEqual(Appointment.objects.filter(lead=self.lead).count(), 0)
+
+    def test_finalize_tool_requires_an_active_hold(self):
+        from voice.tools import _finalize_appointment
+
+        session = _voice_session(self.tenant, self.lead)
+        result = _finalize_appointment(session, name="Sam Test", email="sam@example.com")
+        self.assertIn("no held time", result.lower())
+
+    def test_hold_then_finalize_tool_flow_books_exactly_once(self):
+        from voice.tools import _finalize_appointment, _hold_appointment_slot
+
+        slot = _next_business_slot()
+        session = _voice_session(self.tenant, self.lead)
+        date, time = slot.strftime("%Y-%m-%d"), slot.strftime("%I:%M %p")
+        _hold_appointment_slot(session, date=date, time=time)
+        result = _finalize_appointment(session, name="Sam Test", email="sam@example.com")
+        self.assertIn("BOOKED", result)
+        self.assertIsNone(session.slot_hold_id)
+        self.assertEqual(Appointment.objects.filter(lead=self.lead).count(), 1)
+
+
+class TenantSchedulingPolicyTests(TestCase):
+    """Per-tenant workdays/min-lead-days/holidays/event-durations/booking-window override
+    the global settings.SCHEDULING defaults everywhere (Part P1.4)."""
+
+    def setUp(self):
+        self.tenant = _tenant("policy")
+        self.lead = _lead(self.tenant, 205)
+
+    def test_tenant_workdays_override_respected(self):
+        from tenants.models import TenantConfig
+
+        cfg, _ = TenantConfig.objects.get_or_create(tenant=self.tenant)
+        cfg.workdays = [5, 6]  # weekend-only tenant
+        cfg.save()
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", timezone.now(),
+                                     timezone.now() + timedelta(days=14), limit=5,
+                                     tenant=self.tenant)
+        self.assertTrue(slots)
+        for s in slots:
+            local = s.astimezone(scheduling._resolve_tz("America/New_York"))
+            self.assertIn(local.weekday(), (5, 6))
+
+    def test_tenant_holiday_blocks_that_day_entirely(self):
+        from datetime import timedelta as td
+
+        from tenants.models import TenantConfig
+
+        # A holiday far enough out to land inside the search window regardless of today.
+        holiday = (timezone.now() + td(days=10)).date()
+        # Only meaningful if it's a normal business weekday; otherwise pick the next one.
+        while holiday.weekday() >= 5:
+            holiday += td(days=1)
+        cfg, _ = TenantConfig.objects.get_or_create(tenant=self.tenant)
+        cfg.holidays = [holiday.isoformat()]
+        cfg.save()
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", timezone.now(),
+                                     timezone.now() + td(days=14), limit=50, tenant=self.tenant)
+        booked_dates = {s.astimezone(scheduling._resolve_tz("America/New_York")).date() for s in slots}
+        self.assertNotIn(holiday, booked_dates)
+
+    def test_tenant_min_lead_days_override(self):
+        from tenants.models import TenantConfig
+
+        cfg, _ = TenantConfig.objects.get_or_create(tenant=self.tenant)
+        cfg.min_lead_days = 5
+        cfg.save()
+        default_start = scheduling.min_start(None)
+        tenant_start = scheduling.min_start(self.tenant)
+        self.assertGreater(tenant_start, default_start)
+
+    def test_tenant_event_duration_override(self):
+        from tenants.models import TenantConfig
+
+        cfg, _ = TenantConfig.objects.get_or_create(tenant=self.tenant)
+        cfg.event_durations = {EventType.GENERAL: 90}
+        cfg.save()
+        self.assertEqual(scheduling.duration_minutes(EventType.GENERAL, tenant=self.tenant), 90)
+        self.assertEqual(scheduling.duration_minutes(EventType.GENERAL, tenant=None), 30)
+
+    def test_tenant_max_booking_window(self):
+        from datetime import timedelta as td
+
+        from tenants.models import TenantConfig
+
+        cfg, _ = TenantConfig.objects.get_or_create(tenant=self.tenant)
+        cfg.max_booking_window_days = 7
+        cfg.save()
+        far = (timezone.now() + td(days=30)).date().isoformat() + "T11:00:00"
+        self.assertFalse(scheduling.is_free(EventType.GENERAL, far, "America/New_York",
+                                            tenant=self.tenant))
+
+
+class RaceSafeRescheduleTests(TestCase):
+    """reschedule_booking runs inside the same transaction.atomic/select_for_update pattern
+    as create_booking — two reschedules competing for one slot resolve to one winner, and an
+    appointment being moved never conflicts with its own prior row (Part P1.4)."""
+
+    def setUp(self):
+        self.tenant = _tenant("resched")
+        self.lead_a = _lead(self.tenant, 206)
+        self.lead_b = _lead(self.tenant, 207)
+
+    def test_concurrent_reschedule_only_one_wins(self):
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", timezone.now(),
+                                     timezone.now() + timedelta(days=14), limit=3,
+                                     tenant=self.tenant)
+        self.assertGreaterEqual(len(slots), 3)
+        slot_a_initial, slot_b_initial, target = slots[0], slots[1], slots[2]
+
+        appt_a = booking.book_for_lead(lead=self.lead_a, start=slot_a_initial,
+                                       event_type=EventType.GENERAL, tz="America/New_York")
+        appt_b = booking.book_for_lead(lead=self.lead_b, start=slot_b_initial,
+                                       event_type=EventType.GENERAL, tz="America/New_York")
+
+        scheduling.reschedule_booking(appt_a, target, "America/New_York")
+        with self.assertRaises(scheduling.BookingError) as ctx:
+            scheduling.reschedule_booking(appt_b, target, "America/New_York")
+        self.assertEqual(ctx.exception.code, "slot_conflict")
+
+        appt_a.refresh_from_db(); appt_b.refresh_from_db()
+        self.assertEqual(appt_a.start_time, target)
+        self.assertEqual(appt_b.start_time, slot_b_initial)
+
+    def test_reschedule_to_slot_near_its_own_current_time_does_not_self_conflict(self):
+        """A tiny adjustment to an appointment's own time must not be rejected because the
+        (soon to be replaced) old row appears to 'overlap' the new one."""
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", timezone.now(),
+                                     timezone.now() + timedelta(days=14), limit=1,
+                                     tenant=self.tenant)
+        appt = booking.book_for_lead(lead=self.lead_a, start=slots[0],
+                                     event_type=EventType.GENERAL, tz="America/New_York")
+        # Reschedule to the exact same slot it's already at — must succeed, not self-conflict.
+        scheduling.reschedule_booking(appt, appt.start_time, "America/New_York")
+        appt.refresh_from_db()
+        self.assertEqual(appt.status, "booked")
+
+
+class PromptBookingFlowTests(TestCase):
+    """The booking-flow prompt references only real, currently-declared tool names, and
+    still carries the ambiguous-date disambiguation instruction (Part P1.5)."""
+
+    def test_prompt_references_only_real_tool_names(self):
+        from voice.agent import _default_prompt
+        from voice.tools import OPENAI_TOOLS
+
+        text = _default_prompt()
+        declared = {t["function"]["name"] for t in OPENAI_TOOLS}
+        # These stale Retell-era names must never appear again (they aren't real tools —
+        # a model instructed to call them would fail every time).
+        for stale in ("book_appointment_cal", "appointment_booking", "check_availability_cal"):
+            self.assertNotIn(stale, text)
+        for name in ("hold_appointment_slot", "finalize_appointment",
+                     "update_scheduling_preferences"):
+            self.assertIn(name, declared)
+            self.assertIn(f"`{name}`", text)
+
+    def test_prompt_still_disambiguates_next_weekday(self):
+        from voice.agent import _date_context
+
+        block = _date_context(None, None)
+        self.assertIn("next", block.lower())
+        self.assertIn("SECOND matching row", block)
