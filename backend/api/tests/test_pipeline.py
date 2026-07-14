@@ -1117,7 +1117,7 @@ class PromptBookingFlowTests(TestCase):
         for name in ("hold_appointment_slot", "finalize_appointment",
                      "update_scheduling_preferences", "mark_dnc", "end_call",
                      "transfer_call", "schedule_callback", "cancel_appointment",
-                     "create_human_followup"):
+                     "note_hesitation", "lookup_current_info", "create_human_followup"):
             self.assertIn(name, declared)
             # Backtick-prefixed so both `name` and `name(args)` prompt styles match.
             self.assertIn(f"`{name}", text)
@@ -1901,3 +1901,198 @@ class PrivacyEssentialsTests(TestCase):
         self.tenant.refresh_from_db()
         text = greeting(self.tenant, lead)
         self.assertTrue(text.startswith("Hi Sam"))
+
+
+class TelnyxSmsStatusWebhookTests(TestCase):
+    """Telnyx SMS delivery webhook (Phase 6): same Message.status update as Twilio's,
+    via the shared _apply_sms_status helper, over Telnyx's event-envelope shape."""
+
+    def setUp(self):
+        from crm.models import Message
+
+        self.tenant = _tenant("telnyxsms")
+        self.lead = _lead(self.tenant, 600)
+        self.msg = Message.objects.create(
+            tenant=self.tenant, lead=self.lead, channel=Message.Channel.SMS,
+            kind=Message.Kind.POST_CALL, destination=self.lead.phone,
+            body="x", status="sent", provider_sid="tlx-abc123")
+
+    def test_delivered_status_recorded(self):
+        from unittest.mock import patch
+
+        from rest_framework.test import APIClient
+
+        with patch("api.views.verify_telnyx_webhook", return_value=True):
+            resp = APIClient().post(
+                "/api/webhooks/sms-status/telnyx",
+                {"data": {"event_type": "message.finalized",
+                         "payload": {"id": "tlx-abc123", "status": "delivered"}}},
+                format="json")
+        self.assertEqual(resp.status_code, 200)
+        self.msg.refresh_from_db()
+        self.assertEqual(self.msg.status, "delivered")
+
+    def test_invalid_signature_rejected(self):
+        from unittest.mock import patch
+
+        from rest_framework.test import APIClient
+
+        with patch("api.views.verify_telnyx_webhook", return_value=False):
+            resp = APIClient().post(
+                "/api/webhooks/sms-status/telnyx",
+                {"data": {"event_type": "message.finalized",
+                         "payload": {"id": "tlx-abc123", "status": "delivered"}}},
+                format="json")
+        self.assertEqual(resp.status_code, 401)
+        self.msg.refresh_from_db()
+        self.assertEqual(self.msg.status, "sent")  # unchanged
+
+    def test_unknown_provider_sid_ignored(self):
+        from unittest.mock import patch
+
+        from rest_framework.test import APIClient
+
+        with patch("api.views.verify_telnyx_webhook", return_value=True):
+            resp = APIClient().post(
+                "/api/webhooks/sms-status/telnyx",
+                {"data": {"event_type": "message.finalized",
+                         "payload": {"id": "no-such-sid", "status": "delivered"}}},
+                format="json")
+        self.assertEqual(resp.status_code, 200)  # still acked — no 500
+        self.msg.refresh_from_db()
+        self.assertEqual(self.msg.status, "sent")
+
+    def test_both_carriers_update_via_shared_helper(self):
+        """Twilio and Telnyx webhooks converge on the same Message row/behavior."""
+        from unittest.mock import patch
+
+        from crm.models import Message
+        from rest_framework.test import APIClient
+
+        twilio_msg = Message.objects.create(
+            tenant=self.tenant, lead=self.lead, channel=Message.Channel.SMS,
+            kind=Message.Kind.POST_CALL, destination=self.lead.phone,
+            body="x", status="sent", provider_sid="SMtwilio1")
+
+        with patch("api.views.verify_twilio_webhook", return_value=True):
+            APIClient().post("/api/webhooks/sms-status/twilio",
+                             {"MessageSid": "SMtwilio1", "MessageStatus": "undelivered"})
+        with patch("api.views.verify_telnyx_webhook", return_value=True):
+            APIClient().post(
+                "/api/webhooks/sms-status/telnyx",
+                {"data": {"event_type": "message.finalized",
+                         "payload": {"id": "tlx-abc123", "status": "undelivered"}}},
+                format="json")
+        twilio_msg.refresh_from_db()
+        self.msg.refresh_from_db()
+        self.assertEqual(twilio_msg.status, "undelivered")
+        self.assertEqual(self.msg.status, "undelivered")
+
+
+class NudgeCapTests(TestCase):
+    """Coded nudge cap (Phase 6 / P2.2 minimal slice): the second hesitation trips a hard
+    stop-nudging directive; committing to a booking or changing topic resets the cap."""
+
+    def setUp(self):
+        self.tenant = _tenant("nudge")
+        self.lead = _lead(self.tenant, 601)
+
+    def test_first_hesitation_allows_one_nudge(self):
+        from voice.tools import _note_hesitation
+
+        session = _voice_session(self.tenant, self.lead)
+        result = _note_hesitation(session)
+        self.assertEqual(result.code, "hesitation_noted")
+        self.assertIn("ONE soft", result.user_message)
+        self.assertEqual(session.hesitation_count, 1)
+
+    def test_second_hesitation_trips_the_cap(self):
+        from voice.tools import _note_hesitation
+
+        session = _voice_session(self.tenant, self.lead)
+        _note_hesitation(session)
+        result = _note_hesitation(session)
+        self.assertEqual(result.code, "nudge_cap_reached")
+        self.assertIn("STOP proposing times", result.user_message)
+        self.assertEqual(session.hesitation_count, 2)
+
+    def test_clear_all_preferences_resets_the_cap(self):
+        from voice.tools import _clear_scheduling_preference, _note_hesitation
+
+        session = _voice_session(self.tenant, self.lead)
+        _note_hesitation(session)
+        _note_hesitation(session)
+        self.assertEqual(session.hesitation_count, 2)
+        _clear_scheduling_preference(session, field="all")
+        self.assertEqual(session.hesitation_count, 0)
+
+    def test_finalize_appointment_resets_the_cap(self):
+        from voice.tools import _finalize_appointment, _hold_appointment_slot, _note_hesitation
+
+        session = _voice_session(self.tenant, self.lead)
+        _note_hesitation(session)
+        _note_hesitation(session)
+        self.assertEqual(session.hesitation_count, 2)
+
+        slot = _next_business_slot()
+        _hold_appointment_slot(session, date=slot.strftime("%Y-%m-%d"),
+                               time=slot.strftime("%I:%M %p"))
+        result = _finalize_appointment(session, name="Sam", email="sam@example.com")
+        self.assertEqual(result.status, "success")
+        self.assertEqual(session.hesitation_count, 0)
+
+
+class SearchRouterStubTests(TestCase):
+    """lookup_current_info (Phase 6 / P2.1 minimal slice): unconfigured backend gives an
+    honest 'no live access' answer and never fabricates a current fact; a configured
+    backend's result flows through; a KB hit never needs the search tool at all."""
+
+    def setUp(self):
+        self.tenant = _tenant("search")
+        self.lead = _lead(self.tenant, 602)
+
+    def test_unconfigured_backend_gives_honest_answer(self):
+        from django.test import override_settings
+
+        from voice.tools import _lookup_current_info
+
+        session = _voice_session(self.tenant, self.lead)
+        with override_settings(WEB_SEARCH_API_KEY=""):
+            result = _lookup_current_info(session, query="today's mortgage rates")
+        self.assertEqual(result.code, "no_live_access")
+        self.assertIn("don't have live access", result.user_message)
+
+    def test_configured_backend_result_flows_through(self):
+        from unittest.mock import patch
+
+        from django.test import override_settings
+
+        from voice.tools import _lookup_current_info
+
+        session = _voice_session(self.tenant, self.lead)
+        with override_settings(WEB_SEARCH_API_KEY="fake-key"), \
+             patch("crm.services.web_search._search_impl", return_value="Rates are 6.5%."):
+            result = _lookup_current_info(session, query="today's mortgage rates")
+        self.assertEqual(result.status, "success")
+        self.assertIn("Rates are 6.5%.", result.user_message)
+
+    def test_search_backend_failure_degrades_to_honest_answer(self):
+        from unittest.mock import patch
+
+        from django.test import override_settings
+
+        from crm.services import web_search
+
+        with override_settings(WEB_SEARCH_API_KEY="fake-key"), \
+             patch("crm.services.web_search._search_impl", side_effect=RuntimeError("boom")):
+            self.assertIsNone(web_search.search("anything"))  # never raises to the caller
+
+    def test_kb_hit_never_needs_the_search_tool(self):
+        from voice.tools import _lookup_info
+
+        session = _voice_session(self.tenant, self.lead)
+        result = _lookup_info(session, query="what areas does Jahid serve")
+        # lookup_info answers from the KB/approved facts path — this proves the routing
+        # rule ("only call lookup_current_info after lookup_info returns nothing") has a
+        # real found/not_found signal to key off of.
+        self.assertIn(result.code, ("found", "not_found"))

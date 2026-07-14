@@ -377,21 +377,46 @@ def _handle_recording_saved(provider: str, request, payload: dict = None) -> Non
         store_recording(call_log, recording_url)
 
 
+_SMS_TERMINAL_STATUSES = ("delivered", "undelivered", "failed", "sent")
+
+
+def _apply_sms_status(provider_sid: str, sms_status: str) -> None:
+    """Shared by both carriers' delivery webhooks (Part P1.12/Phase 6): flips
+    Message.status to the carrier's final word by provider_sid. Unknown sids are logged,
+    not errored — a webhook for a message this instance never sent (different env,
+    replayed test event) must not 500."""
+    sms_status = (sms_status or "").lower()
+    if not (provider_sid and sms_status in _SMS_TERMINAL_STATUSES):
+        return
+    updated = Message.objects.filter(provider_sid=provider_sid).update(status=sms_status)
+    if not updated:
+        logger.info("SMS status callback for unknown provider_sid %s", provider_sid)
+
+
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def sms_status_webhook_twilio(request):
     """Twilio SMS status callback (Part P1.12): flips Message.status to the carrier's
-    final word (delivered/undelivered/failed) by MessageSid. Telnyx delivery webhooks are
-    a flagged follow-up — Telnyx-sent messages stay at sent/failed for now."""
+    final word (delivered/undelivered/failed) by MessageSid."""
     if not verify_twilio_webhook(request):
         return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
-    sid = request.data.get("MessageSid", "")
-    sms_status = (request.data.get("MessageStatus", "") or "").lower()
-    if sid and sms_status in ("delivered", "undelivered", "failed", "sent"):
-        updated = Message.objects.filter(provider_sid=sid).update(status=sms_status)
-        if not updated:
-            logger.info("SMS status callback for unknown MessageSid %s", sid)
+    _apply_sms_status(request.data.get("MessageSid", ""), request.data.get("MessageStatus", ""))
     return Response({"received": True}, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def sms_status_webhook_telnyx(request):
+    """Telnyx SMS delivery webhook (Phase 6 follow-up to P1.12): same shape as the call-
+    events webhook — {"data": {"event_type", "payload": {"id", "to", "status", ...}}},
+    Ed25519-signed. Telnyx's terminal statuses map 1:1 onto ours (delivered/undelivered/
+    sent/failed) so no translation table is needed."""
+    if not verify_telnyx_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    data = (request.data or {}).get("data", {}) or {}
+    payload = data.get("payload", {}) or {}
+    _apply_sms_status(payload.get("id", ""), payload.get("status", ""))
+    return Response({"received": data.get("event_type", "")}, status=status.HTTP_200_OK)
 
 
 @api_view(["POST"])

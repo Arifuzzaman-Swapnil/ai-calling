@@ -70,6 +70,12 @@ class Session:
     # so a bad call can be tied to the exact prompt text that was live.
     llm_meta: dict = field(default_factory=dict)
 
+    # Coded nudge cap (Part P2.2 minimal slice): the prompt already says "one gentle
+    # nudge, then grace" — this makes that a hard cap the model can't drift past instead
+    # of a suggestion. Bumped by the note_hesitation tool; reset when the caller commits
+    # to a time (finalize_appointment) or the topic changes (clear_scheduling_preference).
+    hesitation_count: int = 0
+
     def to_json(self) -> str:
         return json.dumps(asdict(self))
 

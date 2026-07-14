@@ -243,6 +243,11 @@ SCHEDULING = {
     "MIN_LEAD_DAYS": env("SCHED_MIN_LEAD_DAYS", default=2, cast=int),
 }
 
+# Pluggable web-search backend (Part P2.1) — see crm/services/web_search.py. No provider
+# is wired up yet; setting this alone does not enable live search, it only satisfies
+# is_configured() so a future provider integration isn't silently skipped.
+WEB_SEARCH_API_KEY = env("WEB_SEARCH_API_KEY", default="")
+
 TWILIO = {
     "ACCOUNT_SID": env("TWILIO_ACCOUNT_SID", default=""),
     "AUTH_TOKEN": env("TWILIO_AUTH_TOKEN", default=""),

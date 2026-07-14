@@ -141,6 +141,17 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "note_hesitation",
+            "description": "Call this the moment the caller hesitates or is reluctant about "
+                           "booking a time (e.g. 'let me think about it', 'I'm not sure'). Tracks "
+                           "hesitation so you never give more than one gentle nudge before backing "
+                           "off, per policy.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "hold_appointment_slot",
             "description": "Hold the chosen date/time — this does NOT book it yet. Call this after the "
                            "caller names ONE specific day and time. You MUST then read the full date and "
@@ -210,6 +221,20 @@ OPENAI_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {"query": {"type": "string", "description": "The customer's question."}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_current_info",
+            "description": "Look up a CURRENT/external fact that is NOT about Jahid's business "
+                           "(e.g. today's mortgage rates, current market news) — ONLY after "
+                           "`lookup_info` returned nothing. Never guess these facts yourself.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "The external question."}},
                 "required": ["query"],
             },
         },
@@ -353,6 +378,10 @@ class _LookupInfoArgs(_ToolArgs):
     query: str = ""
 
 
+class _LookupCurrentInfoArgs(_ToolArgs):
+    query: str = ""
+
+
 class _MarkDncArgs(_ToolArgs):
     reason: str = ""
 
@@ -374,6 +403,10 @@ class _CancelAppointmentArgs(_ToolArgs):
     reason: str = ""
 
 
+class _NoteHesitationArgs(_ToolArgs):
+    pass
+
+
 class _CreateHumanFollowupArgs(_ToolArgs):
     summary: str = ""
     urgency: str = "normal"
@@ -388,11 +421,13 @@ _ARG_SCHEMAS = {
     "reschedule_appointment": _RescheduleAppointmentArgs,
     "send_notification": _SendNotificationArgs,
     "lookup_info": _LookupInfoArgs,
+    "lookup_current_info": _LookupCurrentInfoArgs,
     "mark_dnc": _MarkDncArgs,
     "end_call": _EndCallArgs,
     "transfer_call": _TransferCallArgs,
     "schedule_callback": _ScheduleCallbackArgs,
     "cancel_appointment": _CancelAppointmentArgs,
+    "note_hesitation": _NoteHesitationArgs,
     "create_human_followup": _CreateHumanFollowupArgs,
 }
 
@@ -618,11 +653,34 @@ def _clear_scheduling_preference(session, field="", **_):
     if field == "all":
         for attr, default in resettable.items():
             setattr(session, attr, default)
+        session.hesitation_count = 0  # topic reset — the nudge cap starts fresh too
         return _success("preferences_cleared", "Cleared all scheduling preferences.")
     if field not in resettable:
         return _invalid("unknown_field", f"Unknown preference '{field}' — nothing changed.")
     setattr(session, field, resettable[field])
     return _success("preference_cleared", f"Cleared: {field}.", field=field)
+
+
+_NUDGE_CAP = 2  # "one gentle nudge, then grace" — the 2nd hesitation trips the hard stop
+
+
+def _note_hesitation(session, **_):
+    """Coded nudge cap (Part P2.2 minimal slice): the prompt already says one nudge then
+    grace, but nothing stops a drifting model from nudging twice. This makes the second
+    hesitation return an explicit stop-nudging directive instead of a suggestion."""
+    session.hesitation_count = getattr(session, "hesitation_count", 0) + 1
+    if session.hesitation_count >= _NUDGE_CAP:
+        return _success(
+            "nudge_cap_reached",
+            "STOP proposing times or nudging further — you've already used your one gentle "
+            "nudge. Back off gracefully: offer a callback at a better time, or "
+            "create_human_followup, and let them go without pressure.",
+            hesitation_count=session.hesitation_count,
+        )
+    return _success("hesitation_noted",
+                    "Noted. You may give ONE soft, benefit-based nudge — if they hesitate "
+                    "again, back off completely.",
+                    hesitation_count=session.hesitation_count)
 
 
 def _hold_appointment_slot(session, date="", time="", **_):
@@ -706,6 +764,7 @@ def _finalize_appointment(session, name="", email="", summary="", **_):
 
     session.appointment_id = appt.id
     session.slot_hold_id = None
+    session.hesitation_count = 0  # they committed — the nudge cap no longer applies
     from tenants import audit
 
     audit.log(
@@ -804,6 +863,23 @@ def _lookup_info(session, query="", **_):
     return _success("found",
                     "Answer ONLY from the approved info below; do not add anything. If it doesn't "
                     "cover the question, offer to have the team confirm.\n\n" + ctx)
+
+
+def _lookup_current_info(session, query="", **_):
+    """Search-router stub (Part P2.1 minimal slice): for questions about the outside
+    world, not the tenant's own business (lookup_info covers that). No provider is wired
+    up yet — web_search.search() returns None until one is, and the honest answer below
+    is what the agent gives instead of ever inventing a current fact."""
+    from crm.services import web_search
+
+    result = web_search.search(query or "")
+    if result is None:
+        return _success("no_live_access",
+                        "You don't have live access to that information right now. Say so "
+                        "honestly and offer to have Jahid's team follow up with an answer — "
+                        "never guess at current facts.")
+    return _success("found", "Answer ONLY from the result below; do not add anything "
+                             "unverified.\n\n" + result)
 
 
 # ─────────────────────────── operational tools (Part P1.9) ───────────────────────────
@@ -973,11 +1049,13 @@ _HANDLERS = {
     "reschedule_appointment": _reschedule_appointment,
     "send_notification": _send_notification,
     "lookup_info": _lookup_info,
+    "lookup_current_info": _lookup_current_info,
     "mark_dnc": _mark_dnc,
     "end_call": _end_call,
     "transfer_call": _transfer_call,
     "schedule_callback": _schedule_callback,
     "cancel_appointment": _cancel_appointment,
+    "note_hesitation": _note_hesitation,
     "create_human_followup": _create_human_followup,
 }
 
