@@ -347,6 +347,8 @@ export const api = {
   markDnc: (id: number, reason = "") =>
     http.post(`/leads/${id}/dnc`, { reason }).then((r) => r.data),
 
+  deleteLead: (id: number) => http.delete(`/leads/${id}`).then((r) => r.data),
+
   // ── pre-call AI Q&A script ──
   getLeadScript: (id: number) =>
     http

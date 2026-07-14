@@ -293,6 +293,47 @@ class TenantSchedulingIsolationTests(TestCase):
         self.assertGreaterEqual(len(slots_b), len(slots_a))
 
 
+class TenantLeadDeleteTests(TestCase):
+    """DELETE /api/leads/<id> removes only the tenant's own lead, cascading children."""
+
+    def setUp(self):
+        self.tenant_a, self.user_a = _make_tenant("del_a")
+        self.tenant_b, self.user_b = _make_tenant("del_b")
+        self.lead_a = _make_lead(self.tenant_a, 500)
+        self.lead_b = _make_lead(self.tenant_b, 501)
+        self.client_a = _auth_client(self.user_a)
+
+    def test_delete_own_lead_cascades(self):
+        CallLog.objects.create(
+            tenant=self.tenant_a, lead=self.lead_a, call_type="qualify", status="ended"
+        )
+        resp = self.client_a.delete(f"/api/leads/{self.lead_a.id}")
+        self.assertEqual(resp.status_code, 204)
+        self.assertFalse(Lead.objects.filter(id=self.lead_a.id).exists())
+        self.assertFalse(CallLog.objects.filter(lead_id=self.lead_a.id).exists())
+
+    def test_delete_cross_tenant_returns_404(self):
+        resp = self.client_a.delete(f"/api/leads/{self.lead_b.id}")
+        self.assertEqual(resp.status_code, 404)
+        self.assertTrue(Lead.objects.filter(id=self.lead_b.id).exists())
+
+    def test_delete_unauthenticated_rejected(self):
+        resp = APIClient().delete(f"/api/leads/{self.lead_a.id}")
+        self.assertIn(resp.status_code, (401, 403))
+        self.assertTrue(Lead.objects.filter(id=self.lead_a.id).exists())
+
+    def test_delete_writes_audit_log(self):
+        from tenants.models import AuditLog
+
+        resp = self.client_a.delete(f"/api/leads/{self.lead_a.id}")
+        self.assertEqual(resp.status_code, 204)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="lead.delete", target_type="lead", target_id=str(self.lead_a.id)
+            ).exists()
+        )
+
+
 class TenantCallLogIsolationTests(TestCase):
     """CallLog records are scoped to the owning tenant."""
 

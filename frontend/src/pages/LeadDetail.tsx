@@ -17,12 +17,13 @@ import {
   RefreshCw,
   Send,
   Sparkles,
+  Trash2,
   User,
   Video,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
 import EmptyState from "../components/EmptyState";
@@ -40,6 +41,7 @@ export default function LeadDetail() {
   const { id } = useParams();
   const qc = useQueryClient();
   const toast = useToast();
+  const navigate = useNavigate();
 
   const { data: lead, isLoading, isError, refetch } = useQuery({
     queryKey: ["lead", id],
@@ -70,6 +72,18 @@ export default function LeadDetail() {
       refresh();
     },
     onError: () => toast.error("Could not mark do-not-contact."),
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: () => api.deleteLead(Number(id)),
+    onSuccess: () => {
+      toast.success("Lead deleted.");
+      qc.removeQueries({ queryKey: ["lead", id] });
+      qc.invalidateQueries({ queryKey: ["leads"] });
+      qc.invalidateQueries({ queryKey: ["metrics"] });
+      navigate("/leads");
+    },
+    onError: () => toast.error("Could not delete lead."),
   });
 
   if (isLoading) return <Spinner />;
@@ -160,6 +174,31 @@ export default function LeadDetail() {
           >
             <Ban className="h-4 w-4" />
             Mark DNC
+          </button>
+          <button
+            className="btn-danger"
+            onClick={() => {
+              if (
+                window.confirm(
+                  `Delete ${lead.full_name || lead.phone}? This also removes their calls, appointments, and messages.`,
+                )
+              ) {
+                deleteMut.mutate();
+              }
+            }}
+            disabled={deleteMut.isPending}
+          >
+            {deleteMut.isPending ? (
+              <>
+                <RefreshCw className="h-4 w-4 animate-spin" />
+                Deleting…
+              </>
+            ) : (
+              <>
+                <Trash2 className="h-4 w-4" />
+                Delete
+              </>
+            )}
           </button>
         </div>
       </div>

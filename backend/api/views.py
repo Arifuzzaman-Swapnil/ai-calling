@@ -859,13 +859,26 @@ class LeadListView(generics.ListAPIView):
         return qs
 
 
-class LeadDetailView(generics.RetrieveAPIView):
-    """GET /api/leads/<id> — full record with nested calls/appointments/messages."""
+class LeadDetailView(generics.RetrieveDestroyAPIView):
+    """GET /api/leads/<id> — full record with nested calls/appointments/messages.
+
+    DELETE /api/leads/<id> — permanently remove the lead; consents, calls,
+    appointments, and messages cascade at the DB level.
+    """
     serializer_class = LeadDetailSerializer
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
         return Lead.objects.filter(tenant=require_tenant(self.request))
+
+    def perform_destroy(self, instance):
+        from tenants import audit
+
+        audit.log(
+            "lead.delete", request=self.request, tenant=instance.tenant,
+            target_type="lead", target_id=instance.id, phone=instance.phone,
+        )
+        instance.delete()
 
 
 @api_view(["POST"])
