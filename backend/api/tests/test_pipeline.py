@@ -2096,3 +2096,68 @@ class SearchRouterStubTests(TestCase):
         # rule ("only call lookup_current_info after lookup_info returns nothing") has a
         # real found/not_found signal to key off of.
         self.assertIn(result.code, ("found", "not_found"))
+
+
+class ApplyInterruptTests(TestCase):
+    """Barge-in repair (doc demo #5's mechanism): when the caller talks over the agent,
+    the last assistant turn is rewritten to only what was actually HEARD, in both the
+    model's message history and the saved transcript — the model must never believe it
+    finished a sentence the caller never received. Previously untested (found in the
+    Phase 7 re-audit): the relay calls agent.apply_interrupt but nothing exercised it."""
+
+    def setUp(self):
+        self.tenant = _tenant("intr")
+        self.lead = _lead(self.tenant, 700)
+
+    def _session_with_readback(self):
+        session = _voice_session(self.tenant, self.lead)
+        full = ("So that's Friday, July twenty-fourth at eleven A M Eastern Time — "
+                "does that work for you?")
+        session.messages = [
+            {"role": "system", "content": "prompt"},
+            {"role": "user", "content": "friday at 11 works"},
+            {"role": "assistant", "content": full},
+        ]
+        session.transcript = [("user", "friday at 11 works"), ("assistant", full)]
+        return session, full
+
+    def test_truncates_messages_and_transcript_to_heard_portion(self):
+        from voice.agent import apply_interrupt
+
+        session, _ = self._session_with_readback()
+        apply_interrupt(session, "So that's Friday, July twenty-fourth")
+        self.assertEqual(session.messages[-1]["content"],
+                         "So that's Friday, July twenty-fourth")
+        self.assertEqual(session.transcript[-1],
+                         ("assistant", "So that's Friday, July twenty-fourth"))
+        self.assertEqual(session.llm_meta["interruptions"], 1)
+
+    def test_noop_when_agent_had_already_finished(self):
+        from voice.agent import apply_interrupt
+
+        session, full = self._session_with_readback()
+        apply_interrupt(session, full)  # barge-in after the sentence completed
+        self.assertEqual(session.messages[-1]["content"], full)  # nothing truncated
+        self.assertEqual(session.llm_meta["interruptions"], 1)   # still counted
+
+    def test_noop_when_no_plain_assistant_turn_exists(self):
+        from voice.agent import apply_interrupt
+
+        session = _voice_session(self.tenant, self.lead)
+        session.messages = [
+            {"role": "system", "content": "prompt"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t1"}]},
+        ]
+        session.transcript = [("user", "hi")]
+        apply_interrupt(session, "wait")  # must not crash or touch the tool-call turn
+        self.assertEqual(session.messages[-1]["tool_calls"], [{"id": "t1"}])
+        self.assertEqual(session.transcript, [("user", "hi")])
+
+    def test_interruptions_accumulate_in_trace_meta(self):
+        from voice.agent import apply_interrupt
+
+        session, _ = self._session_with_readback()
+        apply_interrupt(session, "So that's")
+        apply_interrupt(session, "So")
+        self.assertEqual(session.llm_meta["interruptions"], 2)

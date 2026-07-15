@@ -140,6 +140,53 @@ class Scenario04TwoCallersOneSlotTests(TestCase):
         self.assertEqual(Appointment.objects.filter(status="booked").count(), 1)
 
 
+class Scenario05MidReadbackInterruptionTests(TestCase):
+    """Demo #5: the caller interrupts DURING the meeting read-back with a correction —
+    the unheard half of the old response is cancelled from history, and the corrected
+    time's new hold replaces the old one (never two competing holds for one caller)."""
+
+    def test_interrupt_then_corrected_hold_replaces_old(self):
+        from crm.models import SlotHold, SlotHoldStatus
+        from voice.agent import apply_interrupt
+        from voice.tools import _hold_appointment_slot
+
+        tenant = _tenant("scn5")
+        lead = _lead(tenant, 51)
+        session = _session(tenant, lead)
+
+        # Agent held a slot and began the read-back…
+        now = timezone.now()
+        slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", now,
+                                     now + timedelta(days=14), limit=2, tenant=tenant)
+        self.assertGreaterEqual(len(slots), 2)
+        first, second = slots[0], slots[1]
+        result = _hold_appointment_slot(session, date=first.strftime("%Y-%m-%d"),
+                                        time=first.strftime("%I:%M %p"))
+        self.assertEqual(result.status, "success")
+        old_hold_id = session.slot_hold_id
+
+        readback = "So that's confirmed for the first time we discussed — does that work?"
+        session.messages = [{"role": "system", "content": "p"},
+                            {"role": "user", "content": "ok"},
+                            {"role": "assistant", "content": readback}]
+        session.transcript = [("user", "ok"), ("assistant", readback)]
+
+        # …the caller barges in mid-sentence with a correction.
+        apply_interrupt(session, "So that's confirmed")
+        self.assertEqual(session.messages[-1]["content"], "So that's confirmed")
+        self.assertEqual(session.llm_meta["interruptions"], 1)
+
+        # The corrected time is held — the OLD hold is cancelled, exactly one active hold.
+        result = _hold_appointment_slot(session, date=second.strftime("%Y-%m-%d"),
+                                        time=second.strftime("%I:%M %p"))
+        self.assertEqual(result.status, "success")
+        self.assertNotEqual(session.slot_hold_id, old_hold_id)
+        self.assertEqual(SlotHold.objects.get(id=old_hold_id).status,
+                         SlotHoldStatus.CANCELLED)
+        self.assertEqual(SlotHold.objects.filter(lead=lead,
+                                                 status=SlotHoldStatus.ACTIVE).count(), 1)
+
+
 class Scenario08DuplicateWebhooksTests(TestCase):
     """Demo #8: duplicate recording and SMS webhooks do not create duplicate side
     effects."""
