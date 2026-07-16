@@ -1,0 +1,4 @@
+# Eval run artifacts are unmanaged dumps — keep them out of git.
+# Commit a baseline only by force-adding it intentionally (git add -f eval_results/baseline_*.json).
+eval_*.json
+!baseline_*.json

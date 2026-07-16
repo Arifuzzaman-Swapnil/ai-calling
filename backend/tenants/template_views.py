@@ -1,0 +1,84 @@
+from rest_framework import generics, serializers, status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from django.template import Context, Template
+from tenants.utils import require_tenant
+from crm.models import MessageTemplate
+
+
+class MessageTemplateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = MessageTemplate
+        fields = ["id", "name", "kind", "channel", "body_template", "is_active", "created_at"]
+
+
+class MessageTemplateListCreate(generics.ListCreateAPIView):
+    serializer_class = MessageTemplateSerializer
+    permission_classes = [IsAuthenticated]
+    
+    def get_queryset(self):
+        return MessageTemplate.objects.filter(tenant=require_tenant(self.request))
+        
+    def perform_create(self, serializer):
+        serializer.save(tenant=require_tenant(self.request))
+
+
+class MessageTemplateDetail(generics.RetrieveUpdateDestroyAPIView):
+    serializer_class = MessageTemplateSerializer
+    permission_classes = [IsAuthenticated]
+    
+    def get_queryset(self):
+        return MessageTemplate.objects.filter(tenant=require_tenant(self.request))
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def preview_template(request):
+    """Render a Django template string with dummy context."""
+    body = request.data.get("body_template", "")
+    context_data = {
+        "first_name": "Hailey",
+        "event_type": "consultation",
+        "when": "Tomorrow at 2:00 PM",
+        "reschedule_url": "https://example.com/reschedule",
+        "booking_url": "https://example.com/book",
+        "next_step": "we'll follow up shortly"
+    }
+    
+    try:
+        t = Template(body)
+        rendered = t.render(Context(context_data))
+        return Response({"preview": rendered})
+    except Exception as e:
+        return Response({"error": f"Template error: {e}"}, status=400)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def test_send_template(request):
+    """Send a test SMS to the provided number using Twilio."""
+    tenant = require_tenant(request)
+    body = request.data.get("rendered_body", "")
+    to_number = request.data.get("to_number")
+    
+    if not to_number or not body:
+        return Response({"error": "Missing phone number or body"}, status=400)
+        
+    try:
+        from tenants.models import TenantConfig
+        from twilio.rest import Client
+        cfg = TenantConfig.objects.get(tenant=tenant)
+        
+        if not cfg.twilio_configured:
+            return Response({"error": "Twilio not configured"}, status=400)
+            
+        client = Client(cfg.twilio_account_sid, cfg.twilio_auth_token)
+        client.messages.create(
+            body=body,
+            from_=cfg.twilio_from_number,
+            to=to_number
+        )
+        return Response({"message": "Test SMS sent"})
+    except Exception as e:
+        return Response({"error": str(e)}, status=400)

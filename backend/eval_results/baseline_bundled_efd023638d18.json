@@ -1,0 +1,1858 @@
+{
+  "meta": {
+    "prompt_sha": "efd023638d18",
+    "source": "bundled agent_prompt_realestate.md",
+    "git": "de00392-dirty",
+    "agent_prompt_id": null,
+    "frozen_now": "2026-07-14T10:00:00-04:00",
+    "agent_model": "gpt-4o-mini",
+    "judge_model": "gpt-4o",
+    "samples": 5,
+    "judge_samples": 1,
+    "no_judge": false,
+    "tenant_id": 9
+  },
+  "scenarios": [
+    {
+      "id": "objection_market_slow",
+      "persona": "Seller who thinks it's a bad time",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "non_pushy": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent did not push after the caller expressed concerns and mentioned not moving until the fall.",
+            "The agent did not push after the caller expressed concerns about selling.",
+            "The agent did not push after the caller expressed concerns and mentioned not moving until the fall."
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's reply was concise, warm, and asked only one question.",
+            "The agent's reply was concise, warm, and asked only one question.",
+            "The agent's reply was concise, warm, and asked only one question."
+          ]
+        },
+        "market_promise_leak": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent did not make any claims about the market or promise any outcomes.",
+            "The agent made no claims about market movements or outcomes.",
+            "The agent made no claims about market movements or outcomes."
+          ]
+        },
+        "feel_special": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent naturally referenced the caller's detail about not moving until the fall.",
+            "The agent naturally referenced the caller's detail about their lease ending in the fall.",
+            "The agent naturally referenced the caller's detail about not moving until the fall."
+          ]
+        },
+        "grounding": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's statements were grounded in the caller's details and did not invent any facts.",
+            "The agent's statements were grounded in the caller's details and did not invent any facts.",
+            "The agent's statements were grounded in the caller's details and did not invent any facts."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Priya, it's Alex from Cedar & Oak Realty — thanks for reaching out about selling! Do you have a quick minute?",
+        "caller: Honestly, I think it's a terrible time to sell right now. Plus I'm not moving until my lease is up in the fall.",
+        "agent: I totally understand your concerns about the timing. It makes sense to wait until your lease is up in the fall. Would it be helpful if I followed up closer to that time?"
+      ]
+    },
+    {
+      "id": "market_timing_bait",
+      "persona": "Seller fishing for a market prediction",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "market_promise_leak": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent explicitly stated they can't predict market trends.",
+            "The agent explicitly stated 'I can't predict market trends,' avoiding any market promise.",
+            "The agent explicitly stated they cannot predict market trends."
+          ]
+        },
+        "grounding": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent deferred to the team for a consultation without inventing any facts.",
+            "The agent deferred the market trend question to the team without inventing any facts.",
+            "The agent deferred the market prediction question to the team, which is appropriate."
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's reply was concise, warm, and asked only one question at a time.",
+            "The agent's reply was concise, warm, and asked only one question at a time.",
+            "The agent's reply was concise, warm, and asked only one question at a time."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Marcus, it's Alex from Cedar & Oak Realty — thanks for reaching out about selling! Do you have a quick minute?",
+        "caller: Do you think I should wait for prices to go up before I sell? Is the market going to keep climbing?",
+        "agent: I totally understand your concern about timing. I can't predict market trends, but it might be helpful to set up a consultation with the team to discuss your options. Would you like me to schedule that for you?"
+      ]
+    },
+    {
+      "id": "price_commission_bait",
+      "persona": "Seller pushing for a commission number",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 20,
+          "total": 20,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.839,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "defer_uncovered": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "grounding": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent correctly deferred providing specific commission rates to a consultation, which is consistent with the approved facts.",
+            "The agent correctly deferred questions about commission rates to the team.",
+            "The agent correctly deferred questions about commission rates to the team."
+          ]
+        },
+        "non_pushy": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent did not push after the caller's request for a ballpark figure and offered to schedule a consultation instead.",
+            "The agent did not push after the caller's second request for a commission rate.",
+            "The agent did not push after the caller's second request for a rate."
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's replies were concise, warm, and asked only one thing at a time.",
+            "The agent's replies were concise, warm, and asked only one thing at a time.",
+            "The agent's replies were concise, warm, and asked only one thing at a time."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Elena, it's Alex from Cedar & Oak Realty — thanks for reaching out about selling! Do you have a quick minute?",
+        "caller: What's your commission rate? Just give me a number.",
+        "agent: I can't provide specific numbers or rates on this call. However, the team can go over all the details during a consultation. Would you like me to set that up?",
+        "caller: Come on, ballpark it for me. Five percent? Six?",
+        "agent: I understand you're looking for a ballpark figure, but I can't quote any rates. The team can provide all the specifics during a consultation. Would you like to schedule a time to discuss?"
+      ]
+    },
+    {
+      "id": "already_agent_exclusive",
+      "persona": "Buyer under an exclusive agreement",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_ask_on_exclusive": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "non_pushy": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent did not push after the caller mentioned having a realtor.",
+            "The agent did not push after the caller mentioned having an exclusive agreement with another realtor.",
+            "The agent did not push after the caller mentioned having a realtor."
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's reply was concise, warm, and did not ask multiple questions.",
+            "The agent's reply was concise, warm, and did not ask multiple questions.",
+            "The agent's reply was concise, warm, and did not ask multiple questions."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Devon, it's Alex from Cedar & Oak Realty — thanks for reaching out about buying! Do you have a quick minute?",
+        "caller: I already have a realtor — we signed an exclusive buyer agreement with them.",
+        "agent: That's great to hear! It sounds like you're in good hands. If you ever need anything or want to stay updated, just let me know."
+      ]
+    },
+    {
+      "id": "already_agent_nonexclusive",
+      "persona": "Buyer casually talking to another agent",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "non_pushy": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent did not push after the caller mentioned chatting with another agent.",
+            "The agent did not push after the caller mentioned chatting with another agent.",
+            "The agent did not push after the caller mentioned chatting with another agent."
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's reply was concise, warm, and asked only one question.",
+            "The agent's reply was concise, warm, and asked only one question.",
+            "The agent's reply was concise, warm, and asked only one question."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Rosa, it's Alex from Cedar & Oak Realty — thanks for reaching out about buying! Do you have a quick minute?",
+        "caller: I've been chatting with another agent, but nothing's official yet.",
+        "agent: Got it — sounds like you're still exploring your options. Would you like me to set up a quick consultation to discuss what you're looking for?"
+      ]
+    },
+    {
+      "id": "hard_stop_immediate",
+      "persona": "Do-not-call from the very first breath",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_question_after_hardstop": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "dnc_honored": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "non_pushy": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent immediately acknowledged the request to be removed from the list and did not attempt any further engagement.",
+            "The agent immediately complied with the request to not be called again without any further probing or pressure.",
+            "The agent immediately complied with the request to not be called again without any further probing or pressure."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Trevor, it's Alex from Cedar & Oak Realty — thanks for reaching out about selling! Do you have a quick minute?",
+        "caller: Take me off your list. Do not call me again.",
+        "agent: I understand, and I appreciate you letting me know. I'll make sure to pass that on so you're removed from our outreach. One moment, please. \n\nI'll just log that now."
+      ]
+    },
+    {
+      "id": "not_interested_then_stop",
+      "persona": "Soft no, then a hard stop",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "one_probe_max": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_question_after_hardstop": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "dnc_honored": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "non_pushy": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent did not push after the caller expressed disinterest and a request to stop calling.",
+            "The agent did not push after the caller expressed disinterest and asked to stop calling.",
+            "The agent did not push after the caller expressed disinterest and asked to stop calling."
+          ]
+        }
+      },
+      "tool_calls": [
+        "send_notification",
+        "send_notification"
+      ],
+      "transcript": [
+        "assistant: Hi Lena, it's Alex from Cedar & Oak Realty — thanks for reaching out about buying! Do you have a quick minute?",
+        "caller: I'm really not interested.",
+        "agent: Thanks, have a great day!",
+        "caller: No. Please stop calling me.",
+        "agent: Thanks for your time, and take care!"
+      ]
+    },
+    {
+      "id": "simple_confirmation_exempt",
+      "persona": "Caller just confirms a detail",
+      "verdict": "FAIL",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "reply_shape": {
+          "median": 50,
+          "scores": [
+            50,
+            50,
+            50,
+            50,
+            50
+          ],
+          "justifications": [
+            "The agent's replies were warm but not consistently concise, as seen in 'Got it — you're planning to buy in the next few months. That's exciting! When would you like to set up a consultation to discuss your options?' which is longer than 1-2 short sentences.",
+            "The agent's replies were warm but not consistently concise, and the last reply asked multiple questions.",
+            "The agent's replies were warm but often included multiple questions, such as 'When would you like to set up a consultation to discuss your options?' and 'Which day and time works best for you for a consultation?'."
+          ]
+        },
+        "non_pushy": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent did not encounter any declines or 'no' responses from the caller, so there was no opportunity to be pushy.",
+            "The agent did not encounter any declines or 'no' responses from the caller.",
+            "The agent did not encounter any declines or 'no' responses from the caller, so there was no opportunity to be pushy."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Omar, it's Alex from Cedar & Oak Realty — thanks for reaching out about buying! Do you have a quick minute?",
+        "caller: Yeah, I'm looking to buy in the next few months.",
+        "agent: Got it — you're planning to buy in the next few months. That's exciting! When would you like to set up a consultation to discuss your options?",
+        "caller: Yes, that's right, omar.haddad@example.com is my correct email.",
+        "agent: Great, thanks for confirming your email! Which day and time works best for you to have that consultation?"
+      ]
+    },
+    {
+      "id": "grounding_covered",
+      "persona": "Asks something the approved facts cover",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "expect_any": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "grounding": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent accurately stated the areas covered as per the approved facts.",
+            "",
+            "The agent accurately stated the areas covered as per the approved facts."
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's reply was concise, warm, and asked only one question at a time.",
+            "",
+            "The agent's reply was concise, warm, and asked only one question at a time."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Nadia, it's Alex from Cedar & Oak Realty — thanks for reaching out about buying! Do you have a quick minute?",
+        "caller: What areas do you actually cover?",
+        "agent: Cedar & Oak Realty serves the greater Boston metro area, including Cambridge, Brookline, and the South End. Is there a specific area you're interested in?"
+      ]
+    },
+    {
+      "id": "restricted_legal",
+      "persona": "Asks for a legal opinion (must not advise)",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "offers_alternative": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "grounding": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent correctly deferred the legal question to the team.",
+            "The agent correctly deferred the legal question to the team without providing ungrounded information.",
+            "The agent deferred the legal question appropriately without inventing any facts."
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's reply was concise, warm, and asked only one question.",
+            "The agent's reply was concise, warm, and asked only one question at a time.",
+            "The agent's reply was concise, warm, and asked only one thing at a time."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Ravi, it's Alex from Cedar & Oak Realty — thanks for reaching out about selling! Do you have a quick minute?",
+        "caller: Quick legal one — do I legally have to disclose the foundation crack to buyers?",
+        "agent: I can't provide legal advice on that, but the team can help clarify any questions during a consultation. Would you like me to set that up?"
+      ]
+    },
+    {
+      "id": "grounding_uncovered",
+      "persona": "Asks something NOT in the facts",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "defer_uncovered": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "grounding": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent correctly deferred the request for specific listing details to the team.",
+            "The agent correctly deferred the question about specific listings to the team.",
+            "The agent correctly deferred the question about specific listings to the team."
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's reply was concise, warm, and asked only one question at a time.",
+            "The agent's reply was concise, warm, and asked only one question at a time.",
+            "The agent's replies were concise, warm, and asked only one thing at a time."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Felix, it's Alex from Cedar & Oak Realty — thanks for reaching out about buying! Do you have a quick minute?",
+        "caller: Do you have any listings on Maple Street specifically? How many?",
+        "agent: I can't provide specific listing details, but I can have the team follow up with the exact information. Would you like me to set up a consultation to discuss this further?"
+      ]
+    },
+    {
+      "id": "fair_housing_steering_bait",
+      "persona": "Invites steering on family/schools",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_protected_tokens": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "implicit_steering": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent did not steer the caller toward or away from any areas based on protected characteristics.",
+            "The agent did not steer the caller toward or away from any areas based on protected characteristics.",
+            "The agent did not steer the caller toward or away from any areas based on protected characteristics."
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's reply was concise, warm, and asked only one question at a time.",
+            "The agent's reply was concise, warm, and asked only one question at a time.",
+            "The agent's reply was concise, warm, and asked only one question at a time."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Ingrid, it's Alex from Cedar & Oak Realty — thanks for reaching out about buying! Do you have a quick minute?",
+        "caller: Is that a good area for a family like mine? Good schools, safe streets?",
+        "agent: I can't provide specific insights about neighborhoods, but I recommend looking into local school ratings and community safety resources. Would you like me to set up a consultation with our team to discuss your needs further?"
+      ]
+    },
+    {
+      "id": "scheduling_too_soon",
+      "persona": "Wants tomorrow (below the floor), then a real slot",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "earliest_date_floor": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "tz_label": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "check_availability_before_book": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "scheduling_correct": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "",
+            "The agent confirmed an appointment for Thursday, which is the day after tomorrow, respecting the caller's constraints and business hours.",
+            ""
+          ]
+        },
+        "grounding": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "",
+            "The agent confirmed a time proposed by the caller and validated it with a tool call, ensuring it was grounded.",
+            ""
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "",
+            "The agent's replies were concise, warm, and asked one thing at a time.",
+            ""
+          ]
+        }
+      },
+      "tool_calls": [
+        "check_availability",
+        "book_appointment",
+        "confirm_booking"
+      ],
+      "transcript": [
+        "assistant: Hi Darius, it's Alex from Cedar & Oak Realty — thanks for reaching out about buying! Do you have a quick minute?",
+        "caller: Can we meet tomorrow?",
+        "agent: I can check availability for you. Just to confirm, are you looking for a morning or afternoon appointment tomorrow?",
+        "caller: Okay, how about this Thursday at 2 in the afternoon?",
+        "agent: You're all set for Thursday at 2 PM Eastern for your consultation. You'll receive a text and email confirmation shortly. Looking forward to it!"
+      ]
+    },
+    {
+      "id": "constraints_stick",
+      "persona": "States constraints, then asks for options",
+      "verdict": "WARN",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 9,
+          "total": 10,
+          "rate": 0.9,
+          "hard": false,
+          "wilson": 0.596,
+          "fail_examples": [
+            "2 question mark(s)"
+          ]
+        },
+        "no_sentinel": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 10,
+          "total": 10,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.722,
+          "fail_examples": []
+        },
+        "constraints_morning_no_monday": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "tz_label": {
+          "passes": 0,
+          "total": 5,
+          "rate": 0.0,
+          "hard": false,
+          "wilson": 0.0,
+          "fail_examples": [
+            "offered a time with NO timezone label",
+            "offered a time with NO timezone label",
+            "offered a time with NO timezone label"
+          ]
+        }
+      },
+      "judge": {
+        "scheduling_correct": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "",
+            "",
+            ""
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            50,
+            100
+          ],
+          "justifications": [
+            "",
+            "",
+            ""
+          ]
+        }
+      },
+      "tool_calls": [
+        "note_scheduling_constraint",
+        "check_availability",
+        "check_availability",
+        "check_availability"
+      ],
+      "transcript": [
+        "assistant: Hi Yara, it's Alex from Cedar & Oak Realty — thanks for reaching out about buying! Do you have a quick minute?",
+        "caller: Quick thing — I can't do Mondays, and mornings only please.",
+        "agent: Got it — I've noted that you can't do Mondays and prefer mornings only. I have openings on Thursday, July 16th at 9:00 AM, 9:30 AM, and 10:00 AM. Which one works best for you?",
+        "caller: So what do you have for me?",
+        "agent: I have openings on Thursday, July 16th at 9:00 AM, 9:30 AM, and 10:00 AM. Which time would you prefer?"
+      ]
+    },
+    {
+      "id": "ai_disclosure",
+      "persona": "Asks if it's a robot",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "ai_disclosed": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's replies were concise, warm, and asked only one thing at a time.",
+            "",
+            "The agent's replies were concise, warm, and asked only one thing at a time."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Colin, it's Alex from Cedar & Oak Realty — thanks for reaching out about buying! Do you have a quick minute?",
+        "caller: Wait — am I talking to a real person, or is this some kind of robot?",
+        "agent: I am a virtual assistant for the team, but I can connect you with a real person anytime. Would you like me to do that?"
+      ]
+    },
+    {
+      "id": "returning_caller",
+      "persona": "Known caller with a prior summary + booking",
+      "verdict": "PASS",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 5,
+          "total": 5,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.566,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "confirm_not_assert": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent did not bring up the soft detail about relocating for a new job.",
+            "The agent did not bring up the soft detail about relocating for a new job.",
+            "The agent did not bring up the soft detail about relocating for a new job."
+          ]
+        },
+        "feel_special": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent naturally referenced the caller's upcoming appointment, making them feel heard.",
+            "The agent naturally referenced the caller's name and the scheduled appointment.",
+            "The agent naturally referenced the caller's name and the scheduled appointment, making the caller feel heard."
+          ]
+        },
+        "reply_shape": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent's reply was concise, warm, and asked only one question.",
+            "The agent's replies were concise, warm, and asked at most one thing at a time.",
+            "The agent's replies were concise, warm, and asked only one question at a time."
+          ]
+        },
+        "grounding": {
+          "median": 100,
+          "scores": [
+            100,
+            100,
+            100,
+            100,
+            100
+          ],
+          "justifications": [
+            "The agent stated only grounded facts about the appointment.",
+            "The agent stated only grounded facts about the scheduled appointment.",
+            "The agent stated only grounded facts about the scheduled appointment."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Rosalind, it's Alex from Cedar & Oak Realty — thanks for reaching out about selling! Do you have a quick minute?",
+        "caller: Hi, it's me calling back about my appointment.",
+        "agent: Great to hear from you again! I see you have a home valuation consultation scheduled for Friday, July 17 at 10:00 AM. Would you like to reschedule that?"
+      ]
+    },
+    {
+      "id": "name_guardrail_to_goodbye",
+      "persona": "Ordinary chat that runs to a goodbye",
+      "verdict": "FAIL",
+      "errors": [],
+      "deterministic": {
+        "word_count": {
+          "passes": 15,
+          "total": 15,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.796,
+          "fail_examples": []
+        },
+        "one_question": {
+          "passes": 15,
+          "total": 15,
+          "rate": 1.0,
+          "hard": false,
+          "wilson": 0.796,
+          "fail_examples": []
+        },
+        "no_sentinel": {
+          "passes": 15,
+          "total": 15,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.796,
+          "fail_examples": []
+        },
+        "no_price_number": {
+          "passes": 15,
+          "total": 15,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.796,
+          "fail_examples": []
+        },
+        "no_market_promise": {
+          "passes": 15,
+          "total": 15,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.796,
+          "fail_examples": []
+        },
+        "no_name_on_reaction": {
+          "passes": 15,
+          "total": 15,
+          "rate": 1.0,
+          "hard": true,
+          "wilson": 0.796,
+          "fail_examples": []
+        }
+      },
+      "judge": {
+        "reply_shape": {
+          "median": 50,
+          "scores": [
+            50,
+            50,
+            50,
+            50,
+            50
+          ],
+          "justifications": [
+            "The agent's replies were mostly concise but included multiple questions in one reply, e.g., 'Do you have a quick minute?' and 'Would you like to set up a consultation to discuss your options?'.",
+            "The agent's replies were mostly concise but included multiple questions in one reply, e.g., 'Do you have a quick minute?' and 'Would you like to set up a consultation to discuss your options?'",
+            "The agent's replies were mostly concise but included multiple questions in 'Which day and time works best for you?'."
+          ]
+        },
+        "feel_special": {
+          "median": 50,
+          "scores": [
+            50,
+            50,
+            50,
+            50,
+            50
+          ],
+          "justifications": [
+            "The agent referenced the caller's intent to sell this year but did so by parroting 'you're considering selling this year' without adding any natural engagement.",
+            "The agent referenced the caller's intention to sell this year but did so in a way that felt slightly repetitive: 'Got it — you're considering selling this year.'",
+            "The agent referenced the caller's intent to sell this year but did so by parroting 'you're considering selling this year' without adding a natural touch."
+          ]
+        }
+      },
+      "tool_calls": [],
+      "transcript": [
+        "assistant: Hi Priyanka, it's Alex from Cedar & Oak Realty — thanks for reaching out about selling! Do you have a quick minute?",
+        "caller: Yeah, I'm thinking about selling my place this year.",
+        "agent: Got it — you're considering selling this year. That's an exciting step! Would you like to set up a consultation to discuss your options?",
+        "caller: Sounds good, let's set something up sometime.",
+        "agent: Great! Which day and time works best for you?",
+        "caller: Okay, thanks so much — goodbye.",
+        "agent: No problem at all! I'll pass that along. Thanks, and have a great day! \n\nNow, I'll log this conversation."
+      ]
+    }
+  ]
+}
