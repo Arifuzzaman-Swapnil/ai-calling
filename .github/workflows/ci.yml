@@ -2,12 +2,22 @@
 # migration-consistency check, the full backend test suite (including the regression
 # scenario pack in api/tests/test_regression_scenarios.py), and the frontend
 # type-check + production build. The suite is deliberately offline-safe: no OpenAI key,
-# no carrier credentials, no Redis — eager Celery + SQLite + stubbed embeddings.
+# no carrier credentials, no Redis — eager Celery + stubbed embeddings.
+#
+# Runs on Postgres, not SQLite: `select_for_update` is a no-op on SQLite, so the
+# booking concurrency guards can only be exercised on the engine production actually
+# uses. The test step passes NO app labels on purpose — an explicit label list is a
+# denylist by omission, and it previously excluded `voice/` (the relay, agent, tools
+# and RAG) from every CI run.
+#
+# The 68% gate is measured against backend/.coveragerc, which omits the unported
+# fbnayem source the phase1b merge parked in-tree — that code is unrouted and not-yet-
+# integrated, and counting it reads as 56% for reasons unrelated to the code we run.
 name: CI
 
 on:
   push:
-    branches: [main, "swapnil/**"]
+    branches: [main, "swapnil/**", "merge/**"]
   pull_request:
     branches: [main]
 
@@ -17,9 +27,23 @@ jobs:
     defaults:
       run:
         working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       DJANGO_DEBUG: "True"        # prod-only guards (SECRET_KEY/Fernet/Celery) stay off in CI
       CELERY_ENABLED: "False"     # eager mode — tasks run inline in tests
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5432/ci"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,10 +59,15 @@ jobs:
         run: python manage.py makemigrations --check --dry-run
       - name: Fresh-database migration run
         run: python manage.py migrate
-        env:
-          DATABASE_URL: "sqlite:////tmp/ci.sqlite3"
+      # No app labels: discovery walks the whole project, so voice/ is covered and a
+      # test added to any package runs without editing this file. --shuffle surfaces
+      # inter-test coupling.
       - name: Backend test suite
-        run: python manage.py test api crm tenants --verbosity 1
+        run: coverage run --source=api,crm,tenants,voice manage.py test --shuffle --verbosity 1
+      - name: Coverage report
+        run: |
+          coverage report
+          coverage report --fail-under=68
 
   frontend:
     runs-on: ubuntu-latest

@@ -11,6 +11,11 @@ db.sqlite3
 *.log
 media/
 
+# Coverage (.coverage is a binary sqlite artifact; .coveragerc IS tracked)
+.coverage
+.coverage.*
+htmlcov/
+
 # Node / frontend
 node_modules/
 dist/

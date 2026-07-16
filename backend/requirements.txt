@@ -43,3 +43,4 @@ psycopg2-binary==2.9.9
 
 # Dev
 gunicorn==22.0.0
+coverage==7.6.1           # CI coverage ratchet (.github/workflows/ci.yml)
