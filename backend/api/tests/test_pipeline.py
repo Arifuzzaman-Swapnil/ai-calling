@@ -1361,6 +1361,122 @@ class HandoffTwimlTests(TestCase):
         self.assertIn("<Hangup/>", _handoff_twiml(json.dumps({"reason": "transfer", "to": "abc"})))
 
 
+class SampleTwimlInjectionTests(TestCase):
+    """/api/voice/sample-twiml is public and unsigned, and interpolated `voice` straight into
+    an XML attribute — a `"` closed the attribute and the rest was parsed by the carrier as
+    sibling markup (an attacker-supplied <Redirect>/<Dial> inside our <Response>)."""
+
+    EVIL = 'x"/><Redirect>http://evil</Redirect><Say voice="y'
+    URL = "/api/voice/sample-twiml"
+
+    def test_markup_injection_in_voice_cannot_escape_attribute(self):
+        import xml.etree.ElementTree as ET
+
+        resp = self.client.get(self.URL, {"voice": self.EVIL, "text": "Hi"})
+        body = resp.content.decode()
+        self.assertNotIn("<Redirect>", body)
+        self.assertNotIn("http://evil", body)
+        # The real security property: the payload must not become an ELEMENT. Doubles as a
+        # well-formedness check.
+        self.assertIsNone(ET.fromstring(body).find(".//Redirect"))
+
+    def test_unknown_voice_returns_safe_hangup(self):
+        resp = self.client.get(self.URL, {"voice": "not-a-real-voice"})
+        body = resp.content.decode()
+        self.assertIn("<Hangup/>", body)
+        self.assertNotIn("<Say", body)
+
+    def test_valid_catalog_voice_still_renders_say(self):
+        """Must-not-regress. Ids come from the catalog, so extending it can't break this."""
+        from tenants.voices import TELNYX_VALID_IDS, VALID_IDS
+
+        for vid in (sorted(VALID_IDS)[0], sorted(TELNYX_VALID_IDS)[0]):
+            with self.subTest(voice=vid):
+                resp = self.client.get(self.URL, {"voice": vid, "text": "Hello."})
+                body = resp.content.decode()
+                self.assertIn(f'voice="{vid}"', body)
+                self.assertIn(">Hello.<", body)
+                self.assertIn("<Hangup/>", body)
+
+    def test_text_metacharacters_are_escaped_not_stripped(self):
+        import xml.etree.ElementTree as ET
+
+        from tenants.voices import VALID_IDS
+
+        vid = sorted(VALID_IDS)[0]
+        resp = self.client.get(self.URL, {"voice": vid, "text": "Tom & Jerry <hi>"})
+        say = ET.fromstring(resp.content.decode()).find(".//Say")
+        self.assertEqual(say.text, "Tom & Jerry <hi>")  # round-trips as data
+
+    def test_unknown_voice_does_not_trigger_telnyx_recording(self):
+        """Pins validate-before-side-effect: an unsigned request must not buy an
+        authenticated call to the carrier's API just by naming a call_sid."""
+        from unittest.mock import patch
+
+        from tenants.voices import VALID_IDS
+
+        with patch("api.views._start_sample_recording") as mock_rec:
+            self.client.get(self.URL, {"voice": self.EVIL, "call_sid": "CA123"})
+            mock_rec.assert_not_called()
+
+        with patch("api.views._start_sample_recording") as mock_rec:
+            self.client.get(self.URL, {"voice": sorted(VALID_IDS)[0], "call_sid": "CA123"})
+            mock_rec.assert_called_once_with("CA123")
+
+
+class RelayTwimlInjectionTests(TestCase):
+    """The relay's twin copies. `provider` is the higher-severity one: it comes raw off the
+    unauthenticated /voice/twiml query string, the endpoint the carrier fetches for EVERY
+    call, and was interpolated before the branch that reads it."""
+
+    def test_relay_sample_copy_rejects_the_same_payload(self):
+        # Via the extracted helper — importing the FastAPI app's TestClient would fire the
+        # startup event and launch the real background scheduler.
+        import xml.etree.ElementTree as ET
+
+        from voice.twiml_safe import sample_twiml_xml
+
+        xml = sample_twiml_xml(SampleTwimlInjectionTests.EVIL, "Hi")
+        self.assertNotIn("<Redirect>", xml)
+        self.assertIn("<Hangup/>", xml)
+        self.assertIsNone(ET.fromstring(xml).find(".//Redirect"))
+
+    def test_provider_injection_cannot_escape_attribute(self):
+        import xml.etree.ElementTree as ET
+
+        from voice.relay_server import _twiml
+
+        evil = 'twilio"/><Redirect>http://evil</Redirect><Parameter name="x" value="'
+        xml, _ = _twiml(None, None, "", evil, "")
+        self.assertNotIn("<Redirect>", xml)
+        self.assertNotIn("http://evil", xml)
+        root = ET.fromstring(xml)
+        self.assertIsNone(root.find(".//Redirect"))
+        # Falls back to an allowlisted provider rather than echoing the input back. Asserted
+        # by membership, not a literal: the configured default is env-dependent.
+        rendered = {p.get("name"): p.get("value") for p in root.iter("Parameter")}
+        self.assertIn(rendered["provider"], ("twilio", "telnyx"))
+
+    def test_greeting_with_xml_metacharacters_stays_wellformed(self):
+        """A lead named `Tom & Jerry` — plausible from a Sheets import — emitted malformed
+        XML the carrier rejects, killing that lead's call."""
+        import xml.etree.ElementTree as ET
+
+        from tenants.models import TenantConfig
+        from voice.relay_server import _twiml
+
+        tenant = _tenant("greet-xml")
+        TenantConfig.objects.create(
+            tenant=tenant, welcome_greeting='Tom & Jerry <script> "hi"',
+        )
+        lead = _lead(tenant, 1)
+        xml, _ = _twiml(lead.id, tenant.id)
+        root = ET.fromstring(xml)  # must not raise ParseError
+        relay = root.find(".//ConversationRelay")
+        # Round-trips verbatim as DATA — the right assertion for an escape-based fix.
+        self.assertEqual(relay.get("welcomeGreeting"), 'Tom & Jerry <script> "hi"')
+
+
 import tempfile as _tempfile  # noqa: E402
 
 from django.test import override_settings  # noqa: E402

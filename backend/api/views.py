@@ -17,7 +17,12 @@ from datetime import datetime, timedelta
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import generics, status
-from rest_framework.decorators import api_view, permission_classes, throttle_classes
+from rest_framework.decorators import (
+    api_view,
+    authentication_classes,
+    permission_classes,
+    throttle_classes,
+)
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
@@ -528,16 +533,19 @@ def sample_twiml(request):
     sounds like without needing the relay/OpenAI stack running."""
     from django.http import HttpResponse
 
+    from voice.twiml_safe import SAFE_HANGUP, is_known_voice, sample_twiml_xml
+
     voice = request.GET.get("voice", "")
-    text = request.GET.get("text", "Hello.").replace("&", "and").replace("<", "").replace(">", "").replace('"', "'")
+    text = request.GET.get("text", "Hello.")
     call_sid = request.GET.get("call_sid", "") or request.POST.get("CallSid", "")
+    # Validate before the Telnyx side effect — this endpoint is public and unsigned, so
+    # an unknown voice must not still buy an authenticated call to the carrier's API.
+    if not is_known_voice(voice):
+        logger.warning("sample_twiml: unknown voice id %r", voice[:80])
+        return HttpResponse(SAFE_HANGUP, content_type="text/xml")
     if call_sid:
         _start_sample_recording(call_sid)
-    xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        f'<Response><Say voice="{voice}">{text}</Say><Pause length="1"/><Hangup/></Response>'
-    )
-    return HttpResponse(xml, content_type="text/xml")
+    return HttpResponse(sample_twiml_xml(voice, text), content_type="text/xml")
 
 
 def _infer_disposition(analysis: dict) -> str:
@@ -589,6 +597,14 @@ def settings_booking_url() -> str:
 # ───────────────────────── custom-function endpoints (called mid-call) ─────────────────────────
 
 @api_view(["POST"])
+# Retell sends `Authorization: Bearer <RETELL_FUNCTION_TOKEN>`. The project-wide
+# JWTAuthentication (config/settings.py) claims the Bearer scheme and raises 401 in
+# DRF's initial() — before this view body — so verify_function_token below is never
+# reached unless authentication is disabled here. AllowAny does NOT help: permissions
+# are checked after authentication. Must sit BELOW @api_view: decorators apply
+# bottom-up and @api_view reads .authentication_classes at decoration time.
+@authentication_classes([])
+@permission_classes([AllowAny])
 def fn_check_availability(request):
     """
     `check_availability_cal(phone, date, time)` — verify the requested slot; if it's taken
@@ -653,6 +669,8 @@ def fn_check_availability(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # see fn_check_availability
+@permission_classes([AllowAny])
 def fn_book_appointment(request):
     """
     `book_appointment_cal(name, email, phone, summary, date, time)` — resolve/create the
@@ -709,12 +727,19 @@ def fn_book_appointment(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # see fn_check_availability
+@permission_classes([AllowAny])
 def fn_log_callback(request):
     """Retell `log_callback` function → store a requested callback time/reason."""
     if not verify_function_token(request):
         return Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
     args = _function_args(request)
-    lead = Lead.objects.filter(id=args.get("lead_id")).first()
+    # lead_id can come straight from the LLM's function args, so it is not guaranteed
+    # numeric — a raw ORM id= lookup raises ValueError on e.g. "abc" (a 500 mid-call).
+    try:
+        lead = Lead.objects.filter(id=int(args.get("lead_id"))).first()
+    except (TypeError, ValueError):
+        lead = None
     if not lead:
         return Response({"response": "Noted."}, status=status.HTTP_200_OK)
     lead.callback_datetime = args.get("callback_datetime") or None
@@ -726,6 +751,8 @@ def fn_log_callback(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # see fn_check_availability
+@permission_classes([AllowAny])
 def fn_mark_dnc(request):
     """Retell `mark_dnc` function → suppress the lead (spec §6, §15)."""
     if not verify_function_token(request):
@@ -739,6 +766,8 @@ def fn_mark_dnc(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # see fn_check_availability
+@permission_classes([AllowAny])
 def fn_appointment_booking(request):
     """
     `appointment_booking(phone)` — the agent's confirmation step right after book_appointment_cal.
@@ -766,6 +795,8 @@ def fn_appointment_booking(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # see fn_check_availability
+@permission_classes([AllowAny])
 def fn_send_notification(request):
     """
     `send_notification(phone, chat/summary)` — called after the call to log the full chat /
@@ -816,7 +847,12 @@ def _resolve_lead(args: dict, *, create: bool = False):
     and only a phone is known, create a new lead from whatever the agent collected.
     """
     if args.get("lead_id"):
-        lead = Lead.objects.filter(id=args["lead_id"]).first()
+        # lead_id can come straight from the LLM's function args, so it is not
+        # guaranteed numeric — a raw ORM id= lookup raises ValueError on e.g. "abc".
+        try:
+            lead = Lead.objects.filter(id=int(args["lead_id"])).first()
+        except (TypeError, ValueError):
+            lead = None
         if lead:
             return lead
 
@@ -1332,19 +1368,45 @@ def manage_cancel(request, token):
     return Response({"ok": True, "status": "cancelled"}, status=status.HTTP_200_OK)
 
 
+def _int_param(request, name, default, *, minimum, maximum):
+    """Parse a bounded integer query param, degrading to `default` on garbage — the same
+    contract every other query-param filter here uses (see _parse_range_param below).
+
+    The clamp is load-bearing, not hygiene: an unclamped ?days=10000000000 raises
+    OverflowError when the timedelta is BUILT, which is upstream of get_slots' own
+    MAX_BOOKING_WINDOW_DAYS cap, so try/except around int() alone would not catch it.
+    """
+    try:
+        value = int(request.query_params.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(value, maximum))
+
+
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def availability(request):
     """GET /api/availability — native free slots (for the Appointments booking UI)."""
     tenant = require_tenant(request)
-    lead = Lead.objects.filter(id=request.query_params.get("lead_id"), tenant=tenant).first()
+    # Keep the tenant clause: lead.timezone flows into the response, so an unscoped
+    # lookup would leak another tenant's data. int() first — a raw ORM id="abc" raises.
+    lead = None
+    raw_lead_id = request.query_params.get("lead_id")
+    if raw_lead_id:
+        try:
+            lead = Lead.objects.filter(id=int(raw_lead_id), tenant=tenant).first()
+        except (TypeError, ValueError):
+            lead = None
     tz = (lead.timezone if lead else "") or "America/New_York"
     event_type = request.query_params.get("event_type") or _event_type_for_lead(lead)
     now = timezone.now()
-    days = int(request.query_params.get("days", 7))
+    # 365 (not the 90-day booking window) is purely an overflow guard — get_slots applies
+    # the per-tenant MAX_BOOKING_WINDOW_DAYS policy itself; hardcoding 90 here would
+    # silently under-serve a tenant configured with a longer window.
+    days = _int_param(request, "days", 7, minimum=1, maximum=365)
     slots = scheduling.get_slots(
         event_type, tz, now, now + timedelta(days=days),
-        limit=int(request.query_params.get("limit", 12)), tenant=tenant,
+        limit=_int_param(request, "limit", 12, minimum=1, maximum=100), tenant=tenant,
     )
     return Response({"timezone": tz, "event_type": event_type, "slots": [s.isoformat() for s in slots]})
 

@@ -10,6 +10,7 @@ Twilio voice handles STT + TTS; this server only does text ↔ LLM ↔ booking t
 import asyncio
 import logging
 import os
+from xml.sax.saxutils import quoteattr
 
 import django
 
@@ -20,6 +21,7 @@ from django.conf import settings  # noqa: E402
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.responses import Response  # noqa: E402
 
+from tenants.voices import TELNYX_VALID_IDS, VALID_IDS  # noqa: E402
 from voice import agent, state, tenancy  # noqa: E402
 
 logger = logging.getLogger("voice.relay")
@@ -63,6 +65,12 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
     """
     from crm.models import Lead
 
+    # `provider` arrives raw off /voice/twiml's query string — an unauthenticated endpoint
+    # the carrier fetches for EVERY call — and is interpolated into an XML attribute below,
+    # before the branch that reads it. Allowlist here so every caller of _twiml is covered.
+    if provider not in ("twilio", "telnyx"):
+        provider = settings.VOICE.get("PROVIDER", "twilio")
+
     # Direction: an explicit lead_id means WE dialed (outbound); a lead resolved from the
     # caller's number (or none) means they called us. Drives which conversation flow the
     # agent follows — never "how can I help you?" on a call we placed.
@@ -90,11 +98,15 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
                 if tenant is None:
                     tenant = getattr(lead, "tenant", None)
 
-    greeting = tenancy.greeting(tenant, lead).replace('"', "'")
-    params = f'<Parameter name="provider" value="{provider}"/>'
+    # quoteattr() supplies its own quotes — `value={...}`, never `value="{...}"`. The
+    # greeting interpolates a lead's first_name (Sheets/inbound imports) and the tenant's
+    # free-text welcome_greeting, so an unescaped `&` in a name like "Tom & Jerry" was
+    # enough to emit malformed XML and kill that lead's call.
+    greeting = tenancy.greeting(tenant, lead)
+    params = f'<Parameter name="provider" value={quoteattr(provider)}/>'
     params += f'<Parameter name="direction" value="{direction}"/>'
     if lead_id:
-        params += f'<Parameter name="lead_id" value="{lead_id}"/>'
+        params += f'<Parameter name="lead_id" value={quoteattr(str(lead_id))}/>'
     if tenant is not None:
         params += f'<Parameter name="tenant_id" value="{tenant.id}"/>'
 
@@ -104,8 +116,14 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
         # Telnyx TeXML: Telnyx voice ids (e.g. Telnyx.NaturalHD.astra) + an STT provider +
         # language. It does not use Twilio's interruptSensitivity attribute.
         tcfg = settings.TELNYX
+        # Render-time allowlist: the DRF write path validates voice ids, but Django admin
+        # and env vars both bypass that. A live call must not die over a bad config value,
+        # so fall back and log rather than reject.
         voice = tenancy.telnyx_voice(tenant)
-        voice_attr = f' voice="{voice}"' if voice else ""
+        if voice and voice not in TELNYX_VALID_IDS:
+            logger.warning("telnyx voice %r not in catalog — using default", voice[:80])
+            voice = tcfg.get("TTS_VOICE", "")
+        voice_attr = f" voice={quoteattr(voice)}" if voice else ""
         relay_attrs = (
             f'{voice_attr}'
             f' language="{tcfg.get("LANGUAGE", "en")}"'
@@ -124,7 +142,10 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
     else:
         # Twilio TwiML: Twilio/Google voice ids + barge-in sensitivity tuning.
         voice = tenancy.tts_voice(tenant)
-        voice_attr = f' voice="{voice}"' if voice else ""
+        if voice and voice not in VALID_IDS:
+            logger.warning("twilio voice %r not in catalog — using default", voice[:80])
+            voice = cfg.get("TTS_VOICE", "")
+        voice_attr = f" voice={quoteattr(voice)}" if voice else ""
         relay_attrs = (
             f'{voice_attr}'
             f' interruptible="{cfg.get("INTERRUPTIBLE", "any")}"'
@@ -140,7 +161,7 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
     xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         f'<Response><Connect action="{action_url}">'
-        f'<ConversationRelay url="{_wss_url()}" welcomeGreeting="{greeting}"{relay_attrs}>'
+        f'<ConversationRelay url="{_wss_url()}" welcomeGreeting={quoteattr(greeting)}{relay_attrs}>'
         f"{language_el}{params}"
         "</ConversationRelay>"
         "</Connect></Response>"
@@ -274,9 +295,10 @@ async def sample_twiml(request: Request):
     voice, then hang up. Lives on the relay (not the Django API) because in a typical
     single-tunnel dev setup only VOICE_PUBLIC_BASE is exposed — see api.views.sample_twiml
     for the Django-side twin, used if PUBLIC_BASE_URL is separately tunneled."""
+    from voice.twiml_safe import SAFE_HANGUP, is_known_voice, sample_twiml_xml
+
     voice = request.query_params.get("voice", "")
-    text = (request.query_params.get("text", "Hello.")
-            .replace("&", "and").replace("<", "").replace(">", "").replace('"', "'"))
+    text = request.query_params.get("text", "Hello.")
     call_sid = request.query_params.get("call_sid", "")
     if not call_sid:
         try:
@@ -284,13 +306,12 @@ async def sample_twiml(request: Request):
             call_sid = form.get("CallSid", "") or ""
         except Exception:
             pass
+    # Validate before the Telnyx side effect — see the Django twin in api.views.
+    if not is_known_voice(voice):
+        return Response(content=SAFE_HANGUP, media_type="text/xml")
     if call_sid:
         await asyncio.to_thread(_start_sample_recording, call_sid)
-    xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        f'<Response><Say voice="{voice}">{text}</Say><Pause length="1"/><Hangup/></Response>'
-    )
-    return Response(content=xml, media_type="text/xml")
+    return Response(content=sample_twiml_xml(voice, text), media_type="text/xml")
 
 
 @app.websocket("/voice/relay")

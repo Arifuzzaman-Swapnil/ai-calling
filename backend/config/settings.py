@@ -180,8 +180,12 @@ REST_FRAMEWORK = {
         "rest_framework.parsers.FormParser",
     ],
     # JWT populates request.user when a token is present. Sensitive dashboard views
-    # set permission_classes=[IsAuthenticated] explicitly and scope by tenant; public/
-    # token-gated views (webhook, functions, intake, manage) stay AllowAny.
+    # set permission_classes=[IsAuthenticated] explicitly and scope by tenant.
+    # AllowAny governs PERMISSIONS ONLY — authentication still runs first, so a view
+    # gated by its own bearer token (/api/functions/*) must ALSO set
+    # authentication_classes=[] or JWTAuthentication claims the Bearer scheme and 401s
+    # the non-JWT token before the view runs. Assuming AllowAny was enough is what let
+    # every /api/functions/* call 401 unnoticed.
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ],

@@ -63,13 +63,27 @@ def sheets(request):
                           "(needs \"type\": \"service_account\" and a client_email)."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        # Validated before create() so a bad value persists nothing. Rejected rather than
+        # defaulted: this is stored config the sync later acts on, so silently storing 1
+        # when someone typed "abc" means every import misreads their sheet with no signal.
+        raw_header = data.get("header_row", 1)
+        try:
+            header_row = int(raw_header if raw_header not in ("", None) else 1)
+        except (TypeError, ValueError):
+            return Response({"error": "header_row must be a whole number (1 = first row)."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if not 1 <= header_row <= 1000:
+            # 0/negative is not just invalid, it corrupts: sheets_sync reads values[hr-1],
+            # so header_row=0 silently makes the sheet's LAST row the header.
+            return Response({"error": "header_row must be between 1 and 1000."},
+                            status=status.HTTP_400_BAD_REQUEST)
         source = SheetSource.objects.create(
             tenant=tenant,
             name=(data.get("name") or "").strip() or f"Sheet {spreadsheet_id[:8]}…",
             spreadsheet_id=spreadsheet_id,
             worksheet=(data.get("worksheet") or "Sheet1").strip() or "Sheet1",
             service_account_json=raw_creds,
-            header_row=int(data.get("header_row") or 1),
+            header_row=header_row,
             auto_call=bool(data.get("auto_call", True)),
             voice_consent=bool(data.get("voice_consent", True)),
             enabled=True,
