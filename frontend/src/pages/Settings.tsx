@@ -516,17 +516,6 @@ function AgentCard() {
           </select>
         </div>
       </Labeled>
-      <Labeled label="Voice Engine (Latency)" hint="Select 'Realtime API' for ultra-low latency Speech-to-Speech, or 'ConversationRelay' for standard text.">
-        <select className="select" value={form.voice_mode || "text"} onChange={(e) => upd({ voice_mode: e.target.value as "text" | "realtime" })}>
-          <option value="text">Text (ConversationRelay)</option>
-          <option value="realtime">Speech-to-Speech (Realtime API)</option>
-        </select>
-      </Labeled>
-      {form.voice_mode === "realtime" && (
-        <Labeled label="AI Patience (Silence Detection)" hint="How many milliseconds of silence before the AI assumes you are done talking (Default: 500ms).">
-          <input className="input" type="number" min="200" max="2000" step="100" value={form.vad_silence_ms || 500} onChange={(e) => upd({ vad_silence_ms: parseInt(e.target.value) || 500 })} />
-        </Labeled>
-      )}
       <Labeled label="Welcome greeting" hint="Spoken first. Use {name} to insert the caller's name.">
         <input className="input" value={form.welcome_greeting} onChange={(e) => upd({ welcome_greeting: e.target.value })} />
       </Labeled>

@@ -4,6 +4,19 @@ Developer-facing summary of what changed in each update. Newest first.
 
 ---
 
+## 2026-07-14 — Remove the Speech-to-Speech (Realtime) option from Settings
+
+The realtime speech-to-speech path was already disabled server-side (the `VOICE.ALLOW_REALTIME`
+guard forces every call onto the text ConversationRelay), but the **Settings page still offered a
+"Voice Engine" dropdown with a "Speech-to-Speech (Realtime API)" option** — so it looked selectable
+even though it does nothing. Removed it (and the realtime-only "AI Patience / VAD silence" control
+that only appeared for that mode). Voice mode is now always text; no user-facing way to pick realtime.
+
+Files: `frontend/src/pages/Settings.tsx`. No backend/API change (the guard already enforces text).
+Reload the dashboard (or rebuild the frontend) to see it gone.
+
+---
+
 ## 2026-07-13 — Committed N=5 eval baseline + returning-caller judge-context fix
 
 Captured a full **N=5 baseline** of the current bundled prompt (gpt-4o-mini) as the regression
