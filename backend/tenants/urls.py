@@ -1,7 +1,7 @@
 from django.urls import path
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from tenants import admin_views, auth_views, config_views, kb_views, sheets_views, test_views
+from tenants import admin_views, auth_views, config_views, kb_views, sandbox_views, sheets_views
 
 urlpatterns = [
     path("auth/signup", auth_views.signup, name="signup"),
@@ -27,10 +27,11 @@ urlpatterns = [
     path("settings/knowledge/rebuild", kb_views.knowledge_rebuild, name="kb-rebuild"),
     path("settings/knowledge/<int:pk>", kb_views.knowledge_delete, name="kb-delete"),
 
-    # In-browser "Test your agent" (Part P3-4)
-    path("agent/test/start", test_views.test_start, name="test-start"),
-    path("agent/test/turn", test_views.test_turn, name="test-turn"),
-    path("agent/test/end", test_views.test_end, name="test-end"),
+    # In-browser "Test your agent" (Part P3-4) — sandbox_views, NOT tests (renamed from
+    # test_views.py, which collided with Django's test*.py test-discovery glob).
+    path("agent/test/start", sandbox_views.test_start, name="test-start"),
+    path("agent/test/turn", sandbox_views.test_turn, name="test-turn"),
+    path("agent/test/end", sandbox_views.test_end, name="test-end"),
 
     # Platform admin (Part P4-5) — staff only
     path("admin/tenants", admin_views.tenants_list, name="admin-tenants"),
