@@ -94,8 +94,13 @@ def now_stamp() -> str:
 def persist_run(meta, reports, overall):
     """Persist an eval run to the DB (EvalRun + EvalResult) so a prompt version's quality history is
     queryable and comparable over time. Called from the command AFTER the harness's rolled-back
-    transaction, so the eval fixtures roll back but the SCORES are kept. Returns the EvalRun."""
-    from crm.models import EvalResult, EvalRun
+    transaction, so the eval fixtures roll back but the SCORES are kept. Returns the EvalRun, or
+    None when the EvalRun/EvalResult models aren't present (they were removed on the merged tree with
+    the fbnayem migrations — the JSON scorecard is still written; port the models to restore history)."""
+    try:
+        from crm.models import EvalResult, EvalRun
+    except ImportError:
+        return None
 
     counts = {"pass": 0, "warn": 0, "fail": 0, "partial": 0}
     for r in reports:

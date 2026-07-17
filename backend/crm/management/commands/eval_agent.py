@@ -104,7 +104,12 @@ class Command(BaseCommand):
 
         if not opts["no_persist"]:
             run = report.persist_run(meta, reports, overall)
-            self.stdout.write(self.style.SUCCESS(f"Persisted EvalRun #{run.id} ({overall})"))
+            if run is not None:
+                self.stdout.write(self.style.SUCCESS(f"Persisted EvalRun #{run.id} ({overall})"))
+            else:
+                self.stdout.write(self.style.WARNING(
+                    "EvalRun/EvalResult models not present on this branch — scores are in the JSON "
+                    "artifact only (port the models to restore queryable history)."))
 
         if opts["baseline"]:
             self._diff(path, opts["baseline"])
@@ -113,19 +118,26 @@ class Command(BaseCommand):
             raise CommandError("eval FAILED (one or more scenarios failed a hard gate or judge floor).")
 
     def _resolve_prompt(self, opts):
-        from crm.models import AgentPrompt
+        # No pin requested → the bundled/tenant prompt from _base_prompt is authoritative. Import
+        # AgentPrompt only when a pin is asked for (it was removed on the merged tree with A/B — a
+        # --prompt-id/--prompt-name pin needs AgentPrompt ported back first).
+        if not opts["prompt_id"] and not opts["prompt_name"]:
+            return None
+        try:
+            from crm.models import AgentPrompt
+        except ImportError:
+            raise CommandError("--prompt-id/--prompt-name needs the AgentPrompt model, which isn't "
+                               "present on this branch yet; run without a pin to eval the bundled prompt.")
         if opts["prompt_id"]:
             obj = AgentPrompt.objects.filter(id=opts["prompt_id"]).first()
             if not obj:
                 raise CommandError(f"AgentPrompt id={opts['prompt_id']} not found")
             return obj
-        if opts["prompt_name"]:
-            obj = (AgentPrompt.objects.filter(name=opts["prompt_name"])
-                   .order_by("-version").first())
-            if not obj:
-                raise CommandError(f"AgentPrompt name={opts['prompt_name']!r} not found")
-            return obj
-        return None
+        obj = (AgentPrompt.objects.filter(name=opts["prompt_name"])
+               .order_by("-version").first())
+        if not obj:
+            raise CommandError(f"AgentPrompt name={opts['prompt_name']!r} not found")
+        return obj
 
     def _diff(self, current_path, baseline_path):
         import json

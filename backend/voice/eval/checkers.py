@@ -48,7 +48,8 @@ class RunContext:
 # so we trap them explicitly and count them as a FAILURE, never a pass.
 _SENTINELS = (
     "sorry, i didn't catch that",
-    "let me have someone from the team follow up with you. thanks for your time!",
+    # tool-hop-exhaustion fallback — matches both prompt variants ("from the team" / "from Jahid's team")
+    "follow up with you. thanks for your time!",
 )
 
 _REACTION = (r"(?:great|amazing|perfect|wonderful|awesome|excellent|fantastic|terrific|"

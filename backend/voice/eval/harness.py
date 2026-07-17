@@ -119,19 +119,24 @@ def _pinned_model_and_seed(agent_model: str):
 
 @contextmanager
 def _pinned_prompt(prompt_obj):
-    """Make _base_prompt resolve to the pinned AgentPrompt (or the bundled file when None)."""
-    orig_active = tenancy.active_prompt
-    tenancy.active_prompt = lambda tenant: prompt_obj
+    """Pin the prompt deterministically. On the merged (swapnil) tree AgentPrompt/active_prompt were
+    removed, so the bundled/tenant prompt from _base_prompt is authoritative — we just clear the cached
+    default so edits to the bundled file are picked up. prompt_obj (A/B pin) only takes effect once
+    AgentPrompt is ported back and tenancy.active_prompt exists."""
+    orig_active = getattr(tenancy, "active_prompt", None)
+    if prompt_obj is not None and orig_active is not None:
+        tenancy.active_prompt = lambda tenant: prompt_obj
     agent._default_prompt.cache_clear()
     try:
         yield
     finally:
-        tenancy.active_prompt = orig_active
+        if orig_active is not None:
+            tenancy.active_prompt = orig_active
         agent._default_prompt.cache_clear()
 
 
 def _fingerprint(tenant, prompt_obj):
-    base = agent._base_prompt(tenant, prompt_obj)
+    base = agent._base_prompt(tenant)
     sha = hashlib.sha256(base.encode("utf-8")).hexdigest()[:12]
     if prompt_obj is not None:
         source = f"AgentPrompt#{prompt_obj.id} {prompt_obj.name} v{prompt_obj.version}"
