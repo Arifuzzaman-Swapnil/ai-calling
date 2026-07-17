@@ -782,7 +782,11 @@ def fn_appointment_booking(request):
         return Response({"response": "Noted."}, status=status.HTTP_200_OK)
 
     appt = lead.appointments.order_by("-created_at").first()
-    if appt:
+    # Replay guard (Phase 1G idempotency): Retell retries a timed-out function call and
+    # an LLM can invoke its confirmation step twice — each replay used to re-fire the
+    # confirmation SMS + email. Dispatch only when no confirmation is on record for this
+    # appointment; a replay then returns the original result with no second send.
+    if appt and not _confirmation_already_sent(appt):
         from crm.tasks import notify_booking
 
         notify_booking(appt, kind="confirmation")
@@ -844,7 +848,11 @@ def _split_name(full: str) -> tuple[str, str]:
 def _resolve_lead(args: dict, *, create: bool = False):
     """
     Find the lead by lead_id, else by phone (the agent's primary key). When create=True
-    and only a phone is known, create a new lead from whatever the agent collected.
+    and only a phone is known, create a new lead from whatever the agent collected —
+    but only under a deterministically resolved tenant (_tenant_for_call). A mid-call
+    create that cannot name its tenant returns None (the callers' existing controlled
+    recovery path) instead of writing a tenant=NULL orphan that no tenant-scoped view,
+    consent gate, or workflow would ever see again (Phase 1G fail-closed).
     """
     if args.get("lead_id"):
         # lead_id can come straight from the LLM's function args, so it is not
@@ -864,8 +872,18 @@ def _resolve_lead(args: dict, *, create: bool = False):
     if lead or not create:
         return lead
 
+    tenant = _tenant_for_call(args)
+    if tenant is None:
+        logger.warning(
+            "Refusing mid-call lead creation (phone ending %s): no deterministic tenant "
+            "— no tenant_id in call metadata and no TenantPhoneNumber match for the "
+            "call's numbers", e164[-4:],
+        )
+        return None
+
     first, last = _split_name(args.get("name", ""))
     return Lead.objects.create(
+        tenant=tenant,
         phone=e164,
         first_name=first,
         last_name=last,
@@ -874,6 +892,56 @@ def _resolve_lead(args: dict, *, create: bool = False):
         lead_source="manual",
         timezone=infer_timezone(e164) or "",
         voice_consent=True,  # they are live on a call
+    )
+
+
+def _tenant_for_call(args: dict):
+    """Deterministic tenant for a mid-call function request (Phase 1G, fail-closed).
+
+    Sources, in order:
+      1. ``tenant_id`` stamped into the call's metadata/dynamic variables by our own
+         dialer (crm.services.retell.trigger_outbound_call) — surfaced by _function_args;
+      2. the tenant owning the call's agent-side phone number via TenantPhoneNumber
+         (``to_number`` on inbound, ``from_number`` on outbound — only OUR numbers live
+         in that table and ``e164`` is unique, so a match is unambiguous).
+    Returns None when neither resolves; callers must refuse to create rather than guess.
+    """
+    from tenants.models import Tenant, TenantPhoneNumber
+
+    raw_id = args.get("tenant_id")
+    if raw_id:
+        # LLM-adjacent input — not guaranteed numeric (same guard as lead_id above).
+        try:
+            tenant = Tenant.objects.filter(id=int(raw_id)).first()
+        except (TypeError, ValueError):
+            tenant = None
+        if tenant is not None:
+            return tenant
+    for key in ("to_number", "from_number"):
+        number = args.get(key) or ""
+        if not number:
+            continue
+        # Carrier numbers are already E.164; also try the normalized form for tolerance.
+        candidates = {number}
+        e164 = normalize_phone(number)
+        if e164:
+            candidates.add(e164)
+        rec = (TenantPhoneNumber.objects.filter(e164__in=candidates)
+               .select_related("tenant").first())
+        if rec is not None:
+            return rec.tenant
+    return None
+
+
+def _confirmation_already_sent(appt) -> bool:
+    """Replay guard for fn_appointment_booking (Phase 1G idempotency). A non-failed
+    confirmation Message for this appointment is the durable record that dispatch already
+    happened — the same Part P1.12 signal send_sms_task's own dedup keys on. Failed-only
+    sends do NOT count, preserving retry-after-failure exactly like send_sms_task."""
+    return (
+        Message.objects.filter(appointment=appt, kind=Message.Kind.CONFIRMATION)
+        .exclude(status="failed")
+        .exists()
     )
 
 
@@ -964,9 +1032,18 @@ def _function_args(request) -> dict:
     meta = call.get("metadata", {}) or {}
     if not args.get("lead_id"):
         args["lead_id"] = dyn.get("lead_id") or meta.get("lead_id")
+    if not args.get("tenant_id"):
+        # Stamped by our own dialer (trigger_outbound_call metadata) — the authoritative
+        # tenant for fail-closed mid-call lead creation (_tenant_for_call).
+        args["tenant_id"] = dyn.get("tenant_id") or meta.get("tenant_id")
     for key in ("phone", "name", "email", "summary"):
         if not args.get(key) and dyn.get(key):
             args[key] = dyn[key]
+    # The call's own numbers (Retell includes both on phone calls) — consumed only by
+    # _tenant_for_call to resolve the tenant from our TenantPhoneNumber mapping.
+    for key in ("to_number", "from_number"):
+        if not args.get(key) and call.get(key):
+            args[key] = call[key]
     return args
 
 
