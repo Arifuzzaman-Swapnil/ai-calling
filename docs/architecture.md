@@ -1,5 +1,11 @@
 # Architecture Overview
 
+> **Superseded (2026-07-18):** the maintained architecture description is
+> [`ARCHITECTURE_CURRENT.md`](ARCHITECTURE_CURRENT.md) (per-subsystem status tags).
+> This page stays as a short orientation. Two stale "OpenAI Realtime API" references
+> were corrected below: every routed voice path is text-mode (the carrier owns the
+> audio); the direct Realtime bridge (`voice/realtime.py`) is parked and unrouted.
+
 This project is a multi-tenant AI-calling platform using Django (CRM, admin, webhooks) and FastAPI (high-performance async voice relay). 
 
 ## Core Services
@@ -11,7 +17,7 @@ This project is a multi-tenant AI-calling platform using Django (CRM, admin, web
     -   Provides webhook endpoints for voice providers (Twilio, Telnyx, Retell) to process post-call events.
 
 2.  **FastAPI (Voice Relay):**
-    -   Acts as the WebSocket intermediary between the telephony provider (Twilio `<ConversationRelay>`, Telnyx) and OpenAI's Realtime API.
+    -   Acts as the WebSocket intermediary between the telephony provider (Twilio `<ConversationRelay>`, Telnyx ConversationRelay) and the OpenAI chat-completions agent loop (text in, text out — the carrier owns the audio).
     -   Shares the Django database and ORM by invoking `django.setup()` on startup.
     -   Translates raw audio streams into system prompts and dynamically executes tool calls using Django services.
 
@@ -43,6 +49,6 @@ graph TD
     
     G[Twilio / Telnyx] <-->|WebSocket| H(FastAPI Voice Relay)
     H --> C
-    H <-->|WebSocket| I[OpenAI Realtime API]
+    H -->|HTTPS| I[OpenAI Chat Completions API]
     G -->|Webhooks| B
 ```

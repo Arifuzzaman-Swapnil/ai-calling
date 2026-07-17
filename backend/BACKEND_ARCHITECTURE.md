@@ -1,5 +1,10 @@
 # Backend Architecture — Deep Dive
 
+> **Historical deep-dive.** Written in the two-voice-path era (Retell + Twilio); the
+> system now has three provider paths (Twilio, Telnyx, Retell) and additional
+> subsystems. The maintained description with per-subsystem status tags is
+> `../docs/ARCHITECTURE_CURRENT.md`.
+
 **Project:** Jahid Khan — AI Calling System (backend)
 **Stack:** Django 5 + DRF · FastAPI (voice relay) · Celery (optional) · SQLite/Postgres
 **Telephony/AI:** Retell AI **or** self-hosted Twilio ConversationRelay + OpenAI · Twilio SMS · native calendar

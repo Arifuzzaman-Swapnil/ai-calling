@@ -1,5 +1,15 @@
 # AI Calling System — Full Project Progress Report
 
+> **Historical snapshot (generated 2026-07-17, branch `swapnil/v1.2`, pre-integration).**
+> Kept verbatim as the audit record, with four inline post-merge corrections (2026-07-18).
+> The fork has since been reconciled in (`f9e95bd`) and the authoritative branch is
+> `integrate/phase1b-merge` (`docs/adr/ADR-001-authoritative-branch.md`). In particular:
+> Realtime speech-to-speech code *does* now exist in this repository (parked, unrouted:
+> `voice/realtime.py`), and the fork's `CallAnalysis`/`tasks_analysis.py` design existed in
+> the fork and is parked in-tree (`docs/repository/CALL_ANALYSIS_RECONCILIATION.md`).
+> Counts (tests/routes/LOC/pages) are as of the report date — see the latest CI run for
+> current numbers. Current subsystem status: `docs/ARCHITECTURE_CURRENT.md`.
+
 **Repository:** `ai-calling` · **Branch:** `swapnil/v1.2` · **Report generated:** 2026-07-17
 **Scope:** Complete in-depth audit of backend and frontend — every module, every function, every API endpoint.
 
@@ -4292,12 +4302,12 @@ The proof-of-completion deliverable for P0.1. Statuses defined at `:9-10`: **don
 
 **Audit corrections** (`:12-18`) — established before work started, and unusually candid:
 - The doc's claim "July 13 work exists only locally" was false: it was pushed as `a8131c5` on `origin/swapnil/v-1.1`; the *real* gap was `main` frozen at the first commit.
-- P0.2's alleged broken field names / missing `CallAnalysis` / scheduling tenant leaks **did not reproduce** — `CallAnalysis` never existed and was built fresh in Phase 5.
-- "Dual voice engines (ConversationRelay + OpenAI Realtime)" — **no Realtime code exists in this repo**; P1.6/P1.7 are N/A.
+- P0.2's alleged broken field names / missing `CallAnalysis` / scheduling tenant leaks **did not reproduce** — `CallAnalysis` never existed *in the pre-merge repo* and was built fresh in Phase 5. *(Post-merge: the fork's design is parked in-tree — see banner.)*
+- "Dual voice engines (ConversationRelay + OpenAI Realtime)" — **no Realtime code existed in the pre-merge repo**; P1.6/P1.7 were N/A. *(Post-merge: the parked `voice/realtime.py` exists — see banner.)*
 
 **P0 — all 5 done** (`:22-28`): repo sync/proof (PR #1), runtime defects (nothing to restore), tenant auth + tool security (`0418757`), live-call state/stale-sweep (`0418757`), job-queue enforcement (`0418757`).
 
-**P1 — 10 done, 2 N/A** (`:32-45`): P1.1 datetime resolver · P1.2 persistent preferences · P1.3 hold→read-back→finalize · P1.4 per-tenant policy + safe reschedule · P1.5 ambiguous-date + repair · **P1.6/P1.7 N/A** (Realtime lives in a separate repo; text-mode barge-in *is* covered) · P1.8 structured idempotent tools · P1.9 operational tools · **P1.10 done but S3 = live-verification** · P1.11 archive/restore/purge · P1.12 disposition routing.
+**P1 — 10 done, 2 N/A** (`:32-45`): P1.1 datetime resolver · P1.2 persistent preferences · P1.3 hold→read-back→finalize · P1.4 per-tenant policy + safe reschedule · P1.5 ambiguous-date + repair · **P1.6/P1.7 N/A** (Realtime lived in the fork repo — since merged and parked in-tree; text-mode barge-in *is* covered) · P1.8 structured idempotent tools · P1.9 operational tools · **P1.10 done but S3 = live-verification** · P1.11 archive/restore/purge · P1.12 disposition routing.
 
 **P2 — 5 done, 3 partial** (`:49-58`):
 | Item | Status | Why |
@@ -4328,7 +4338,7 @@ The proof-of-completion deliverable for P0.1. Statuses defined at `:9-10`: **don
 - **S3 recording storage** — env-gated config exists, unproven against a real bucket (needs `pip install django-storages[s3]` + `RECORDINGS_S3_BUCKET`).
 - **Web-search provider** for `lookup_current_info` — seam built and tested; provider not chosen.
 - **P2.7 second half** — feature flags, canary tenants, deploy/rollback runbooks.
-- **Realtime speech-to-speech** (P1.6/P1.7) — belongs to a separate repository.
+- **Realtime speech-to-speech** (P1.6/P1.7) — the fork's implementation is now parked in-tree (`voice/realtime.py`, unrouted; adoption is Phase 3).
 
 **Stubbed in code — `backend/crm/services/web_search.py`**
 `_search_impl()` `:35-43` raises `NotImplementedError("WEB_SEARCH_API_KEY is set but no search provider is wired up yet…")`, marked `# pragma: no cover - no provider wired yet`. The design is deliberate and self-documenting: `search()` `:22` returns `None` when unconfigured so the tool answers honestly rather than fabricating; `is_configured()` `:18` exists specifically so *"that follow-up [can] never be silently skipped once a key IS set"* `:39`. `MANUAL_TEST_GUIDE.md:391` confirms the honest-refusal is the **expected** QA outcome today.

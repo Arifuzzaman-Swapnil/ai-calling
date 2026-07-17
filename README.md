@@ -1,58 +1,21 @@
 # ai-calling
 
+**AI Calling System — multi-tenant AI voice-calling CRM for real estate.** An AI voice
+agent phones leads, qualifies them, answers questions from a per-tenant knowledge base,
+books consultations on a native calendar (with Google Calendar busy-time awareness), and
+follows up by SMS/email — all behind a TCPA compliance gate enforced in code.
 
-# AI Calling System — Project Progress Report
-
-**Project:** AI Calling System — Real-estate lead calling, qualification, booking & CRM
-**Original client:** Jahid Khan / Coldwell Banker American Homes (NY area)
-**Product direction:** evolved into **"Part P"** — a multi-tenant SaaS platform any business can sign up for
-**Report date:** 2026-07-08
-**Prepared from:** a full read of the codebase, change logs, and architecture docs
-**Spec source:** `jahid_khan_ai_calling_system_dev_requirements.docx`
-
----
-
-## 1. Executive Summary
-
-The AI Calling System is a production-grade platform in which an **AI voice agent phones real-estate
-leads, qualifies them, books consultations on a native calendar, and follows up by SMS/email** — all
-behind a hard **TCPA compliance gate** enforced in code.
-
-The project has progressed through three major build phases:
-
-1. **MVP / single-client** (mid-June 2026) — the full lead → call → book → follow-up pipeline for one realtor.
-2. **Multi-tenant SaaS conversion** (2026-06-24) — accounts, per-tenant config, billing limits, encrypted secrets, audit logging, self-service KB, in-browser agent tester, platform-admin console.
-3. **Multi-provider voice + pre-call intelligence** (2026-06-28) — a second telephony provider (Telnyx), an AI-generated per-lead call script, manual messaging, and relay/agent hardening.
-
-**Current status:** the system is **feature-complete for its core scope and internally verified**
-(19 backend tests passing, clean frontend build, relay protocol simulated). The remaining work is
-primarily **live-environment validation** (one real Telnyx call), **production hardening**, and a few
-**per-tenant configuration polish items** — not net-new core functionality.
-
-| Dimension | Status |
-|---|---|
-| Core calling pipeline (intake → call → book → follow-up) | ✅ Complete & tested |
-| Multi-tenant SaaS platform | ✅ Complete |
-| Voice providers | ✅ Twilio · ✅ Telnyx · ✅ Retell (3 paths) |
-| Compliance (TCPA) | ✅ Enforced in code |
-| Frontend dashboard | ✅ Complete (13 pages) |
-| Knowledge base / RAG | ✅ Complete |
-| Live end-to-end call in production env | 🟡 Pending (1 real Telnyx call to confirm) |
-| Production deployment hardening | 🟡 Partially done (guards in place; needs infra) |
-
----
-
-## 2. What the System Is
-
-It is the **system of record + integration brain** sitting between an AI voice agent and the real world.
-There are **three interchangeable "voice brains,"** and the rest of the system (CRM, scheduling, booking,
-scoring, messaging, dashboard, compliance) is shared by all of them:
+The defining design decision: **the carrier owns the audio, the backend owns only
+text.** Twilio/Telnyx do speech-to-text and text-to-speech at the edge; a FastAPI relay
+exchanges text frames with the carrier and runs an OpenAI tool-calling loop against
+shared Django services. Three interchangeable voice paths share one CRM/scheduling/
+compliance core:
 
 | Voice path | How the conversation runs | Selected via |
 |---|---|---|
-| **Self-hosted — Twilio + OpenAI** | Twilio handles phone + speech; our FastAPI relay runs an OpenAI tool-calling loop in-process | `VOICE_PROVIDER=twilio` |
-| **Self-hosted — Telnyx + OpenAI** | Same relay + brain; Telnyx TeXML dialing and speech | `VOICE_PROVIDER=telnyx` |
-| **Managed — Retell AI** | Conversation runs in Retell's cloud; our backend exposes REST function + webhook endpoints Retell calls | `VOICE_PROVIDER=retell` |
+| Self-hosted — Twilio + OpenAI | Twilio handles phone + speech; our FastAPI relay runs the OpenAI tool-calling loop in-process | `VOICE_PROVIDER=twilio` |
+| Self-hosted — Telnyx + OpenAI | Same relay + brain; Telnyx TeXML dialing and speech | `VOICE_PROVIDER=telnyx` |
+| Managed — Retell AI (legacy path, retained) | Conversation runs in Retell's cloud; our backend exposes REST function + webhook endpoints | `VOICE_PROVIDER=retell` |
 
 ```
 Website / manual / Google Sheet
@@ -72,25 +35,79 @@ POST /api/leads/intake ──► compliance gate (can_call) ──► trigger_ou
                                         React dashboard (:5173) + Django admin CRM
 ```
 
----
+## Repository layout
 
-## 3. Development Timeline & Phase Detail
+| Path | What it is |
+|---|---|
+| `backend/` | Django 5 + DRF (apps: `api`, `crm`, `tenants`) and the FastAPI voice relay (`voice/`); one shared database/ORM |
+| `frontend/` | React 18 + Vite + TypeScript tenant dashboard |
+| `docs/` | Maintained documentation (start below) plus historical reports |
+| `nginx/`, `docker-compose.yml` | Deployment artifacts — **parked**, not CI-exercised (see `docs/PARKED_MODULES.md`) |
 
-### Phase 1 — MVP / Single-client core (built ~2026-06-17)
+## Status — where the truth lives
 
-Delivered the entire operational pipeline as **real Django code** (replacing the spec's assumed
-no-code n8n + Cal.com + Google Sheets stack):
+- **Branch:** `integrate/phase1b-merge` is authoritative
+  ([docs/adr/ADR-001-authoritative-branch.md](docs/adr/ADR-001-authoritative-branch.md));
+  `main` is updated only after Phase 1 certification.
+- **Current repo state:** [docs/REPOSITORY_STATUS.md](docs/REPOSITORY_STATUS.md)
+- **What works / what's parked:** every subsystem is tagged WORKING / PARTIALLY
+  IMPLEMENTED / PARKED / PLANNED / DEPRECATED in
+  [docs/ARCHITECTURE_CURRENT.md](docs/ARCHITECTURE_CURRENT.md)
+- **Test/coverage counts:** see the **latest CI run** (`.github/workflows/ci.yml` —
+  Postgres, whole-project discovery, `--shuffle`, 68% coverage gate). This README
+  deliberately hardcodes no counts.
+- **Security floor:** the `fe015b3` bugfix guarantees are regression-blocking —
+  [docs/SECURITY_REGRESSION_NOTES.md](docs/SECURITY_REGRESSION_NOTES.md)
 
-- **Lead intake** with E.164 phone normalization, 24h dedupe by phone hash, timezone inference from area code.
-- **Outbound calling** through a single compliance-gated entry point.
-- **Native calendar** — a pure-Python slot engine (working hours, per-event-type durations, lead-time buffer, double-book guard) replacing Cal.com.
-- **Post-call scoring** — rule-based (tunable, no ML): hot/warm/nurture + recommended next action.
-- **Messaging** — consent-gated SMS (Twilio) + no-answer retry sequence.
-- **CRM** — Django admin with color-coded status, consent icons, inline call logs/appointments/messages, one-click "Call now."
-- **React dashboard** — Overview (KPIs), Leads, Lead detail, Appointments + a public `/apply` lead form.
-- **Compliance** — every call/SMS passes a single chokepoint; STOP/DNC writes an append-only audit trail.
+## Quickstart (dev)
 
-### Phase 2 — Multi-tenant SaaS conversion (2026-06-24)
+Backend (Windows paths shown; see `backend/.env.example` for configuration — dev runs
+credential-free with graceful fallbacks):
 
-Converted the single-client tool into a platform ("Part P") any business can sign up for and run their
-own agent
+```bash
+cd backend
+venv/Scripts/python.exe manage.py migrate
+venv/Scripts/python.exe manage.py runserver          # Django API :8000
+venv/Scripts/python.exe -m uvicorn voice.relay_server:app --port 8001   # voice relay
+```
+
+Frontend:
+
+```bash
+cd frontend
+npm install
+npm run dev                                          # dashboard :5173
+```
+
+Tests (CI runs the same on Postgres):
+
+```bash
+cd backend
+venv/Scripts/python.exe manage.py test --shuffle
+```
+
+Operational runbook (ngrok, carrier config, live-call checklist): [RUNBOOK.md](RUNBOOK.md).
+
+## Documentation index
+
+Maintained (kept true against the tree):
+
+- [docs/ARCHITECTURE_CURRENT.md](docs/ARCHITECTURE_CURRENT.md) — subsystems + status tags
+- [docs/REPOSITORY_STATUS.md](docs/REPOSITORY_STATUS.md) — branch topology summary, Phase 1 state
+- [docs/ROUTE_INVENTORY.md](docs/ROUTE_INVENTORY.md) — every route: auth, tenant resolution, idempotency, side effects
+- [docs/MIGRATION_GRAPH.md](docs/MIGRATION_GRAPH.md) — migration DAG and merge reconciliation
+- [docs/SECURITY_REGRESSION_NOTES.md](docs/SECURITY_REGRESSION_NOTES.md) — regression-blocking guarantees
+- [docs/PARKED_MODULES.md](docs/PARKED_MODULES.md) — parked fork code, dispositions, ground rules
+- [docs/repository/](docs/repository/) — branch topology, merge reconciliation, parked-module inventory, CallAnalysis reconciliation
+- [docs/adr/ADR-001-authoritative-branch.md](docs/adr/ADR-001-authoritative-branch.md)
+
+Historical snapshots (dated; do not treat their counts/claims as current):
+
+- [PROJECT_PROGRESS_REPORT.md](PROJECT_PROGRESS_REPORT.md) (2026-07-08) and
+  [PROJECT_PROGRESS_REPORT_FULL.md](PROJECT_PROGRESS_REPORT_FULL.md) (2026-07-17,
+  pre-merge audit)
+- [docs/FEATURE_MATRIX.md](docs/FEATURE_MATRIX.md) — per-item verification matrix for
+  Phases 0–7 (with post-merge correction notes)
+- [docs/MANUAL_TEST_GUIDE.md](docs/MANUAL_TEST_GUIDE.md) — manual QA scripts (Bengali)
+- `CHANGES_*.md`, `CHANGELOG_*.md`, `TODAY_CHANGES_*.md`, `DAILY_REPORT_*.md`,
+  `backend/BACKEND_ARCHITECTURE.md` — build-era changelogs and deep-dives

@@ -1,5 +1,12 @@
 # OpenAI Realtime (Speech-to-Speech) Upgrade
 
+> **Status (2026-07-18): PARKED.** This changelog describes the fbnayem fork's Realtime
+> engine. On the authoritative branch `integrate/phase1b-merge`, `voice/realtime.py` is
+> parked and **unrouted**: `relay_server.py` does not import it or return `<Stream>`
+> markup, the `TenantConfig.voice_mode` toggle does not exist on this tree, and the
+> Settings "Voice Engine" dropdown was removed (`4c8d2c5`). Adoption is Phase 3. See
+> `docs/ARCHITECTURE_CURRENT.md` (§5) and `docs/PARKED_MODULES.md`.
+
 This document summarizes the changes made to introduce the OpenAI Realtime API engine alongside the existing ConversationRelay engine.
 
 ## Dual-Mode Architecture
