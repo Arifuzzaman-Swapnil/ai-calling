@@ -44,3 +44,13 @@ psycopg2-binary==2.9.9
 # Dev
 gunicorn==22.0.0
 coverage==7.6.1           # CI coverage ratchet (.github/workflows/ci.yml)
+
+# Observability (optional) — config/settings.py initializes Sentry ONLY when SENTRY_DSN
+# is set, but the `import sentry_sdk` there is currently unguarded: setting SENTRY_DSN
+# without installing this package crashes boot with ImportError. Kept out of the default
+# install to stay light (same pattern as django-storages[s3] for RECORDINGS_S3_BUCKET);
+# uncomment the pin below (or `pip install sentry-sdk`) before setting SENTRY_DSN.
+# Follow-up tracked in Phase 1I: settings.py should guard that import with
+# try/except ImportError -> ImproperlyConfigured("pip install sentry-sdk"), mirroring
+# its django-storages guard.
+# sentry-sdk==2.19.2
