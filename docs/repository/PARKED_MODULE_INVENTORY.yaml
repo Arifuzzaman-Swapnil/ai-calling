@@ -1,0 +1,638 @@
+# PARKED MODULE INVENTORY — Phase 1B (Repository Stabilization)
+# Machine-readable classification of every parked (in-tree but unrouted / not-integrated)
+# module on the authoritative branch. Human-readable companion: PARKED_MODULE_INVENTORY.md.
+#
+# import_status values were determined by ACTUALLY IMPORTING each module with the project
+# venv (Python 3.14.5) under full django.setup() — not guessed. See meta.verification.
+#
+# Disposition vocabulary:
+#   ADOPT_IN_LATER_PHASE — wanted; adopt in the named phase (file imports cleanly, or its
+#                          only gaps are wiring/settings, or it is runnable today as a dev tool).
+#   QUARANTINE           — keep in-tree untouched; CANNOT be adopted until missing models /
+#                          dependencies are ported. Do not route, do not "fix" by creating
+#                          fake models.
+#   REFERENCE_ONLY       — kept as a design/data reference for a future reconciliation; the
+#                          current tree has a competing implementation or no consumer.
+# Rule of thumb applied: import-FAIL on a missing model => QUARANTINE; import-OK => the
+# disposition the Phase 1 plan assigns (ADOPT_IN_LATER_PHASE / REFERENCE_ONLY).
+
+meta:
+  generated: "2026-07-18"
+  branch: integrate/phase1b-merge
+  tip_sha: fc72893
+  reference_shas:
+    main: "874e637"          # Phase 0 only
+    swapnil_v1_2: "81327dc"
+    origin_merge_phase1b: "fe015b3"
+    fork_tip_fbnayem: "ac73cd0"   # feat/voice-agent-phase1b-complete (frontend pages recoverable here)
+  verification:
+    import_probe: >
+      Each backend module below was imported with
+      backend/venv/Scripts/python.exe (Python 3.14.5) after django.setup()
+      (DJANGO_SETTINGS_MODULE=config.settings). Result: 18 IMPORTS_OK / 7 IMPORT_FAILS,
+      every failure an ImportError naming a model that does not exist on this tree
+      (AgentPrompt, TenantInvite, Campaign, MessageTemplate, SystemLog, TenantWebhook).
+    routing_check: >
+      grep of tenants/urls.py, api/urls.py and config/urls.py for every parked module name
+      returned NO matches (exit 1). tenants/urls.py imports only
+      admin_views, auth_views, config_views, kb_views, sheets_views, test_views;
+      api/urls.py imports only api.views. voice/relay_server.py does not import
+      voice.realtime. manage.py check: "System check identified no issues (0 silenced)".
+    coverage_exclusion: >
+      backend/.coveragerc [run]/[report] omit lists this parked set (provenance comment:
+      phase1b merge commit f9e95bd) so the 68% CI gate measures only runtime code. Entries
+      are to be deleted from .coveragerc as each subsystem is ported.
+  models_missing_on_this_tree:
+    - AgentPrompt          # needed by prompt_views, migrate_prompts, eval prompt-pinning
+    - EvalRun              # needed by voice/eval/report.persist_run (degrades gracefully)
+    - EvalResult
+    - TenantInvite         # needed by team_views
+    - Campaign             # needed by campaign_views
+    - CampaignStep
+    - LeadEnrollment
+    - MessageTemplate      # needed by template_views
+    - SystemLog            # needed by api/log_views, tenants/log_handler, purge_system_logs
+    - TenantWebhook        # needed by tenants/webhooks
+
+files:
+
+  # ───────────────────────── voice: realtime bridge ─────────────────────────
+
+  - path: backend/voice/realtime.py
+    origin_commit: "126c39b (2026-07-10); last touched 1edd12d (2026-07-12)"
+    category: voice_realtime_bridge
+    current_import_status: IMPORTS_OK
+    currently_routed: false   # verified: voice/relay_server.py has zero references to it
+    missing_dependencies:
+      - "no import-time gaps (fastapi/websockets installed); needs a relay route + a voice_mode=realtime setting to be reachable — that Settings option was deliberately removed (commit 4c8d2c5)"
+    conflicts_with_current_code: >
+      Replaces the discrete text-turn agent loop (voice/agent.py) with an OpenAI Realtime
+      speech-to-speech bridge; product intent currently points the other way (speech-to-speech
+      option removed from Settings). Import-time side effect: attaches a logging.FileHandler
+      writing realtime_debug.log into BASE_DIR.
+    security_risk: >
+      none while parked. At adoption: medium — streams raw call audio to OpenAI; tenant/lead
+      context arrives via carrier stream custom_parameters and must be verified with the same
+      rigor as relay_server's tenant resolution (never trust client-supplied tenant ids);
+      the debug FileHandler must be removed (PII in an unmanaged file, import side effect).
+    tenant_isolation_risk: >
+      none while parked. At adoption: medium — tenant context comes from stream parameters,
+      so parity with relay_server's phone-number-based tenant pinning must be re-verified.
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 3 (Realtime) — revisit intent first"
+    notes: >
+      Fully orphaned: nothing imports it. .coveragerc names it the first candidate to
+      un-omit when ported.
+
+  # ───────────────────────── eval harness (runnable dev tool) ─────────────────────────
+
+  - path: backend/voice/eval/harness.py
+    origin_commit: "1964a29 (2026-07-13); wired to this tree by fc72893 (2026-07-18)"
+    category: eval_harness
+    current_import_status: IMPORTS_OK
+    currently_routed: false   # never routed; reachable only via manage.py eval_agent (CLI)
+    missing_dependencies:
+      - "AgentPrompt model — ONLY for --prompt-id/--prompt-name A/B pinning; _pinned_prompt degrades gracefully to the bundled/tenant prompt when tenancy.active_prompt is absent"
+    conflicts_with_current_code: >
+      None functionally. By design it monkeypatches tenancy.openai_model, django.utils
+      timezone.now (frozen clock) and the OpenAI completions.create (temperature/seed pin)
+      DURING a run — acceptable for a CLI dev tool, must never execute inside a web process.
+    security_risk: "low — dev-only CLI; spends OpenAI tokens; all fixtures created inside one rolled-back transaction"
+    tenant_isolation_risk: "none — builds a throwaway tenant inside a rolled-back transaction; never touches real tenant rows"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 2 (Agent Governance) for full adoption (AgentPrompt pinning + EvalRun/EvalResult history)"
+    notes: >
+      RUNNABLE NOW against the current agent (import-verified; command registered under
+      [crm] in manage.py help; committed baseline exists at
+      backend/eval_results/baseline_bundled_efd023638d18.json). Only the AgentPrompt /
+      EvalRun / EvalResult model integrations are deferred.
+
+  - path: backend/voice/eval/checkers.py
+    origin_commit: "1964a29 (2026-07-13); last touched fc72893 (2026-07-18)"
+    category: eval_harness
+    current_import_status: IMPORTS_OK
+    currently_routed: false
+    missing_dependencies: []
+    conflicts_with_current_code: none
+    security_risk: "none — pure deterministic regex/text checkers, no I/O"
+    tenant_isolation_risk: none
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 2 (Agent Governance)"
+    notes: "Deterministic layer of the harness; zero external dependencies."
+
+  - path: backend/voice/eval/scenarios.py
+    origin_commit: "1964a29 (2026-07-13); last touched 9199e97 (2026-07-13)"
+    category: eval_harness
+    current_import_status: IMPORTS_OK
+    currently_routed: false
+    missing_dependencies: []
+    conflicts_with_current_code: none
+    security_risk: "none — static scripted caller turns (data only)"
+    tenant_isolation_risk: none
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 2 (Agent Governance)"
+    notes: "Fixed scripted battery; exposes by_ids() used by the eval_agent command."
+
+  - path: backend/voice/eval/judge.py
+    origin_commit: "1964a29 (2026-07-13); last touched ac73cd0 (2026-07-13)"
+    category: eval_harness
+    current_import_status: IMPORTS_OK
+    currently_routed: false
+    missing_dependencies:
+      - "OPENAI_API_KEY at runtime (judge layer); fails LOUD (JudgeError) by design, never silently passes"
+    conflicts_with_current_code: none
+    security_risk: "low — sends eval transcripts (synthetic fixtures, no real PII) to OpenAI"
+    tenant_isolation_risk: none
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 2 (Agent Governance)"
+    notes: "LLM-judge layer; --no-judge path in the command runs without it."
+
+  - path: backend/voice/eval/report.py
+    origin_commit: "1964a29 (2026-07-13); last touched fc72893 (2026-07-18)"
+    category: eval_harness
+    current_import_status: IMPORTS_OK
+    currently_routed: false
+    missing_dependencies:
+      - "EvalRun/EvalResult models — persist_run() try/except ImportError returns None (JSON scorecard still written); port the models to restore run history"
+    conflicts_with_current_code: none
+    security_risk: "low — writes JSON scorecards under backend/eval_results/ (dir-local .gitignore keeps run dumps out of git; baseline_*.json intentionally committed)"
+    tenant_isolation_risk: none
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 2 (Agent Governance)"
+    notes: "Graceful-degradation pattern already implemented — the model gap is controlled, not crashing."
+
+  - path: backend/voice/eval/runner.py
+    origin_commit: "1964a29 (2026-07-13); last touched f82b460 (2026-07-13)"
+    category: eval_harness
+    current_import_status: IMPORTS_OK
+    currently_routed: false
+    missing_dependencies: []
+    conflicts_with_current_code: >
+      None. Mirrors the in-browser test path (tenants/test_views.py) — if 1E renames
+      test_views.py to sandbox_views.py, only the docstring reference goes stale (no import).
+    security_risk: "low — drives the real agent brain in-process against throwaway fixtures"
+    tenant_isolation_risk: none
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 2 (Agent Governance)"
+    notes: "One scenario x one sample execution; captures tool calls from session.messages."
+
+  - path: backend/crm/management/commands/eval_agent.py
+    origin_commit: "1964a29 (2026-07-13); last touched fc72893 (2026-07-18)"
+    category: eval_harness
+    current_import_status: IMPORTS_OK   # and registered: appears under [crm] in manage.py help
+    currently_routed: false   # not a URL; CLI entry point (this is the harness's front door)
+    missing_dependencies:
+      - "AgentPrompt — only when --prompt-id/--prompt-name is passed; raises a CLEAR CommandError ('needs the AgentPrompt model') instead of a traceback (the controlled pattern 1C will replicate in migrate_prompts)"
+    conflicts_with_current_code: none
+    security_risk: "low — dev CLI; spends OpenAI tokens when the judge layer is on"
+    tenant_isolation_risk: "none — all fixtures inside a rolled-back transaction"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 2 (Agent Governance) for prompt pinning + persisted run history"
+    notes: >
+      RUNNABLE NOW: this is the already-wired offline eval harness entry point
+      (port commit fc72893). Default (no prompt pin, --no-persist fallback) works today.
+
+  # ───────────────────────── prompt governance (needs AgentPrompt) ─────────────────────────
+
+  - path: backend/tenants/prompt_views.py
+    origin_commit: "f662bdd (2026-07-13); last touched 8ea031d (2026-07-13)"
+    category: prompt_governance_views
+    current_import_status: "IMPORT_FAILS — ImportError: cannot import name 'AgentPrompt' from 'crm.models'"
+    currently_routed: false
+    missing_dependencies:
+      - "AgentPrompt model (versioned per-tenant prompts, is_active + weight A/B pool)"
+      - "CallLog.prompt FK (prompt_report aggregates CallLog by prompt version — field absent on current CallLog)"
+      - "CallAnalysis fields ai_score / objection_handling_score / hallucination_detected (prompt_report reads analysis__* — current CallAnalysis has rules/score/flags/llm instead)"
+      - "tenants.permissions.IsTenantAdmin (present, itself parked)"
+      - "voice.tenancy.active_prompt selector (absent on this tree)"
+    conflicts_with_current_code: >
+      Depends on the PARKED CallAnalysis design (ai_score/hallucination_detected), which
+      conflicts with the current rules/score/flags CallAnalysis — resolve via the Phase 2
+      CallAnalysis reconciliation (see 1C's CALL_ANALYSIS_RECONCILIATION.md) before adoption.
+    security_risk: "none while parked. At adoption: low — admin-gated (IsAuthenticated + IsTenantAdmin), standard DRF."
+    tenant_isolation_risk: "none while parked. At adoption: low — every queryset filters tenant=require_tenant(request)."
+    recommended_disposition: QUARANTINE
+    target_future_phase: "Phase 2 (Agent Governance)"
+    notes: "Unlocks the recovered Prompts.tsx frontend page and --prompt-id eval pinning."
+
+  - path: backend/crm/management/commands/migrate_prompts.py
+    origin_commit: "455638d (2026-07-10)"
+    category: prompt_governance_command
+    current_import_status: "IMPORT_FAILS — ImportError: cannot import name 'AgentPrompt' from 'crm.models'"
+    currently_routed: false   # listed under [crm] in manage.py help, but invoking it crashes with a raw ImportError traceback (verified)
+    missing_dependencies:
+      - "AgentPrompt model (migrates legacy TenantConfig.agent_prompt into versioned AgentPrompt rows)"
+    conflicts_with_current_code: >
+      Invocation crashes with an uncontrolled traceback today. Workstream 1C owns converting
+      this into a clear 'versioned AgentPrompt not yet integrated' message (same pattern as
+      eval_agent's CommandError) WITHOUT implementing AgentPrompt.
+    security_risk: "none while parked. At adoption: low — one-shot admin CLI data migration."
+    tenant_isolation_risk: "none while parked. At adoption: low — iterates per-tenant configs, writes rows keyed to each cfg.tenant."
+    recommended_disposition: QUARANTINE
+    target_future_phase: "Phase 2 (Agent Governance) — run once when AgentPrompt lands"
+    notes: "Do NOT create a fake AgentPrompt to satisfy the import."
+
+  # ───────────────────────── unrouted feature views ─────────────────────────
+
+  - path: backend/tenants/team_views.py
+    origin_commit: "455638d (2026-07-10)"
+    category: unrouted_feature_view
+    current_import_status: "IMPORT_FAILS — ImportError: cannot import name 'TenantInvite' from 'tenants.models'"
+    currently_routed: false
+    missing_dependencies:
+      - "TenantInvite model (token, role, expires_at, created_by)"
+      - "settings.FRONTEND_URL (absent from config/settings.py — invite URL construction would raise AttributeError)"
+      - "tenants.permissions.IsTenantAdmin (present, parked)"
+    conflicts_with_current_code: >
+      generate_invite/list_members resolve the tenant via request.user.memberships.first()
+      — crashes (AttributeError on None) for a membership-less staff user and is ambiguous
+      for multi-membership users; current routed code uses tenants.utils.require_tenant
+      (owner-first) instead. Align on require_tenant at adoption.
+    security_risk: >
+      none while parked. At adoption: medium — invite tokens emailed with fail_silently=True
+      (silent delivery failure), no rate limit / attempt cap on accept_invite token guessing,
+      and no audit log entries on invite create/accept.
+    tenant_isolation_risk: >
+      none while parked. At adoption: low-medium — membership is bound to invite.tenant
+      (correct), but the memberships.first() tenant resolution must be replaced before this
+      can be trusted in multi-membership setups.
+    recommended_disposition: QUARANTINE
+    target_future_phase: "Later (team management phase)"
+    notes: ""
+
+  - path: backend/tenants/campaign_views.py
+    origin_commit: "455638d (2026-07-10)"
+    category: unrouted_feature_view
+    current_import_status: "IMPORT_FAILS — ImportError: cannot import name 'Campaign' from 'crm.models'"
+    currently_routed: false
+    missing_dependencies:
+      - "Campaign, CampaignStep, LeadEnrollment models (none exist on this tree)"
+    conflicts_with_current_code: "none beyond the missing models; queryset scoping matches current conventions"
+    security_risk: "none while parked. At adoption: low — IsAuthenticated + tenant-scoped querysets."
+    tenant_isolation_risk: "none while parked. At adoption: low — filters tenant=require_tenant(request) / campaign__tenant=... throughout."
+    recommended_disposition: QUARANTINE
+    target_future_phase: "Later (campaign phase)"
+    notes: "CRUD only — no campaign execution engine exists anywhere on this tree."
+
+  - path: backend/tenants/onboarding_views.py
+    origin_commit: "455638d (2026-07-10); last touched 1edd12d (2026-07-12)"
+    category: unrouted_feature_view
+    current_import_status: IMPORTS_OK
+    currently_routed: false
+    missing_dependencies:
+      - "none at import; runtime uses voice.ingest.rebuild_knowledge (present on this tree) and TenantConfig fields business_name/agent_name/agent_prompt/welcome_greeting/business_facts (all present)"
+    conflicts_with_current_code: >
+      submit_wizard OVERWRITES TenantConfig.agent_prompt and clears welcome_greeting —
+      safe for first-run onboarding, destructive if re-run on a configured tenant; needs an
+      idempotency/confirm guard at adoption. Uses memberships.first() (returns 400 when
+      absent — handled) instead of require_tenant.
+    security_risk: "none while parked. At adoption: low — authenticated, own-tenant only; KB ingest is best-effort with errors surfaced."
+    tenant_isolation_risk: "none while parked. At adoption: low — operates only on the caller's membership tenant."
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (onboarding phase)"
+    notes: "Closest-to-adoptable of the unrouted views: imports clean, all models/fields exist."
+
+  - path: backend/tenants/template_views.py
+    origin_commit: "455638d (2026-07-10)"
+    category: unrouted_feature_view
+    current_import_status: "IMPORT_FAILS — ImportError: cannot import name 'MessageTemplate' from 'crm.models'"
+    currently_routed: false
+    missing_dependencies:
+      - "MessageTemplate model"
+    conflicts_with_current_code: >
+      Current tree renders SMS/email from file templates (backend/templates_sms/) — a
+      DB-backed MessageTemplate system would supersede/duplicate that path; reconcile at
+      adoption.
+    security_risk: >
+      none while parked. At adoption: HIGH until fixed — test_send_template sends an SMS to
+      ANY caller-supplied number with the tenant's Twilio creds and performs NO
+      SuppressedNumber/DNC or consent check (violates the DNC-suppression invariant; must
+      add the suppression gate before routing). preview_template renders a caller-supplied
+      Django Template server-side (template-injection/DoS surface — context is plain strings
+      today, but it must stay sandboxed and never gain access to model objects/settings).
+    tenant_isolation_risk: "none while parked. At adoption: low — CRUD is tenant-scoped via require_tenant; test-send uses the tenant's own Twilio config."
+    recommended_disposition: QUARANTINE
+    target_future_phase: "Later (messaging templates phase) — preconditions: MessageTemplate model + DNC/consent gate on test-send"
+    notes: ""
+
+  - path: backend/api/log_views.py
+    origin_commit: "1edd12d (2026-07-12)"
+    category: unrouted_feature_view
+    current_import_status: "IMPORT_FAILS — ImportError: cannot import name 'SystemLog' from 'tenants.models'"
+    currently_routed: false
+    missing_dependencies:
+      - "SystemLog model"
+      - "the persistence pipeline that fills it: tenants/log_handler.py DB handler wired into settings.LOGGING + tenants/logctx middleware in MIDDLEWARE + require_tenant calling set_current_tenant_id (none wired today)"
+    conflicts_with_current_code: >
+      None structurally — AuditLog/CallLog halves query models that exist. Note there is a
+      second call_recording proxy here that duplicates the ROUTED api/views.call_recording;
+      at adoption keep exactly one.
+    security_risk: >
+      none while parked. At adoption: low-medium — raw tracebacks are correctly restricted
+      to is_staff, but SystemLog rows would persist log messages into the DB, so the
+      PhoneRedactionFilter (or equivalent) must also cover the DB handler path, not just
+      console, before enabling.
+    tenant_isolation_risk: >
+      none while parked. At adoption: low — _scope() tenant-filters every list; the
+      ?scope=all escape hatch is staff-only by design.
+    recommended_disposition: QUARANTINE
+    target_future_phase: "Later (observability phase)"
+    notes: "Unlocks the recovered Logs.tsx page. tenants/management/commands/purge_system_logs.py (outside this task's list) crashes on the same missing SystemLog."
+
+  - path: backend/api/dashboard_views.py
+    origin_commit: "455638d (2026-07-10); last touched a698d5e (2026-07-13)"
+    category: unrouted_feature_view
+    current_import_status: IMPORTS_OK
+    currently_routed: false
+    missing_dependencies: []
+    conflicts_with_current_code: >
+      funnel_metrics and export_csv filter Lead.objects.filter(is_deleted=False) — the
+      current Lead model has NO is_deleted field (archive semantics use is_archived /
+      archived_at) => django FieldError at runtime on those two views. live_calls itself is
+      compatible (CallLog statuses registered/ongoing and fields exist). Fix the field
+      rename + add tests at adoption.
+    security_risk: "none while parked. At adoption: low — authenticated, tenant-scoped reads; CSV export streams only the caller's tenant rows."
+    tenant_isolation_risk: "none while parked. At adoption: low — every queryset filters tenant=require_tenant(request)."
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (dashboard phase) — precondition: is_deleted → is_archived reconciliation + tests"
+    notes: "Unlocks the recovered LiveCalls.tsx page (live_calls endpoint)."
+
+  - path: backend/api/billing.py
+    origin_commit: "455638d (2026-07-10)"
+    category: unrouted_feature_view
+    current_import_status: "IMPORTS_OK — but only because `stripe` happens to be installed in the venv; stripe is NOT pinned in backend/requirements.txt, so a fresh install would IMPORT_FAIL"
+    currently_routed: false
+    missing_dependencies:
+      - "stripe pin in requirements.txt"
+      - "settings STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET / STRIPE_STARTER_PRICE_ID / STRIPE_PRO_PRICE_ID / FRONTEND_URL (all absent from config/settings.py — every view would raise AttributeError at runtime)"
+    conflicts_with_current_code: >
+      Subscription model + apply_plan() exist and match. Tenant resolution via
+      request.user.memberships.first().tenant (AttributeError when no membership) — switch
+      to require_tenant at adoption.
+    security_risk: >
+      none while parked. At adoption: low-medium — stripe_webhook verifies the Stripe
+      signature correctly, but with STRIPE_WEBHOOK_SECRET unset it returns 200 no-op
+      (fail-open; make it 503/il-configured instead), and checkout trusts client-supplied
+      price_id (bounded by plan mapping on the webhook side).
+    tenant_isolation_risk: "none while parked. At adoption: low — client_reference_id is set server-side from the authenticated tenant; webhook lookups key on stored stripe ids."
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (billing phase) — preconditions: dependency pin + settings + require_tenant"
+    notes: ""
+
+  - path: backend/voice/vision.py
+    origin_commit: "a698d5e (2026-07-13)"
+    category: unrouted_support_service
+    current_import_status: IMPORTS_OK
+    currently_routed: false   # fully orphaned: zero imports anywhere on this tree (verified)
+    missing_dependencies:
+      - "no import-time gaps; runtime needs OPENAI key (via voice.tenancy) and a caller — the screenshot-to-knowledge upload flow that used it was not ported"
+    conflicts_with_current_code: "none — self-contained; ExtractError + usage metering hooks it references exist"
+    security_risk: "none while parked. At adoption: low — sends tenant-uploaded screenshots to OpenAI; UNREADABLE sentinel prevents misreads becoming agent 'facts'; tokens metered per tenant."
+    tenant_isolation_risk: "none — tenant passed explicitly; only writes usage records for that tenant"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (KB ingestion enhancements) — adopt together with its screenshot-upload caller"
+    notes: ""
+
+  # ───────────────────────── support modules ─────────────────────────
+
+  - path: backend/crm/tasks_analysis.py
+    origin_commit: "455638d (2026-07-10); last touched 4cefea9 (2026-07-13)"
+    category: support_module
+    current_import_status: IMPORTS_OK
+    currently_routed: false   # nothing calls run_call_analysis(); Celery autodiscovery only picks up tasks.py, not tasks_analysis.py
+    missing_dependencies:
+      - "TenantConfig.enable_ai_scoring flag (absent — both tasks getattr(...,False) and early-return 'disabled', so even if invoked they no-op today)"
+      - "tenants.webhooks (lazy import inside _maybe_quality_alert; that module itself IMPORT_FAILS — caught by try/except, alert webhook silently skipped)"
+    conflicts_with_current_code: >
+      DIRECT CONFLICT with the current CallAnalysis design: analyze_call_quality creates
+      CallAnalysis(ai_score=, hallucination_detected=, objection_handling_score=,
+      improvement_suggestions=) but the current model has rules/score/flags/llm (+ tenant FK)
+      and is populated by crm/services/call_evaluator.py — running it would raise TypeError.
+      This file IS the parked side of the CALL_ANALYSIS_RECONCILIATION.md comparison (1C).
+      The extract_lead_fields half aligns with the current Lead (all fields exist;
+      score_lead signature matches).
+    security_risk: "none while parked. At adoption: low — sends call transcripts to OpenAI (same PII egress as the existing evaluator); alerting webhook adds PII egress to tenant URLs (see tenants/webhooks.py SSRF note)."
+    tenant_isolation_risk: "none while parked. At adoption: low — operates on one CallLog/Lead by id; select_for_update guard on lead writes."
+    recommended_disposition: REFERENCE_ONLY
+    target_future_phase: "Phase 2 (Agent Governance — CallAnalysis reconciliation input); the quality-alerting behavior is a differentiator to re-port deliberately"
+    notes: "Do NOT enable alongside call_evaluator without reconciling: two writers to CallAnalysis (OneToOne on call_log) would collide."
+
+  - path: backend/crm/services/extract.py
+    origin_commit: "20051e6 (2026-07-10)"
+    category: support_module
+    current_import_status: IMPORTS_OK
+    currently_routed: false   # only referenced by parked crm/tasks_analysis.py
+    missing_dependencies: []
+    conflicts_with_current_code: "none — field map (target_locations/property_type/timeline/financing_status/budget_min/budget_max) matches the current Lead exactly (verified); non-empty-only merge, width-clamped"
+    security_risk: "none — pure in-memory mapping helper"
+    tenant_isolation_risk: none
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 2 — alongside the deep-extraction task (or earlier if api.views wants shared collected→Lead mapping)"
+    notes: ""
+
+  - path: backend/crm/utils/tzfmt.py
+    origin_commit: "3454046 (2026-07-13)"
+    category: support_module
+    current_import_status: IMPORTS_OK
+    currently_routed: false   # fully orphaned (verified: zero imports)
+    missing_dependencies: []
+    conflicts_with_current_code: "none — pure stdlib (zoneinfo) formatting helper"
+    security_risk: none
+    tenant_isolation_risk: none
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (notifications polish) — dual-timezone confirmation strings for out-of-zone callers"
+    notes: "Small, safe, and genuinely useful; adopt when confirmation SMS/email templates are next touched."
+
+  - path: backend/tenants/permissions.py
+    origin_commit: "455638d (2026-07-10)"
+    category: support_module
+    current_import_status: IMPORTS_OK
+    currently_routed: false   # only consumers are parked (prompt_views, team_views)
+    missing_dependencies: []
+    conflicts_with_current_code: >
+      None today (nothing routed uses role-based permissions). Note: role is read from
+      memberships.first() — ambiguous if a user ever has multiple memberships; harmonize
+      with tenants.utils.tenant_for_user (owner-first) semantics at adoption.
+    security_risk: "none — restrictive-only permission classes (they can only deny)"
+    tenant_isolation_risk: none
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 2 (arrives with prompt_views) / Later (team management)"
+    notes: ""
+
+  - path: backend/tenants/logctx.py
+    origin_commit: "1edd12d (2026-07-12)"
+    category: support_module
+    current_import_status: IMPORTS_OK
+    currently_routed: false   # TenantLogContextMiddleware NOT in settings.MIDDLEWARE; require_tenant does not call set_current_tenant_id (both verified)
+    missing_dependencies:
+      - "to be useful: SystemLog model + tenants/log_handler.py wired into settings.LOGGING + middleware registration + a set_current_tenant_id call inside tenants.utils.require_tenant"
+    conflicts_with_current_code: "none — contextvars-based, no side effects at import"
+    security_risk: "none. At adoption it REDUCES risk: the middleware's reset-to-None bracketing exists precisely to stop cross-request tenant attribution leaks in log rows."
+    tenant_isolation_risk: "none (its purpose is log-attribution isolation)"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (observability phase, with SystemLog + log_handler + api/log_views)"
+    notes: ""
+
+  - path: backend/tenants/fixtures.py
+    origin_commit: "455638d (2026-07-10)"
+    category: support_data
+    current_import_status: IMPORTS_OK
+    currently_routed: false   # fully orphaned (verified: zero imports)
+    missing_dependencies:
+      - "its consumer (a template-based onboarding flow) never existed on this tree; the prompts[] entries (name/content/weight) presume the AgentPrompt model"
+    conflicts_with_current_code: "none — pure data dict (INDUSTRY_TEMPLATES)"
+    security_risk: none
+    tenant_isolation_risk: none
+    recommended_disposition: REFERENCE_ONLY
+    target_future_phase: "Later (onboarding phase) — as seed data if industry templates are built"
+    notes: ""
+
+  - path: backend/tenants/webhooks.py
+    origin_commit: "455638d (2026-07-10)"
+    category: support_module
+    current_import_status: "IMPORT_FAILS — ImportError: cannot import name 'TenantWebhook' from 'tenants.models'"
+    currently_routed: false
+    missing_dependencies:
+      - "TenantWebhook model (url, secret, event_types, is_active)"
+    conflicts_with_current_code: "none beyond the missing model; only referenced by parked crm/tasks_analysis.py (lazy import, exception-swallowed)"
+    security_risk: >
+      none while parked. At adoption: MEDIUM — fires HTTP POSTs to tenant-configured URLs
+      with NO egress guard: SSRF into internal networks/metadata endpoints is possible
+      (apply an allowlist/private-range block — voice/url_guard.py is the in-repo pattern);
+      payloads can carry lead PII to arbitrary third parties (consent/data-processing
+      concern); delivery is synchronous on the caller thread (10s timeout) — move to a
+      worker at adoption. HMAC signing of payloads is already implemented (good).
+    tenant_isolation_risk: "none while parked. At adoption: low — webhooks filtered by tenant + is_active."
+    recommended_disposition: QUARANTINE
+    target_future_phase: "Later (integrations phase) — preconditions: TenantWebhook model + SSRF egress guard + async delivery"
+    notes: ""
+
+  # ───────────────────────── infrastructure (not exercised by CI) ─────────────────────────
+
+  - path: backend/Dockerfile
+    origin_commit: "455638d (2026-07-10)"
+    category: infrastructure
+    current_import_status: "NOT_APPLICABLE (build config; not built by CI — verified: no docker references in .github/workflows/ci.yml)"
+    currently_routed: false
+    missing_dependencies:
+      - ".dockerignore (absent in backend/ and repo root)"
+    conflicts_with_current_code: >
+      Base image python:3.12-slim matches CI's pinned 3.12 (good — the local venv's 3.14
+      is the outlier). gunicorn/uvicorn/celery/redis/fastapi are all pinned in
+      requirements.txt, so the image builds coherently.
+    security_risk: >
+      none while unused. At adoption: HIGH until .dockerignore exists — `COPY . /app/`
+      bakes venv/, db.sqlite3, media/, realtime_debug.log / relay_text_debug.log and any
+      local .env INTO IMAGE LAYERS (secret + PII leakage via registry). Runs as root
+      (no USER directive); no HEALTHCHECK.
+    tenant_isolation_risk: "not applicable"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (deployment / production-foundation phase) — precondition: .dockerignore + non-root user"
+    notes: ""
+
+  - path: docker-compose.yml
+    origin_commit: "455638d (2026-07-10)"
+    category: infrastructure
+    current_import_status: "NOT_APPLICABLE (compose config; not exercised by CI)"
+    currently_routed: false
+    missing_dependencies:
+      - "a root-level .env file (env_file: .env — the committed example lives at backend/.env.example, path mismatch)"
+      - "TLS certificates/termination for the published 443 (nginx.conf has no ssl server block)"
+    conflicts_with_current_code: >
+      Topology matches the code: postgres:16 (same as CI), redis, gunicorn Django on 8000,
+      uvicorn voice.relay_server on 8001 (route prefix /voice/* matches relay routes —
+      verified), celery worker + beat, nginx. Dev-style bind mounts (./backend:/app) shadow
+      the baked image; SCHEDULER_ENABLED=false on the relay container is correct (scheduler
+      runs via run_scheduler / beat instead).
+    security_risk: >
+      none while unused. At adoption: medium — publishes 443 with no TLS configured;
+      db/redis have no auth beyond defaults (compose-internal, but password defaults to
+      'postgres'); no healthchecks on app containers (only db/redis).
+    tenant_isolation_risk: "not applicable"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (deployment / production-foundation phase)"
+    notes: ""
+
+  - path: nginx/nginx.conf
+    origin_commit: "455638d (2026-07-10)"
+    category: infrastructure
+    current_import_status: "NOT_APPLICABLE (server config; not exercised by CI)"
+    currently_routed: false
+    missing_dependencies:
+      - "TLS (listen 443/ssl + certs) — compose publishes 443 but this config only listens on 80"
+    conflicts_with_current_code: >
+      Proxy map matches the code: /api/ → Django, /voice/ → FastAPI relay with correct
+      WebSocket Upgrade headers (relay routes are all under /voice/* — verified), /admin/
+      and /static//media aliases. Catch-all / falls back to Django (no SPA frontend
+      container in compose — the React build isn't served by this stack as written).
+    security_risk: >
+      none while unused. At adoption: medium — no TLS; no rate limiting on the public
+      webhook/function endpoints it fronts; client_max_body_size 50M globally.
+    tenant_isolation_risk: "not applicable"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (deployment / production-foundation phase)"
+    notes: ""
+
+  # ───────────────── removed frontend pages (recoverable from the fork) ─────────────────
+
+  - path: frontend/src/pages/LeadsBin.tsx
+    origin_commit: "recoverable from feat/voice-agent-phase1b-complete @ ac73cd0 (last touched a698d5e)"
+    category: frontend_page_removed
+    current_import_status: "ABSENT_FROM_TREE (not in working tree; verified in fork branch git ls-tree)"
+    currently_routed: false   # fork routed it at /leads/bin; current App.tsx has no such route/import
+    missing_dependencies:
+      - "NONE on the backend — the archive/restore/purge endpoints it needs ARE routed today (api/views lead_restore, lead_purge, using is_archived)"
+    conflicts_with_current_code: "fork page may reference is_deleted-era API shapes; re-verify against the current is_archived API contract when recovering"
+    security_risk: "none (absent). At adoption: low — talks to authenticated tenant-scoped endpoints."
+    tenant_isolation_risk: "none — isolation enforced server-side"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (frontend restoration) — earliest candidate: backend already supports it"
+    notes: "Recover with: git show ac73cd0:frontend/src/pages/LeadsBin.tsx"
+
+  - path: frontend/src/pages/LiveCalls.tsx
+    origin_commit: "recoverable from feat/voice-agent-phase1b-complete @ ac73cd0 (last touched 455638d)"
+    category: frontend_page_removed
+    current_import_status: ABSENT_FROM_TREE
+    currently_routed: false   # fork routed it at /calls/live
+    missing_dependencies:
+      - "api/dashboard_views.live_calls being routed (view exists, imports OK, unrouted)"
+    conflicts_with_current_code: none
+    security_risk: "none (absent). At adoption: low."
+    tenant_isolation_risk: "none — isolation enforced server-side"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (dashboard phase, with api/dashboard_views)"
+    notes: "Recover with: git show ac73cd0:frontend/src/pages/LiveCalls.tsx"
+
+  - path: frontend/src/pages/Logs.tsx
+    origin_commit: "recoverable from feat/voice-agent-phase1b-complete @ ac73cd0 (last touched 1edd12d)"
+    category: frontend_page_removed
+    current_import_status: ABSENT_FROM_TREE
+    currently_routed: false   # fork routed it at /logs
+    missing_dependencies:
+      - "api/log_views + the SystemLog model/handler/middleware stack (all QUARANTINEd)"
+    conflicts_with_current_code: none
+    security_risk: "none (absent). At adoption: low — traceback exposure is already staff-gated server-side."
+    tenant_isolation_risk: "none — isolation enforced server-side"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Later (observability phase)"
+    notes: "Recover with: git show ac73cd0:frontend/src/pages/Logs.tsx"
+
+  - path: frontend/src/pages/Prompts.tsx
+    origin_commit: "recoverable from feat/voice-agent-phase1b-complete @ ac73cd0 (last touched 8ea031d)"
+    category: frontend_page_removed
+    current_import_status: ABSENT_FROM_TREE
+    currently_routed: false   # fork routed it at /prompts
+    missing_dependencies:
+      - "tenants/prompt_views + the AgentPrompt model (Phase 2)"
+    conflicts_with_current_code: none
+    security_risk: "none (absent). At adoption: low — admin-gated server-side."
+    tenant_isolation_risk: "none — isolation enforced server-side"
+    recommended_disposition: ADOPT_IN_LATER_PHASE
+    target_future_phase: "Phase 2 (Agent Governance)"
+    notes: "Recover with: git show ac73cd0:frontend/src/pages/Prompts.tsx"
+
+# Related parked files OUTSIDE this task's assigned list (surfaced by evidence, not
+# inventoried above — see backend/.coveragerc omit list for the authoritative superset):
+#   tenants/log_handler.py                          (imports OK; lazy SystemLog use — unwired DB log handler)
+#   tenants/management/commands/purge_system_logs.py (IMPORT_FAILS on SystemLog; crashes when invoked — same class of issue as migrate_prompts)
+#   tenants/management/commands/seed_demo_tenants.py, crm/management/commands/seed_test_data.py, utils/logging.py
