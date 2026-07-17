@@ -17,16 +17,46 @@ from templates_sms.messages import render
 logger = logging.getLogger(__name__)
 
 
+# Marketing-adjacent kinds respect the lead-local quiet-hours window; appointment
+# confirmations/reminders don't (the caller chose the appointment — a reminder 30 minutes
+# before it must not be silenced because it falls outside the calling window).
+_QUIET_HOURS_KINDS = frozenset({
+    Message.Kind.POST_CALL, Message.Kind.FOLLOWUP, Message.Kind.NO_ANSWER,
+    Message.Kind.CALLBACK_CONFIRM,
+})
+
+# A duplicate dispatch of the same logical message inside this window sends nothing —
+# covers a double-fired save_call / redelivered task without a broker-level dedup story.
+_SMS_DEDUP_WINDOW_MINUTES = 10
+
+
 @shared_task
 def send_sms_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | None = None):
-    """Consent-gated, quota-gated SMS send used by all messaging flows."""
+    """Consent-gated, quota-gated, quiet-hours-aware, idempotent SMS send used by all
+    messaging flows."""
+    from datetime import timedelta
+
+    from django.utils import timezone as djtz
+
     lead = Lead.objects.filter(id=lead_id).first()
     if not lead:
         return
-    allowed, reason = can_sms(lead)
+    allowed, reason = can_sms(lead, respect_quiet_hours=(kind in _QUIET_HOURS_KINDS))
     if not allowed:
         logger.info("SMS skipped for lead %s: %s", lead_id, reason)
         return
+
+    # Idempotency (Part P1.12): same (lead, kind, appointment) recently sent → no-op.
+    recent = Message.objects.filter(
+        lead=lead, kind=kind, appointment_id=appointment_id,
+        channel=Message.Channel.SMS,
+        created_at__gte=djtz.now() - timedelta(minutes=_SMS_DEDUP_WINDOW_MINUTES),
+    ).exclude(status="failed")
+    if recent.exists():
+        logger.info("SMS deduped for lead %s (kind=%s, appointment=%s)",
+                    lead_id, kind, appointment_id)
+        return
+
     from tenants import usage
 
     tenant = getattr(lead, "tenant", None)
@@ -36,7 +66,7 @@ def send_sms_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | None
                     getattr(tenant, "slug", None), quota_reason)
         return
     appointment = Appointment.objects.filter(id=appointment_id).first() if appointment_id else None
-    body = render(kind, ctx, tenant=tenant)
+    body = render(kind, ctx)
     send_sms(lead, kind=kind, body=body, appointment=appointment)
     usage.record(tenant, "sms", 1)
 
@@ -62,33 +92,25 @@ def send_email_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | No
     usage.record(getattr(lead, "tenant", None), "email", 1)
 
 
-def notify_booking(appointment, *, kind="confirmation", email_kind=None):
-    """
-    Fire the SMS + email for a booking event (confirmation / reschedule / cancel).
-    Dispatches to a Celery task to avoid blocking the live voice path during the
-    Google Calendar API calls. If Celery is disabled (eager), spawns a thread.
-    """
-    from django.conf import settings
-    if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
-        import threading
-        threading.Thread(
-            target=notify_booking_task, 
-            args=(appointment.id, kind, email_kind),
-            daemon=True
-        ).start()
-    else:
-        notify_booking_task.delay(appointment.id, kind, email_kind)
-
-
 @shared_task
-def notify_booking_task(appointment_id: int, kind: str, email_kind: str | None = None):
+def notify_booking_task(appointment_id: int, *, kind="confirmation", email_kind=None):
     """
-    Executes the Google Calendar sync and dispatches the email/SMS tasks.
+    Fire the SMS + email for a booking event (confirmation / reschedule / cancel), and push
+    the Google Calendar event first if connected. Runs entirely in a worker — the caller
+    (voice tool handler on the live-call thread, or an HTTP request thread) never blocks on
+    Google/Twilio/SMTP network calls. Takes an id, not the ORM object, per Celery convention
+    (task args must be serializable, and a worker may run in a different process).
+
+    Also the single hook for Google Calendar two-way sync: if the tenant's Google account
+    is connected, the booking is pushed as a Calendar event with a **Google Meet link**
+    (create on first confirmation, patch on reschedule), and the link is included in the
+    messages so both the lead and the user can join. The calendar push runs BEFORE the
+    messages are rendered so meet_link reflects what was actually just created — the two
+    steps must stay in this order within one task, not two independently-scheduled ones.
     """
-    appointment = Appointment.objects.filter(id=appointment_id).first()
+    appointment = Appointment.objects.filter(id=appointment_id).select_related("lead").first()
     if not appointment:
         return
-
     lead = appointment.lead
 
     # ── Google Calendar push + Meet link (best-effort, never blocks messaging) ──
@@ -105,12 +127,16 @@ def notify_booking_task(appointment_id: int, kind: str, email_kind: str | None =
         except Exception:
             logger.exception("Google Calendar push failed for appointment %s", appointment.id)
 
-    # Booking time in the business zone, plus the caller's local time when they're out of zone
-    # (their confirmed tz is on the lead) — so the message matches what they agreed to on the call.
+    # Format the time in the APPOINTMENT's timezone (not server UTC).
     when = ""
     if appointment.start_time:
-        from crm.utils.tzfmt import format_when
-        when = format_when(appointment.start_time, appointment.timezone, getattr(lead, "timezone", ""))
+        try:
+            from zoneinfo import ZoneInfo
+
+            local = appointment.start_time.astimezone(ZoneInfo(appointment.timezone or "America/New_York"))
+        except Exception:
+            local = appointment.start_time
+        when = local.strftime("%A %b %d, %I:%M %p").replace(" 0", " ")
 
     ctx = {
         "first_name": lead.first_name,
@@ -126,6 +152,23 @@ def notify_booking_task(appointment_id: int, kind: str, email_kind: str | None =
     send_email_task.delay(lead.id, email_kind or kind, ctx, appointment.id)
 
 
+def notify_booking(appointment, *, kind="confirmation", email_kind=None):
+    """Dispatch notify_booking_task to a worker once the current transaction commits (fires
+    immediately if no transaction is open) — every existing call site (voice tools, REST
+    booking/reschedule views) keeps working unchanged; only the sync-vs-async dispatch
+    point moves here.
+
+    Test-writer note: Django's TestCase wraps each test in a transaction that's rolled back,
+    never committed — on_commit() callbacks registered inside one never fire. A test that
+    needs to assert on notify_booking_task's effects should use
+    django.test.TestCase.captureOnCommitCallbacks (or call notify_booking_task directly)."""
+    from django.db import transaction
+
+    transaction.on_commit(
+        lambda: notify_booking_task.delay(appointment.id, kind=kind, email_kind=email_kind)
+    )
+
+
 @shared_task
 def sync_sheets_task():
     """Periodic Google Sheet import (wire to Celery beat for live sync)."""
@@ -135,28 +178,25 @@ def sync_sheets_task():
 
 
 @shared_task
-def scheduler_sweep_stale_calls_task():
-    from django.utils import timezone
-    from crm.services.scheduler import _sweep_stale_calls
-    return _sweep_stale_calls(timezone.now())
+def analyze_call_task(call_log_id: int):
+    """Post-call quality evaluation (Part P2.5) — deterministic rules + optional LLM
+    layer, persisted as a CallAnalysis row. Dispatched by voice/postcall.save_call."""
+    from crm.services.call_evaluator import analyze_call
+
+    analyze_call(call_log_id)
 
 
 @shared_task
-def scheduler_run_due_retries_task():
-    from django.utils import timezone
-    from crm.services.scheduler import _run_due_retries
-    return _run_due_retries(timezone.now())
+def run_scheduler_tick_task():
+    """Beat-scheduled entry point for the existing DB-driven scheduler (stale-call sweep,
+    due retries, 30-min reminders) — see crm.services.scheduler.run_pending, unchanged.
+    In production this is the durable alternative to the thread embedded in the relay
+    process (SCHEDULER_ENABLED=False there disables the thread so this doesn't double-run
+    the same tick); a worker restart doesn't lose a tick the way a killed thread would."""
+    from crm.services import scheduler
 
+    return scheduler.run_pending()
 
-@shared_task
-def scheduler_send_reminders_task():
-    from django.utils import timezone
-    from crm.services.scheduler import _send_30min_reminders, _send_24h_reminders
-    now = timezone.now()
-    return {
-        "30m": _send_30min_reminders(now),
-        "24h": _send_24h_reminders(now)
-    }
 
 # No-answer retry backoff (spec §3.1): attempt 2 → +12m, attempt 3 → +24h.
 _RETRY_BACKOFF_SECONDS = {2: 12 * 60, 3: 24 * 60 * 60}
@@ -178,10 +218,10 @@ def retry_call_task(lead_id: int, attempt: int):
     from crm.services.retell import trigger_outbound_call
 
     lead = Lead.objects.filter(id=lead_id).first()
-    if not lead or lead.is_dnc or lead.is_deleted:  # never auto-dial a binned lead
+    if not lead or lead.is_dnc:
         return
     if attempt > 3:
         # Exhausted voice attempts → switch to SMS follow-up.
-        send_sms_task(lead_id, Message.Kind.NO_ANSWER, {"first_name": lead.first_name})
+        send_sms_task.delay(lead_id, Message.Kind.NO_ANSWER, {"first_name": lead.first_name})
         return
     trigger_outbound_call(lead, call_type="follow-up")

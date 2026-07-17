@@ -18,16 +18,7 @@ from voice import tenancy, tools
 logger = logging.getLogger(__name__)
 
 _PROMPT_PATH = Path(settings.BASE_DIR) / "knowledge" / "agent_prompt_realestate.md"
-# Cap the tool-call chain per turn. Normal turns use 1–2, but a booking legitimately chains
-# check_availability → book_appointment → confirm_booking (3 tool hops) and STILL needs one more
-# iteration to speak "you're all set" — at a cap of 3 that turn exhausts the loop and emits the
-# canned fallback instead of the confirmation (a real bug the eval harness caught). 5 leaves room
-# for that chain plus a lookup, while still stopping a confused model from looping indefinitely.
 _MAX_TOOL_HOPS = 5
-# Hard backstop on spoken reply length so a turn can't become a rambling paragraph on a phone
-# call. Brevity is driven mainly by the prompt; this just prevents runaway output. Generous
-# enough not to truncate normal replies or tool-call arguments.
-_MAX_REPLY_TOKENS = 300
 
 
 @lru_cache(maxsize=1)
@@ -35,68 +26,24 @@ def _default_prompt() -> str:
     try:
         return _PROMPT_PATH.read_text(encoding="utf-8")
     except Exception:
-        agent = settings.VOICE.get("DEFAULT_AGENT_NAME", "Alex")
-        biz = settings.VOICE.get("DEFAULT_BUSINESS_NAME", "our office")
-        return f"You are {agent}, a friendly assistant for {biz}."
+        return "You are Hailey, a friendly real estate scheduling assistant for Jahid Khan."
 
 
-_UNSET = object()
-
-# NAME GUARDRAIL as a code guarantee (not just a prompt request): a small model still occasionally
-# tacks the caller's name on as an address tag ("Thanks, Lena." / "Great question, John!"), which
-# sounds robotic. We strip the "<comma> <FirstName>" address form when it sits at a clause boundary.
-# A leading greeting/identify use has the name BEFORE the comma ("Hi Lena,", "Lena, can you…") or no
-# comma ("speaking with Lena?"), so those are left untouched.
-import re as _re
-
-
-def _scrub_name_tic(text: str, first_name: str) -> str:
-    if not first_name or not text:
-        return text
-    name = _re.escape(first_name)
-    # ", <FirstName>" immediately followed by end-of-clause punctuation, a dash, or end of string.
-    pat = _re.compile(rf",\s+{name}\b(?=\s*(?:[.!?,;:]|[—–-]|$))", _re.I)
-    return pat.sub("", text)
-
-
-def _base_prompt(tenant=None, prompt_obj=_UNSET) -> str:
-    """Base prompt for the LIVE call, most-specific first:
-      tenant's active AgentPrompt (A/B-selected)  →  TenantConfig.agent_prompt  →  bundled default.
-    Wiring active_prompt() in here is what makes a tenant's own prompt actually reach the
-    realtime/relay conversation — previously it was only consulted for provider dial config.
-    Pass `prompt_obj` (the ALREADY-selected AgentPrompt, or None) to avoid re-rolling a weighted A/B
-    choice — so the version recorded on the CallLog matches the one actually used."""
-    if prompt_obj is _UNSET:
-        prompt_obj = tenancy.active_prompt(tenant)
-    if prompt_obj and getattr(prompt_obj, "content", ""):
-        return prompt_obj.content
+def _base_prompt(tenant=None) -> str:
+    """Per-tenant agent prompt (TenantConfig.agent_prompt), else the bundled default."""
     cfg = tenancy.config_for(tenant)
     if cfg and cfg.agent_prompt:
         return cfg.agent_prompt
     return _default_prompt()
 
 
-@lru_cache(maxsize=4)
-def _client_for_key(key: str):
-    """One reusable OpenAI client per key. Reusing it keeps the HTTPS connection pool warm so we
-    do a TLS handshake once (not every turn) — critical on a flaky network where a fresh handshake
-    per turn intermittently times out and drops the call. Generous connect/read budgets + extra
-    retries ride out transient blips; the SDK is thread-safe so the threadpool can share it."""
-    import httpx
+def _client():
     from openai import OpenAI
 
-    return OpenAI(
-        api_key=key,
-        timeout=httpx.Timeout(25.0, connect=10.0),  # was ~5s connect default → too tight on slow TLS
-        max_retries=4,                                # was 2
-    )
-
-
-def _client():
     key = tenancy.openai_key()
     if not key:
         raise RuntimeError("OPENAI_API_KEY is not configured")
-    return _client_for_key(key)
+    return OpenAI(api_key=key)
 
 
 def _tz_for(tenant) -> str:
@@ -116,8 +63,8 @@ def _substitutions(lead: Lead | None, tenant) -> dict:
                              if lead and lead.service_interest else "your inquiry"),
         "email": (lead.email if lead and lead.email else "your email on file"),
         "phone": (lead.phone if lead and lead.phone else "your number"),
-        "business_name": (cfg.business_name if cfg and cfg.business_name else settings.VOICE.get("DEFAULT_BUSINESS_NAME", "our office")),
-        "agent_name": (cfg.agent_name if cfg and cfg.agent_name else settings.VOICE.get("DEFAULT_AGENT_NAME", "Alex")),
+        "business_name": (cfg.business_name if cfg and cfg.business_name else "our team"),
+        "agent_name": (cfg.agent_name if cfg and cfg.agent_name else "Hailey"),
         "transfer_number_default": transfer_default,
         "transfer_number_fallback": settings.TRANSFER_NUMBER_FALLBACK,
     }
@@ -138,15 +85,11 @@ def _next_slots_line(lead, tenant, tz) -> str:
 
         event_type = _event_type_for_lead(lead)
         now = djtz.now()
-        # Never proactively OFFER a slot sooner than the sales floor (day after tomorrow, per the
-        # scheduling rules) — otherwise the injected openings contradict the prompt's stated
-        # earliest-consultation policy and the agent offers a same-/next-day time it shouldn't.
-        floor = (now.astimezone(ZoneInfo(tz)) + timedelta(days=2)).replace(
-            hour=0, minute=0, second=0, microsecond=0)
-        # tenant= is required — without it the offered openings can leak another tenant's calendar.
-        slots = scheduling.get_slots(event_type, tz, floor, now + timedelta(days=14), limit=3, tenant=tenant)
+        slots = scheduling.get_slots(event_type, tz, now, now + timedelta(days=14), limit=3,
+                                     tenant=tenant)
         if slots:
-            pretty = ", ".join(s.strftime("%a %b %d at %I:%M %p").replace(" 0", " ") for s in slots)
+            pretty = ", ".join(f"{s.strftime('%a %b %d at %I:%M %p').replace(' 0', ' ')} {s.strftime('%Z')}"
+                               for s in slots)
             return f"- The next real openings are: {pretty}. Offer these (or call check_availability for more)."
     except Exception:
         logger.exception("next-slot injection failed")
@@ -154,7 +97,10 @@ def _next_slots_line(lead, tenant, tz) -> str:
 
 
 def _date_context(lead, tenant) -> str:
-    """Inject a real dated calendar + openings so the model never miscomputes a weekday."""
+    """Inject a real dated calendar + openings so the model never miscomputes a weekday.
+    The calendar is in the BUSINESS timezone (all appointments are booked in it); when the
+    caller's own timezone differs, their local 'now' is stated too so 'today'/'tomorrow'
+    from the caller's mouth is not resolved a day off."""
     tz = _tz_for(tenant)
     now = djtz.now().astimezone(ZoneInfo(tz))
     rows = []
@@ -163,13 +109,31 @@ def _date_context(lead, tenant) -> str:
         tag = " (today)" if i == 0 else " (tomorrow)" if i == 1 else ""
         rows.append(f"  - {d.strftime('%A %Y-%m-%d')}{tag}")  # e.g. "Thursday 2026-06-25"
     calendar = "\n".join(rows)
+
+    caller_line = ""
+    lead_tz = (getattr(lead, "timezone", "") or "") if lead is not None else ""
+    if lead_tz and lead_tz != tz:
+        try:
+            caller_now = djtz.now().astimezone(ZoneInfo(lead_tz))
+            caller_line = (
+                f"- The CALLER is in {lead_tz}: for them it is currently "
+                f"{caller_now.strftime('%A, %B %d, %I:%M %p')}. Their \"today\"/\"tomorrow\" may be a "
+                f"DIFFERENT date than the business calendar below — always confirm the concrete "
+                f"date, and state appointment times in {tz} plus their local equivalent.\n"
+            )
+        except Exception:
+            caller_line = ""
+
     return (
-        f"## Date & time reference — BUSINESS timezone (every time you offer or book is in THIS "
-        f"zone; always say the zone out loud, e.g. \"2 PM Eastern\"): {tz}\n"
+        f"## Date & time reference — business timezone: {tz} (all appointments are in this zone)\n"
         f"- Right now it is {now.strftime('%A, %B %d, %Y, %I:%M %p')} ({tz}).\n"
+        f"{caller_line}"
         f"- Use ONLY these exact weekday↔date pairs. NEVER work out a day of the week yourself:\n"
         f"{calendar}\n"
         f"{_next_slots_line(lead, tenant, tz)}\n"
+        f"- \"next <weekday>\" means that weekday of NEXT week — the SECOND matching row in the list "
+        f"(e.g. if today is Wednesday and Friday appears twice, \"next Friday\" is the later one). "
+        f"ALWAYS repeat the full date back to confirm: \"that's Friday, July 17th — is that right?\"\n"
         f"- When the caller says \"today\", \"tomorrow\", or a weekday, look it up in the list above to "
         f"get the concrete YYYY-MM-DD and always state the matching day name from the list (do not "
         f"guess). NEVER output a literal placeholder like {{{{tomorrow_date}}}}. Always call "
@@ -192,7 +156,7 @@ def _script_context(script: dict | None) -> str:
         lines.extend(f"  - {q}" for q in questions)
     objections = (script.get("objections") or [])[:6]
     if objections:
-        lines.append("- OBJECTION HANDLING for THIS lead — run each through the reply shape (acknowledge, reflect, one safe next step); these ADD to the baseline playbook. Still NO legal/tax/financial advice, no prices or numbers:")
+        lines.append("- If the caller pushes back, respond to the point (still NO legal/tax/financial advice):")
         for o in objections:
             if isinstance(o, dict):
                 lines.append(f"  - If they say \"{o.get('trigger', '')}\": {o.get('response', '')}")
@@ -204,35 +168,23 @@ def _script_context(script: dict | None) -> str:
 
 
 def _kb_facts(tenant, limit_chars: int = 3200) -> str:
-    """Approved facts to inline directly in the prompt so the agent answers common questions
-    WITHOUT a slow lookup_info round-trip. Pulls from ALL of the tenant's good sources — the
-    onboarding business facts + curated FAQ first, then uploaded docs / website text — skipping
-    bot-check junk and the compliance guardrails (which already live in the prompt), and
-    de-duplicating. Bypasses similarity scoring: a broad query can fall below min_score, so for a
-    small curated KB we just give the agent the facts up front."""
+    """Approved KB facts to inline in the prompt. Bypasses similarity scoring (a broad query can fall
+    below min_score) — for a small KB we just include the curated FAQ/compliance chunks directly so
+    the agent can always answer service-area / services / contact questions."""
     if tenant is None:
         return ""
     try:
         from crm.models import KnowledgeChunk
-        from voice.rag import is_low_value_text
 
-        # Priority: the tenant's OWN business facts + curated FAQ lead, then everything else.
-        priority = {"business_facts": 0, "faq.md": 1}
-        rows = list(
-            KnowledgeChunk.objects.filter(tenant=tenant)
-            .exclude(source="compliance.md")   # guardrails are already in the prompt
-            .values_list("source", "text")
-        )
-        rows.sort(key=lambda r: priority.get(r[0], 5))
-        out, total, seen = [], 0, set()
-        for _source, txt in rows:
+        # Only the curated FAQ chunks — NOT compliance guardrails, and NOT noisy website crawl text
+        # (SPA sites yield near-empty chunks). Core facts also live in the prompt's "About" block.
+        qs = KnowledgeChunk.objects.filter(tenant=tenant)
+        rows = list(qs.filter(source="faq.md").values_list("text", flat=True))
+        out, total = [], 0
+        for txt in rows:
             t = (txt or "").strip()
-            if not t or is_low_value_text(t):   # skip empty / bot-check interstitial text
+            if not t:
                 continue
-            key = " ".join(t.split()).lower()
-            if key in seen:
-                continue
-            seen.add(key)
             out.append(t)
             total += len(t)
             if total >= limit_chars:
@@ -275,23 +227,43 @@ def _history_context(lead) -> str:
             "naturally, don't re-qualify from scratch)\n" + "\n".join(lines))
 
 
-def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None, prompt_obj=_UNSET) -> str:
-    """Rendered prompt: placeholders substituted + concrete date context + caller context.
-    `prompt_obj` is the already-selected AgentPrompt (or None); passing it avoids re-rolling A/B."""
-    subs = _substitutions(lead, tenant)
-    base = _render(_base_prompt(tenant, prompt_obj), subs)
+def _direction_context(direction: str) -> str:
+    """Who called whom — decides the conversation flow. Without this the model can slip
+    into receptionist mode ('how can I help you today?') on a call WE placed."""
+    if direction == "inbound":
+        return (
+            "## THIS IS AN INBOUND CALL — the customer called US.\n"
+            "Follow the INCOMING CALL FLOW: greet warmly, find out what they need, and help."
+        )
+    return (
+        "## THIS IS AN OUTBOUND CALL — YOU placed this call; the customer did NOT call you.\n"
+        "- NEVER ask \"how can I help you?\" / \"how can I assist you today?\" — that is for "
+        "inbound calls only. YOU know exactly why you're calling.\n"
+        "- YOU lead the conversation: state why you're calling (their real estate inquiry), "
+        "confirm their interest, and steer every turn toward booking the consultation "
+        "(follow the OUTGOING CALL FLOW).\n"
+        "- If the caller says something generic (\"hello\", \"yeah\", \"okay\"), do not stall — "
+        "restate your purpose in one short sentence and ask ONE concrete scheduling question, "
+        "e.g. \"I'm calling to set up your free consultation with Jahid — would later this week "
+        "or early next week suit you better?\""
+    )
 
-    ctx = ["", _date_context(lead, tenant), "", "## Known caller context (use naturally; phone is the identifier)"]
+
+def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None,
+                  direction: str = "outbound") -> str:
+    """Rendered prompt: placeholders substituted + concrete date context + caller context."""
+    subs = _substitutions(lead, tenant)
+    base = _render(_base_prompt(tenant), subs)
+
+    ctx = ["", _direction_context(direction), "", _date_context(lead, tenant), "",
+           "## Known caller context (use naturally; phone is the identifier)"]
     if lead:
         ctx.append(f"- name: {lead.full_name or '(unknown — ask for it)'}")
         ctx.append(f"- phone: {lead.phone or '(unknown)'}")
         ctx.append(f"- email: {lead.email or '(unknown)'}")
         ctx.append(f"- service interest: {lead.get_service_interest_display() if lead.service_interest else '(unknown — ask)'}")
-        
-        if getattr(lead, "source", "") == "inbound_call" and getattr(lead, "status", "") == "new":
-            ctx.append("- 🚨 IMPORTANT: This is a NEW INBOUND CALL. The caller initiated this call to you. Greet them warmly, ask for their name, and find out how you can help them today.")
     else:
-        ctx.append("- 🚨 IMPORTANT: This is a NEW INBOUND CALL. (no caller record yet — greet warmly and ask for their name and what they need)")
+        ctx.append("- (no caller record yet — greet warmly and ask for their name and what they need)")
     history_block = _history_context(lead)
     if history_block:
         ctx.append("")
@@ -309,15 +281,8 @@ def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None, pr
                    "(do NOT say you don't know if the answer is here):")
         ctx.append(facts)
         ctx.append("")
-    ctx.append("## How to speak (this is a live phone call — CRITICAL)\n"
-               "- Keep EVERY reply to 1–2 short sentences. Aim for under 30 words. Never deliver a "
-               "paragraph.\n"
-               "- Ask ONE question at a time, then stop and let them answer.\n"
-               "- Sound like a warm human on the phone — contractions, plain words, no bullet points "
-               "or lists read aloud, no markdown.\n"
-               "- If you didn't understand, say a brief natural line like \"Sorry, could you say that "
-               "again?\" — don't over-explain.\n"
-               "- Never invent availability; use the scheduling tools.")
+    ctx.append("Speak in short, clear, natural spoken sentences — one idea per sentence (this is a "
+               "phone call). Never invent availability; use the scheduling tools.")
     ctx.append("For factual questions, answer from the Approved facts above. If something isn't "
                "covered there, call `lookup_info` and answer only from what it returns. Give NO "
                "legal, tax, mortgage, valuation, or price advice; offer to have the team confirm.")
@@ -346,32 +311,19 @@ def _resolve_call_script(session, lead) -> dict:
 
 def init_session(session):
     """Seed the OpenAI message list with the system prompt for this call's lead."""
+    import hashlib
+
     tenant = tenancy.resolve_tenant(getattr(session, "tenant_id", None))
     lead = tools.get_lead(session)
     script = _resolve_call_script(session, lead)
     if hasattr(session, "script"):
         session.script = script
-    if hasattr(session, "first_name"):
-        session.first_name = (lead.first_name if lead and lead.first_name else "")
-    # Select the A/B prompt ONCE and record which version this call used (for per-version outcome
-    # reporting). Passing the object down avoids re-rolling the weighted choice in _base_prompt.
-    prompt_obj = tenancy.active_prompt(tenant)
-    if hasattr(session, "prompt_id"):
-        session.prompt_id = getattr(prompt_obj, "id", None)
-    session.messages = [{"role": "system",
-                         "content": system_prompt(lead, tenant, script=script, prompt_obj=prompt_obj)}]
-    # The caller ALREADY heard the welcome greeting (the provider speaks welcomeGreeting before
-    # the WS opens). Seed it as the assistant's first turn so the model KNOWS it has greeted and
-    # continues the conversation — instead of opening with a second greeting/introduction, which
-    # made the first two lines both greetings. It also keeps the saved transcript complete.
-    try:
-        greet = tenancy.greeting(tenant, lead)
-        if greet:
-            session.messages.append({"role": "assistant", "content": greet})
-            if hasattr(session, "transcript") and isinstance(session.transcript, list):
-                session.transcript.append(("assistant", greet))
-    except Exception:
-        logger.exception("greeting seed failed")
+    prompt = system_prompt(lead, tenant, script=script,
+                           direction=getattr(session, "direction", "") or "outbound")
+    session.messages = [{"role": "system", "content": prompt}]
+    # Decision trace (Part P2.4): tie the call to the exact prompt text that was live.
+    if hasattr(session, "llm_meta"):
+        session.llm_meta["prompt_version"] = hashlib.sha256(prompt.encode()).hexdigest()[:12]
 
 
 def _meter_tokens(session, resp):
@@ -400,36 +352,26 @@ def respond(session, user_text: str) -> str:
     session.messages.append({"role": "user", "content": user_text})
     session.transcript.append(("user", user_text))
 
-    # DNC safety net — honor a do-not-call at the CODE level, the moment they say it, so compliance
-    # never depends on the small model remembering to act (send_notification does not suppress).
-    try:
-        tools.maybe_honor_dnc(session, user_text)
-    except Exception:
-        logger.exception("DNC safety-net check failed")
-
     client = _client()
     model = tenancy.openai_model()
-
-    # Newer OpenAI "reasoning" models (gpt-5.x, o-series) speak a different dialect: they reject
-    # `temperature` and `max_tokens`, use `max_completion_tokens`, and take a `reasoning_effort`.
-    # Keep reasoning minimal so a live phone call stays responsive (thinking = latency + tokens).
-    is_reasoning = model.startswith(("gpt-5", "o1", "o3", "o4"))
-    create_kwargs = dict(
-        model=model,
-        messages=session.messages,  # same list object — tool-hop appends are picked up
-        tools=tools.OPENAI_TOOLS,
-    )
-    if is_reasoning:
-        # gpt-5.x uses max_completion_tokens (not max_tokens) and rejects `temperature`. It also
-        # rejects `reasoning_effort` alongside function tools in /chat/completions ("use the
-        # Responses API"), so we omit it and let the model use its default reasoning.
-        create_kwargs["max_completion_tokens"] = _MAX_REPLY_TOKENS
-    else:
-        create_kwargs["temperature"] = 0.5
-        create_kwargs["max_tokens"] = _MAX_REPLY_TOKENS  # concise-reply backstop
+    meta = getattr(session, "llm_meta", None)
+    if meta is not None:
+        meta["model"] = model
 
     for _ in range(_MAX_TOOL_HOPS):
-        resp = client.chat.completions.create(**create_kwargs)
+        import time as _time
+
+        _t0 = _time.monotonic()
+        resp = client.chat.completions.create(
+            model=model,
+            messages=session.messages,
+            tools=tools.OPENAI_TOOLS,
+            temperature=0.5,
+        )
+        if meta is not None:
+            meta["turns"] = meta.get("turns", 0) + 1
+            meta["llm_latency_ms_total"] = (meta.get("llm_latency_ms_total", 0)
+                                            + int((_time.monotonic() - _t0) * 1000))
         _meter_tokens(session, resp)
         msg = resp.choices[0].message
 
@@ -445,7 +387,7 @@ def respond(session, user_text: str) -> str:
                     args = json.loads(tc.function.arguments or "{}")
                 except json.JSONDecodeError:
                     args = {}
-                result = tools.run_tool(session, tc.function.name, args)
+                result = tools.run_tool(session, tc.function.name, args, tool_call_id=tc.id)
                 session.messages.append({
                     "role": "tool", "tool_call_id": tc.id, "content": result,
                 })
@@ -456,13 +398,11 @@ def respond(session, user_text: str) -> str:
             # No speakable content (e.g. whitespace-only / a dropped tool result). Re-prompt
             # briefly rather than send an empty token to TTS (which dead-airs the call).
             text = "Sorry, I didn't catch that — could you say that again?"
-        else:
-            text = _scrub_name_tic(text, getattr(session, "first_name", ""))
         session.messages.append({"role": "assistant", "content": text})
         session.transcript.append(("assistant", text))
         return text
 
-    fallback = "Let me have someone from the team follow up with you. Thanks for your time!"
+    fallback = "Let me have someone from Jahid's team follow up with you. Thanks for your time!"
     session.transcript.append(("assistant", fallback))
     return fallback
 
@@ -474,6 +414,9 @@ def apply_interrupt(session, utterance_until_interrupt: str) -> None:
     isn't a plain assistant reply (e.g. the caller cut in during the welcome greeting, which
     is TwiML-driven and not part of session.messages)."""
     spoken = (utterance_until_interrupt or "").strip()
+    meta = getattr(session, "llm_meta", None)
+    if meta is not None:
+        meta["interruptions"] = meta.get("interruptions", 0) + 1
 
     # Find the last assistant message that carries spoken content (skip tool-call turns).
     idx = None
@@ -486,14 +429,8 @@ def apply_interrupt(session, utterance_until_interrupt: str) -> None:
         return
 
     full = (session.messages[idx].get("content") or "").strip()
-    if not spoken or spoken == full:
+    if spoken == full:
         return  # caller barged in after the agent had finished — nothing was cut off
-    # Only trim if what was heard is an actual PREFIX of this reply (the caller barged in partway
-    # through IT). A non-prefix `spoken` came from a different utterance — e.g. an un-interruptible
-    # "thinking" filler the provider still reported — and must NEVER overwrite the real reply's
-    # content/transcript (that would make the model think it said the filler and repeat the turn).
-    if not full.lower().startswith(spoken.lower()):
-        return
     session.messages[idx]["content"] = spoken
 
     # Keep the saved transcript faithful too: the trailing assistant line is this same turn.

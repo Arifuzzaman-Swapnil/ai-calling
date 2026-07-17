@@ -40,26 +40,6 @@ def embed_one(text: str) -> list[float]:
 
 MIN_CHUNK_CHARS = 40  # junk filter: drop nav crumbs / empty fragments
 
-# Signals that a "page" is a bot-check / JS-gate interstitial (e.g. Cloudflare "verify you're
-# human") or otherwise not real business content. Ingesting it teaches the agent nothing and
-# pollutes answers, so we skip such text at ingestion time AND keep it out of the inlined facts.
-_BOTWALL_PAT = re.compile(
-    r"verify(?:ing)?\s+you'?re\s+human|checking\s+your\s+browser|protected\s+against\s+bots|"
-    r"verification\s+provided\s+by|\bray\s*id\b|just\s+a\s+moment\.{0,3}$|attention\s+required|"
-    r"enable\s+javascript|please\s+enable\s+cookies|human\s+verification|connection\s+verification|"
-    r"digital\s+sentinel|access\s+denied",
-    re.I,
-)
-
-
-def is_low_value_text(text: str) -> bool:
-    """True if text looks like a bot-check/JS-gate interstitial or is too short to be useful.
-    Shared by ingestion (skip + warn) and prompt fact-inlining (never surface junk)."""
-    t = (text or "").strip()
-    if len(t) < MIN_CHUNK_CHARS:
-        return True
-    return bool(_BOTWALL_PAT.search(t))
-
 
 def chunk_text(text: str, max_chars: int = 600, overlap: int = 80) -> list[str]:
     """Split prose into ~max_chars chunks on paragraph/sentence boundaries, with small

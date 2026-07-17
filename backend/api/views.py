@@ -17,7 +17,12 @@ from datetime import datetime, timedelta
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import generics, status
-from rest_framework.decorators import api_view, permission_classes, throttle_classes
+from rest_framework.decorators import (
+    api_view,
+    authentication_classes,
+    permission_classes,
+    throttle_classes,
+)
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
@@ -44,15 +49,12 @@ from crm.serializers import (
     AppointmentSerializer,
     GoogleEventSerializer,
     IntakeSerializer,
-    LeadBinSerializer,
     LeadDetailSerializer,
-    LeadEditSerializer,
     LeadListSerializer,
     LeadSummarySerializer,
     TaskSerializer,
     TimeOffSerializer,
 )
-from tenants.permissions import IsTenantAdmin
 from crm.services import booking, google_calendar, scheduling
 from crm.services.lead_score import score_lead
 from crm.services.retell import trigger_outbound_call
@@ -100,13 +102,40 @@ def _resolve_intake_tenant(request):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def health(request):
-    try:
-        from django.db import connection
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT 1")
-    except Exception as e:
-        return Response({"status": "error", "db_error": str(e)}, status=503)
     return Response({"status": "ok"})
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def health_workers(request):
+    """Readiness probe for the Celery worker pool. In production, background work (SMS,
+    email, Google Calendar, call recording) only actually runs on a worker — CELERY_ENABLED
+    is enforced at settings load (see config/settings.py), but that only proves the *flag*
+    is set, not that a worker is actually alive and reachable. This is the runtime check:
+    ops can alert on it continuously, unlike a one-time boot check."""
+    from django.conf import settings as dj_settings
+
+    if not dj_settings.CELERY_ENABLED:
+        # Eager mode (dev): "healthy" in the sense that dispatched work does run, just
+        # inline rather than on a worker. Distinct from the production-required case above.
+        return Response({"healthy": True, "celery_enabled": False, "workers": []})
+
+    from config.celery import app as celery_app
+
+    try:
+        pong = celery_app.control.inspect(timeout=2.0).ping() or {}
+    except Exception as exc:
+        logger.warning("Celery worker health check failed: %s", exc)
+        return Response(
+            {"healthy": False, "celery_enabled": True, "workers": [], "error": str(exc)},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    workers = list(pong.keys())
+    healthy = bool(workers)
+    return Response(
+        {"healthy": healthy, "celery_enabled": True, "workers": workers},
+        status=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
 
 
 # ───────────────────────── intake ─────────────────────────
@@ -140,6 +169,12 @@ def leads_intake(request):
             status=status.HTTP_200_OK,
         )
 
+    # Suppression check (Part P1.11): a purged DNC number re-entering via any intake path
+    # is created as DNC-from-birth with every consent stripped — it can never be dialed.
+    from crm.models import SuppressedNumber
+
+    suppressed = SuppressedNumber.is_suppressed(phone, tenant=tenant)
+
     lead = Lead.objects.create(
         tenant=tenant,
         first_name=data["first_name"],
@@ -154,13 +189,21 @@ def leads_intake(request):
         listing_url=data["listing_url"],
         utm_source=data["utm_source"],
         utm_campaign=data["utm_campaign"],
-        voice_consent=data["voice_consent"],
-        sms_consent=data["sms_consent"],
-        email_consent=data["email_consent"],
+        voice_consent=False if suppressed else data["voice_consent"],
+        sms_consent=False if suppressed else data["sms_consent"],
+        email_consent=False if suppressed else data["email_consent"],
+        is_dnc=suppressed,
+        status="dnc" if suppressed else "new",
         timezone=infer_timezone(phone) or "",
     )
 
     call_result = {"started": False, "reason": "call_now disabled"}
+    if suppressed:
+        return Response(
+            {"lead": LeadSummarySerializer(lead).data,
+             "call": {"started": False, "reason": "number is on the suppression list"}},
+            status=status.HTTP_201_CREATED,
+        )
     if data["call_now"]:
         call_result = trigger_outbound_call(lead, call_type="qualify")
 
@@ -206,10 +249,16 @@ def retell_webhook(request):
         return Response({"received": event}, status=status.HTTP_200_OK)
 
     call_id = call.get("call_id", "")
-    lead_id = (call.get("metadata") or {}).get("lead_id")
-    lead = Lead.objects.filter(id=lead_id).first()
+    metadata = call.get("metadata") or {}
+    lead_id = metadata.get("lead_id")
+    tenant_id = metadata.get("tenant_id") or None
+    lead_qs = Lead.objects.filter(id=lead_id)
+    if tenant_id:
+        lead_qs = lead_qs.filter(tenant_id=tenant_id)
+    lead = lead_qs.first()
     if not lead:
-        logger.warning("Retell webhook for unknown lead_id=%s call=%s", lead_id, call_id)
+        logger.warning("Retell webhook for unknown lead_id=%s tenant_id=%s call=%s",
+                       lead_id, tenant_id, call_id)
         return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
 
     analysis = call.get("call_analysis", {}) or {}
@@ -235,8 +284,7 @@ def retell_webhook(request):
     )
 
     # Map structured fields back onto the lead where present.
-    from crm.services.extract import apply_collected_to_lead
-    apply_collected_to_lead(lead, collected)
+    _apply_collected_to_lead(lead, collected)
 
     # Score + status (spec §12).
     scored = score_lead(disposition=disposition, collected=collected)
@@ -249,13 +297,6 @@ def retell_webhook(request):
 
     # Messaging side effects (spec §10).
     _post_call_messaging(lead, disposition)
-    
-    # AI Quality Scoring (Phase 5)
-    try:
-        from crm.tasks_analysis import run_call_analysis
-        run_call_analysis(call_log.id)
-    except Exception:
-        logger.exception("Failed to dispatch analyze_call_quality for %s", call_log.id)
 
     return Response(
         {"ok": True, "lead_id": lead.id, "score": scored["urgency_score"], "disposition": disposition},
@@ -296,7 +337,215 @@ def telnyx_webhook(request):
             else:
                 call.status = "ended"
                 call.save(update_fields=["status"])
+    elif event == "call.recording.saved" and call_id:
+        _handle_recording_saved("telnyx", request, payload)
     return Response({"received": event}, status=status.HTTP_200_OK)
+
+
+# ───────────────────────── call recording webhooks ─────────────────────────
+
+def _handle_recording_saved(provider: str, request, payload: dict = None) -> None:
+    """Shared by both providers' recording-finished webhooks. We don't trust the carrier's
+    own call-id fields for reconciliation (Telnyx exposes two different ids for the same
+    call) — instead we resolve via OUR OWN `call_sid`/`lead_id` query params, stamped onto
+    the callback URL when the recording was started (voice/recording.py:_callback_url)."""
+    from voice import tenancy
+    from voice.recording import find_call_log, store_recording
+
+    call_sid = request.query_params.get("call_sid", "")
+    lead_id = request.query_params.get("lead_id") or None
+    if not call_sid:
+        return
+    call_log = find_call_log(provider, call_sid, lead_id=lead_id)
+    if not call_log:
+        logger.warning("Recording webhook: no CallLog match for %s:%s (lead_id=%s)",
+                       provider, call_sid, lead_id)
+        return
+
+    if provider == "twilio":
+        recording_url = request.data.get("RecordingUrl", "")
+        if not recording_url:
+            return
+        account_sid, auth_token, _from = tenancy.twilio_creds(call_log.tenant)
+        store_recording(call_log, recording_url + ".mp3", auth=(account_sid, auth_token))
+    else:
+        # Telnyx's recording-saved payload shape — defensive lookup across the field names
+        # documented across API versions; verify against the live payload during setup.
+        urls = (payload or {}).get("recording_urls") or (payload or {}).get("public_recording_urls") or {}
+        recording_url = urls.get("mp3") or (payload or {}).get("recording_url", "")
+        if not recording_url:
+            logger.warning("Telnyx recording.saved: no download URL in payload for call %s", call_sid)
+            return
+        # Confirmed live: Telnyx's mp3 url is a pre-signed S3 URL (self-authenticating via its
+        # query string) — sending a Telnyx Bearer header alongside it makes S3 reject the
+        # request with 400 (conflicting auth), so no headers here.
+        store_recording(call_log, recording_url)
+
+
+_SMS_TERMINAL_STATUSES = ("delivered", "undelivered", "failed", "sent")
+
+
+def _apply_sms_status(provider_sid: str, sms_status: str) -> None:
+    """Shared by both carriers' delivery webhooks (Part P1.12/Phase 6): flips
+    Message.status to the carrier's final word by provider_sid. Unknown sids are logged,
+    not errored — a webhook for a message this instance never sent (different env,
+    replayed test event) must not 500."""
+    sms_status = (sms_status or "").lower()
+    if not (provider_sid and sms_status in _SMS_TERMINAL_STATUSES):
+        return
+    updated = Message.objects.filter(provider_sid=provider_sid).update(status=sms_status)
+    if not updated:
+        logger.info("SMS status callback for unknown provider_sid %s", provider_sid)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def sms_status_webhook_twilio(request):
+    """Twilio SMS status callback (Part P1.12): flips Message.status to the carrier's
+    final word (delivered/undelivered/failed) by MessageSid."""
+    if not verify_twilio_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    _apply_sms_status(request.data.get("MessageSid", ""), request.data.get("MessageStatus", ""))
+    return Response({"received": True}, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def sms_status_webhook_telnyx(request):
+    """Telnyx SMS delivery webhook (Phase 6 follow-up to P1.12): same shape as the call-
+    events webhook — {"data": {"event_type", "payload": {"id", "to", "status", ...}}},
+    Ed25519-signed. Telnyx's terminal statuses map 1:1 onto ours (delivered/undelivered/
+    sent/failed) so no translation table is needed."""
+    if not verify_telnyx_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    data = (request.data or {}).get("data", {}) or {}
+    payload = data.get("payload", {}) or {}
+    _apply_sms_status(payload.get("id", ""), payload.get("status", ""))
+    return Response({"received": data.get("event_type", "")}, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def recording_webhook_twilio(request):
+    """Twilio's recording-status-callback — fired once a call recording finishes processing."""
+    if not verify_twilio_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    if request.data.get("RecordingStatus", "completed") == "completed":
+        _handle_recording_saved("twilio", request)
+    return Response({"received": True}, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def recording_webhook_telnyx(request):
+    """Telnyx TeXML RecordingStatusCallback — the URL voice/recording.py stamps when starting
+    a recording. Rather than parsing the callback's own payload shape (which drifts between
+    Telnyx API versions), reuse the verified pull path: list the call's recordings and
+    download the pre-signed mp3. Redundant with the relay's post-hangup poll — whichever
+    runs first wins, the other no-ops on recording_file."""
+    if not verify_telnyx_webhook(request):
+        return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    call_sid = request.query_params.get("call_sid", "")
+    lead_id = request.query_params.get("lead_id") or None
+    if call_sid:
+        # Dispatched to a worker, not run inline — this poll can take up to 15s and the
+        # carrier expects a prompt 200 (a slow webhook response risks it retrying us).
+        from voice.recording import fetch_telnyx_recording_task
+
+        fetch_telnyx_recording_task.apply_async(
+            args=(call_sid,), kwargs={"lead_id": lead_id, "timeout_s": 15},
+            task_id=f"fetch-recording:telnyx:{call_sid}",
+        )
+    return Response({"received": True}, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def call_recording(request, pk):
+    """Stream a call's recorded audio to an authenticated dashboard user (tenant-scoped).
+
+    Supports single-range HTTP Range requests (bytes=start-end → 206 + Content-Range) so
+    a long recording is seekable in the player without downloading the whole file
+    (Part P1.10). Anything but a well-formed single range falls back to the full 200."""
+    import re
+
+    from django.http import FileResponse, HttpResponse
+
+    tenant = require_tenant(request)
+    call = CallLog.objects.filter(pk=pk, tenant=tenant).first()
+    if not call or not call.recording_file:
+        return Response({"error": "no recording available"}, status=status.HTTP_404_NOT_FOUND)
+
+    size = call.recording_file.size
+    range_match = re.fullmatch(r"bytes=(\d*)-(\d*)", request.META.get("HTTP_RANGE", "").strip())
+    if range_match and range_match.group(1):
+        start = int(range_match.group(1))
+        end = min(int(range_match.group(2)), size - 1) if range_match.group(2) else size - 1
+        if start >= size or start > end:
+            resp = HttpResponse(status=416)
+            resp["Content-Range"] = f"bytes */{size}"
+            return resp
+        fh = call.recording_file.open("rb")
+        fh.seek(start)
+        data = fh.read(end - start + 1)
+        fh.close()
+        resp = HttpResponse(data, status=206, content_type="audio/mpeg")
+        resp["Content-Range"] = f"bytes {start}-{end}/{size}"
+        resp["Content-Length"] = str(len(data))
+        resp["Accept-Ranges"] = "bytes"
+        return resp
+
+    resp = FileResponse(call.recording_file.open("rb"), content_type="audio/mpeg")
+    resp["Accept-Ranges"] = "bytes"
+    return resp
+
+
+# ───────────────────────── voice sample generation (Settings preview) ─────────────────────────
+
+def _start_sample_recording(call_sid: str) -> None:
+    """Best-effort: arm Telnyx call recording for a `generate_voice_samples` call, called from
+    sample_twiml right as Telnyx fetches the TwiML — the one moment we KNOW the call is
+    genuinely answered (Telnyx only fetches TeXML once a call is in-progress), so this is more
+    reliable than the calling script guessing timing from a separate process."""
+    import requests
+    from django.conf import settings
+
+    try:
+        cfg = settings.TELNYX
+        account_sid = cfg.get("ACCOUNT_SID", "")
+        if not (cfg.get("API_KEY") and account_sid):
+            return
+        url = f"https://api.telnyx.com/v2/texml/Accounts/{account_sid}/Calls/{call_sid}/Recordings.json"
+        requests.post(
+            url, headers={"Authorization": f"Bearer {cfg['API_KEY']}"},
+            json={"RecordingChannels": "single"}, timeout=10,
+        )
+    except Exception:
+        logger.exception("sample recording-start failed for call %s", call_sid)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
+def sample_twiml(request):
+    """Static TwiML/TeXML for `generate_voice_samples`: speak one fixed line in the given
+    voice, then hang up. No ConversationRelay — this is a one-shot announcement, not a
+    conversation, so the `generate_voice_samples` command can record exactly what the voice
+    sounds like without needing the relay/OpenAI stack running."""
+    from django.http import HttpResponse
+
+    from voice.twiml_safe import SAFE_HANGUP, is_known_voice, sample_twiml_xml
+
+    voice = request.GET.get("voice", "")
+    text = request.GET.get("text", "Hello.")
+    call_sid = request.GET.get("call_sid", "") or request.POST.get("CallSid", "")
+    # Validate before the Telnyx side effect — this endpoint is public and unsigned, so
+    # an unknown voice must not still buy an authenticated call to the carrier's API.
+    if not is_known_voice(voice):
+        logger.warning("sample_twiml: unknown voice id %r", voice[:80])
+        return HttpResponse(SAFE_HANGUP, content_type="text/xml")
+    if call_sid:
+        _start_sample_recording(call_sid)
+    return HttpResponse(sample_twiml_xml(voice, text), content_type="text/xml")
 
 
 def _infer_disposition(analysis: dict) -> str:
@@ -304,6 +553,23 @@ def _infer_disposition(analysis: dict) -> str:
     if analysis.get("call_successful") is False:
         return Disposition.NO_ANSWER
     return Disposition.QUALIFIED_MANUAL
+
+
+def _apply_collected_to_lead(lead, collected: dict):
+    field_map = {
+        "target_locations": "target_locations",
+        "property_type": "property_type",
+        "timeline": "timeline",
+        "financing_status": "financing_status",
+    }
+    for src, dst in field_map.items():
+        val = collected.get(src)
+        if val:
+            setattr(lead, dst, str(val)[:255])
+    for src, dst in (("budget_min", "budget_min"), ("budget_max", "budget_max")):
+        raw = collected.get(src)
+        if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.isdigit()):
+            setattr(lead, dst, int(raw))
 
 
 def _post_call_messaging(lead, disposition: str):
@@ -331,6 +597,14 @@ def settings_booking_url() -> str:
 # ───────────────────────── custom-function endpoints (called mid-call) ─────────────────────────
 
 @api_view(["POST"])
+# Retell sends `Authorization: Bearer <RETELL_FUNCTION_TOKEN>`. The project-wide
+# JWTAuthentication (config/settings.py) claims the Bearer scheme and raises 401 in
+# DRF's initial() — before this view body — so verify_function_token below is never
+# reached unless authentication is disabled here. AllowAny does NOT help: permissions
+# are checked after authentication. Must sit BELOW @api_view: decorators apply
+# bottom-up and @api_view reads .authentication_classes at decoration time.
+@authentication_classes([])
+@permission_classes([AllowAny])
 def fn_check_availability(request):
     """
     `check_availability_cal(phone, date, time)` — verify the requested slot; if it's taken
@@ -395,6 +669,8 @@ def fn_check_availability(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # see fn_check_availability
+@permission_classes([AllowAny])
 def fn_book_appointment(request):
     """
     `book_appointment_cal(name, email, phone, summary, date, time)` — resolve/create the
@@ -451,12 +727,19 @@ def fn_book_appointment(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # see fn_check_availability
+@permission_classes([AllowAny])
 def fn_log_callback(request):
     """Retell `log_callback` function → store a requested callback time/reason."""
     if not verify_function_token(request):
         return Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
     args = _function_args(request)
-    lead = Lead.objects.filter(id=args.get("lead_id")).first()
+    # lead_id can come straight from the LLM's function args, so it is not guaranteed
+    # numeric — a raw ORM id= lookup raises ValueError on e.g. "abc" (a 500 mid-call).
+    try:
+        lead = Lead.objects.filter(id=int(args.get("lead_id"))).first()
+    except (TypeError, ValueError):
+        lead = None
     if not lead:
         return Response({"response": "Noted."}, status=status.HTTP_200_OK)
     lead.callback_datetime = args.get("callback_datetime") or None
@@ -468,6 +751,8 @@ def fn_log_callback(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # see fn_check_availability
+@permission_classes([AllowAny])
 def fn_mark_dnc(request):
     """Retell `mark_dnc` function → suppress the lead (spec §6, §15)."""
     if not verify_function_token(request):
@@ -481,6 +766,8 @@ def fn_mark_dnc(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # see fn_check_availability
+@permission_classes([AllowAny])
 def fn_appointment_booking(request):
     """
     `appointment_booking(phone)` — the agent's confirmation step right after book_appointment_cal.
@@ -508,6 +795,8 @@ def fn_appointment_booking(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # see fn_check_availability
+@permission_classes([AllowAny])
 def fn_send_notification(request):
     """
     `send_notification(phone, chat/summary)` — called after the call to log the full chat /
@@ -558,7 +847,12 @@ def _resolve_lead(args: dict, *, create: bool = False):
     and only a phone is known, create a new lead from whatever the agent collected.
     """
     if args.get("lead_id"):
-        lead = Lead.objects.filter(id=args["lead_id"]).first()
+        # lead_id can come straight from the LLM's function args, so it is not
+        # guaranteed numeric — a raw ORM id= lookup raises ValueError on e.g. "abc".
+        try:
+            lead = Lead.objects.filter(id=int(args["lead_id"])).first()
+        except (TypeError, ValueError):
+            lead = None
         if lead:
             return lead
 
@@ -710,17 +1004,15 @@ class LeadListView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        # is_deleted=False hides binned leads from the normal list (they live in the admin bin).
-        qs = Lead.objects.filter(tenant=require_tenant(self.request), is_deleted=False).order_by("-created_at")
+        qs = Lead.objects.filter(tenant=require_tenant(self.request)).order_by("-created_at")
         p = self.request.query_params
+        # Archived leads are hidden by default (Part P1.11); ?archived=1 shows ONLY them.
+        if p.get("archived") in ("1", "true"):
+            qs = qs.filter(is_archived=True)
+        else:
+            qs = qs.filter(is_archived=False)
         if p.get("status"):
             qs = qs.filter(status=p["status"])
-        if p.get("disposition"):
-            qs = qs.filter(disposition=p["disposition"])
-        if p.get("needs_review") == "true":
-            qs = qs.filter(disposition="qualified_manual_followup")
-        if p.get("campaign_id"):
-            qs = qs.filter(enrollments__campaign_id=p["campaign_id"])
         if p.get("service_interest"):
             qs = qs.filter(service_interest=p["service_interest"])
         if p.get("urgency_score"):
@@ -736,112 +1028,86 @@ class LeadListView(generics.ListAPIView):
         return qs
 
 
-def _lead_diff(before: dict, after: dict) -> dict:
-    """{field: [old, new]} for changed fields only, JSON-normalized for the AuditLog metadata."""
-    from datetime import date, datetime
+class LeadDetailView(generics.RetrieveDestroyAPIView):
+    """GET /api/leads/<id> — full record with nested calls/appointments/messages.
 
-    def norm(v):
-        if isinstance(v, (datetime, date)):
-            return v.isoformat()
-        if isinstance(v, (str, int, float, bool)) or v is None:
-            return v
-        return str(v)
-
-    out = {}
-    for f in before:
-        b, a = norm(before[f]), norm(after.get(f))
-        if b != a:
-            if isinstance(b, str) and len(b) > 500:
-                b = b[:500] + "…"
-            if isinstance(a, str) and len(a) > 500:
-                a = a[:500] + "…"
-            out[f] = [b, a]
-    return out
-
-
-class LeadDetailView(generics.RetrieveUpdateDestroyAPIView):
-    """GET /api/leads/<id> — full record; PATCH — edit; DELETE — soft-delete to the bin.
-
-    DELETE never hard-deletes (that would CASCADE away calls/consent/appointments) — it flips the
-    soft-delete flag so an admin can restore or purge from the bin. Every edit/delete is audited.
+    DELETE /api/leads/<id> — ARCHIVES the lead (Part P1.11): it disappears from the
+    active list and every automated workflow (retries, callbacks), but its Consent/DNC/
+    audit history is fully preserved and it can be restored. Permanent removal is the
+    separate, typed-confirmation `lead_purge` endpoint.
     """
+    serializer_class = LeadDetailSerializer
     permission_classes = [IsAuthenticated]
-    http_method_names = ["get", "patch", "delete"]  # drop PUT — avoid a full-replace update
 
     def get_queryset(self):
-        # is_deleted=False → a lead already in the bin can't be viewed/edited/re-deleted here.
-        return Lead.objects.filter(tenant=require_tenant(self.request), is_deleted=False)
-
-    def get_serializer_class(self):
-        return LeadEditSerializer if self.request.method == "PATCH" else LeadDetailSerializer
-
-    def perform_update(self, serializer):
-        lead = serializer.instance
-        fields = LeadEditSerializer.Meta.fields
-        before = {f: getattr(lead, f) for f in fields}
-        phone_before = lead.phone
-        lead = serializer.save()
-        # phone changed → clear phone_hash so save() recomputes it (dedupe/intake rely on the hash).
-        if lead.phone != phone_before:
-            lead.phone_hash = ""
-            lead.save(update_fields=["phone_hash", "updated_at"])
-        after = {f: getattr(lead, f) for f in fields}
-        changes = _lead_diff(before, after)
-        if changes:
-            from tenants import audit
-            audit.log("lead.updated", request=self.request, tenant=lead.tenant,
-                      target_type="lead", target_id=lead.id, changes=changes)
+        return Lead.objects.filter(tenant=require_tenant(self.request))
 
     def perform_destroy(self, instance):
-        instance.soft_delete(self.request.user)
         from tenants import audit
-        audit.log("lead.deleted", request=self.request, tenant=instance.tenant,
-                  target_type="lead", target_id=instance.id,
-                  snapshot={"first_name": instance.first_name, "last_name": instance.last_name,
-                            "phone": instance.phone, "email": instance.email, "status": instance.status})
 
-
-class LeadBinView(generics.ListAPIView):
-    """GET /api/leads/bin — admin-only list of binned leads for THIS tenant (never cross-tenant)."""
-    serializer_class = LeadBinSerializer
-    permission_classes = [IsTenantAdmin]
-
-    def get_queryset(self):
-        return (Lead.objects
-                .filter(tenant=require_tenant(self.request), is_deleted=True)
-                .order_by("-deleted_at"))
+        audit.log(
+            "lead.archive", request=self.request, tenant=instance.tenant,
+            target_type="lead", target_id=instance.id, phone=instance.phone,
+        )
+        instance.is_archived = True
+        instance.archived_at = timezone.now()
+        instance.next_retry_at = None       # cancel any pending auto-retry
+        instance.callback_datetime = None   # and any scheduled callback
+        instance.save(update_fields=["is_archived", "archived_at", "next_retry_at",
+                                     "callback_datetime", "updated_at"])
 
 
 @api_view(["POST"])
-@permission_classes([IsTenantAdmin])
+@permission_classes([IsAuthenticated])
 def lead_restore(request, pk):
-    """POST /api/leads/bin/<id>/restore — admin restores a binned lead."""
-    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request), is_deleted=True).first()
+    """POST /api/leads/<id>/restore — bring an archived lead back into active workflows.
+    DNC/consent state is untouched (archive never modified it in the first place)."""
+    tenant = require_tenant(request)
+    lead = Lead.objects.filter(pk=pk, tenant=tenant, is_archived=True).first()
     if not lead:
-        return Response({"error": "lead not found in bin"}, status=status.HTTP_404_NOT_FOUND)
-    lead.restore()
+        return Response({"error": "archived lead not found", "code": "not_found"},
+                        status=status.HTTP_404_NOT_FOUND)
+    lead.is_archived = False
+    lead.archived_at = None
+    lead.save(update_fields=["is_archived", "archived_at", "updated_at"])
+
     from tenants import audit
-    audit.log("lead.restored", request=request, tenant=lead.tenant, target_type="lead", target_id=lead.id)
-    return Response({"ok": True})
+
+    audit.log("lead.restore", request=request, tenant=tenant,
+              target_type="lead", target_id=lead.id)
+    return Response(LeadDetailSerializer(lead).data)
 
 
-@api_view(["DELETE"])
-@permission_classes([IsTenantAdmin])
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
 def lead_purge(request, pk):
-    """DELETE /api/leads/bin/<id> — admin PERMANENTLY deletes a binned lead (hard delete + cascade).
+    """POST /api/leads/<id>/purge — PERMANENT removal (cascades calls/appointments/
+    messages/consents at the DB level). Requires typed confirmation: the request body's
+    `confirm` must exactly match the lead's phone number, so it can't be triggered by a
+    stray click. A DNC lead's number is written to SuppressedNumber FIRST, so purging can
+    never launder a do-not-contact number back into callability (Part P1.11)."""
+    from crm.models import SuppressedNumber
 
-    Only reachable for leads already in the bin (is_deleted=True), so an active lead can never be
-    hard-deleted by mistake. A snapshot is audited BEFORE deletion (the AuditLog row outlives the
-    cascade), but the call transcripts / consent trail are gone for good — hence admin-only + bin-only.
-    """
-    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request), is_deleted=True).first()
+    tenant = require_tenant(request)
+    lead = Lead.objects.filter(pk=pk, tenant=tenant).first()
     if not lead:
-        return Response({"error": "lead not found in bin"}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"error": "lead not found", "code": "not_found"},
+                        status=status.HTTP_404_NOT_FOUND)
+    if (request.data or {}).get("confirm", "") != lead.phone:
+        return Response(
+            {"error": "confirmation mismatch — send the lead's exact phone number as `confirm`",
+             "code": "confirmation_required"},
+            status=status.HTTP_400_BAD_REQUEST)
+
+    if lead.is_dnc and lead.phone_hash:
+        SuppressedNumber.objects.get_or_create(
+            tenant=tenant, phone_hash=lead.phone_hash,
+            defaults={"reason": "purged DNC lead"})
+
     from tenants import audit
-    snapshot = {"first_name": lead.first_name, "last_name": lead.last_name,
-                "phone": lead.phone, "email": lead.email, "status": lead.status}
-    audit.log("lead.purged", request=request, tenant=lead.tenant, target_type="lead",
-              target_id=lead.id, snapshot=snapshot)
+
+    audit.log("lead.purge", request=request, tenant=tenant,
+              target_type="lead", target_id=lead.id, was_dnc=lead.is_dnc)
     lead.delete()
     return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -850,8 +1116,7 @@ def lead_purge(request, pk):
 @permission_classes([IsAuthenticated])
 def lead_call(request, pk):
     """POST /api/leads/<id>/call — manual "Call now" (spec §3)."""
-    # is_deleted=False: never dial a binned lead (a stale tab or direct API call must 404).
-    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request), is_deleted=False).first()
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request)).first()
     if not lead:
         return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
     result = trigger_outbound_call(lead, call_type=request.data.get("call_type", "re-engage"))
@@ -919,8 +1184,7 @@ def lead_send_message(request, pk):
     from crm.serializers import MessageSerializer
     from crm.utils.consent import can_email, can_sms
 
-    # is_deleted=False: never message a binned lead.
-    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request), is_deleted=False).first()
+    lead = Lead.objects.filter(id=pk, tenant=require_tenant(request)).first()
     if not lead:
         return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
     channel = (request.data.get("channel") or "sms").lower()
@@ -981,7 +1245,8 @@ class AppointmentListCreateView(generics.ListCreateAPIView):
                 notes=request.data.get("notes", ""),
             )
         except scheduling.BookingError as exc:
-            return Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
+            logger.info("booking rejected for lead %s: %s", lead.id, exc)
+            return Response({"error": str(exc), "code": exc.code}, status=status.HTTP_409_CONFLICT)
         lead.status = "booked"
         lead.disposition = Disposition.BOOKED
         lead.save(update_fields=["status", "disposition", "updated_at"])
@@ -1077,7 +1342,8 @@ def manage_reschedule(request, token):
     try:
         scheduling.reschedule_booking(appt, new_start, tz)
     except scheduling.BookingError as exc:
-        return Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
+        logger.info("self-serve reschedule rejected for appointment %s: %s", appt.id, exc)
+        return Response({"error": str(exc), "code": exc.code}, status=status.HTTP_409_CONFLICT)
 
     from crm.tasks import notify_booking
     notify_booking(appt, kind="confirmation", email_kind="reschedule_confirm")
@@ -1102,19 +1368,45 @@ def manage_cancel(request, token):
     return Response({"ok": True, "status": "cancelled"}, status=status.HTTP_200_OK)
 
 
+def _int_param(request, name, default, *, minimum, maximum):
+    """Parse a bounded integer query param, degrading to `default` on garbage — the same
+    contract every other query-param filter here uses (see _parse_range_param below).
+
+    The clamp is load-bearing, not hygiene: an unclamped ?days=10000000000 raises
+    OverflowError when the timedelta is BUILT, which is upstream of get_slots' own
+    MAX_BOOKING_WINDOW_DAYS cap, so try/except around int() alone would not catch it.
+    """
+    try:
+        value = int(request.query_params.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(value, maximum))
+
+
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def availability(request):
     """GET /api/availability — native free slots (for the Appointments booking UI)."""
     tenant = require_tenant(request)
-    lead = Lead.objects.filter(id=request.query_params.get("lead_id"), tenant=tenant).first()
+    # Keep the tenant clause: lead.timezone flows into the response, so an unscoped
+    # lookup would leak another tenant's data. int() first — a raw ORM id="abc" raises.
+    lead = None
+    raw_lead_id = request.query_params.get("lead_id")
+    if raw_lead_id:
+        try:
+            lead = Lead.objects.filter(id=int(raw_lead_id), tenant=tenant).first()
+        except (TypeError, ValueError):
+            lead = None
     tz = (lead.timezone if lead else "") or "America/New_York"
     event_type = request.query_params.get("event_type") or _event_type_for_lead(lead)
     now = timezone.now()
-    days = int(request.query_params.get("days", 7))
+    # 365 (not the 90-day booking window) is purely an overflow guard — get_slots applies
+    # the per-tenant MAX_BOOKING_WINDOW_DAYS policy itself; hardcoding 90 here would
+    # silently under-serve a tenant configured with a longer window.
+    days = _int_param(request, "days", 7, minimum=1, maximum=365)
     slots = scheduling.get_slots(
         event_type, tz, now, now + timedelta(days=days),
-        limit=int(request.query_params.get("limit", 12)), tenant=tenant,
+        limit=_int_param(request, "limit", 12, minimum=1, maximum=100), tenant=tenant,
     )
     return Response({"timezone": tz, "event_type": event_type, "slots": [s.isoformat() for s in slots]})
 
@@ -1127,7 +1419,7 @@ def metrics(request):
     from crm.models import LeadStatus, UrgencyScore
 
     tenant = require_tenant(request)
-    leads = Lead.objects.filter(tenant=tenant, is_deleted=False)  # metrics exclude binned leads
+    leads = Lead.objects.filter(tenant=tenant)
     total = leads.count()
     by_status = {s: leads.filter(status=s).count() for s, _ in LeadStatus.choices}
     by_score = {s: leads.filter(urgency_score=s).count() for s, _ in UrgencyScore.choices}
@@ -1350,7 +1642,8 @@ def google_connect(request):
     try:
         url = google_calendar.authorization_url(request.user, tenant=tenant)
     except google_calendar.GoogleNotConfigured as exc:
-        return Response({"error": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        logger.warning("Google OAuth authorization_url failed for tenant %s: %s", tenant.id, exc)
+        return Response({"error": str(exc), "code": exc.code}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response({"auth_url": url})
 
 
@@ -1398,7 +1691,8 @@ def google_sync(request):
     try:
         count = google_calendar.sync_events(account)
     except (google_calendar.GoogleSyncError, google_calendar.GoogleNotConfigured) as exc:
-        return Response({"error": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+        logger.warning("Google Calendar sync failed for tenant %s: %s", tenant.id, exc)
+        return Response({"error": str(exc), "code": exc.code}, status=status.HTTP_502_BAD_GATEWAY)
     return Response({"ok": True, "imported": count, "last_synced": account.last_synced.isoformat() if account.last_synced else None})
 
 

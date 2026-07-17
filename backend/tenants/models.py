@@ -27,8 +27,6 @@ class Tenant(models.Model):
     name = models.CharField(max_length=160)
     slug = models.SlugField(max_length=80, unique=True)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.TRIAL)
-    parent_agency = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="sub_accounts")
-    is_agency = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -59,57 +57,25 @@ class TenantMembership(models.Model):
         return f"{self.user} @ {self.tenant} ({self.role})"
 
 
-class TenantInvite(models.Model):
-    """Team invitation tokens for RBAC."""
-    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="invites")
-    email = models.EmailField()
-    role = models.CharField(max_length=10, choices=TenantMembership.Role.choices, default=TenantMembership.Role.MEMBER)
-    token = models.UUIDField(default=uuid.uuid4, unique=True)
-    expires_at = models.DateTimeField()
-    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="sent_invites")
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    def __str__(self):
-        return f"Invite {self.email} to {self.tenant.name}"
-
-
 class TenantConfig(models.Model):
     """Per-tenant agent + voice + telephony + KB config (replaces global settings dicts)."""
 
     tenant = models.OneToOneField(Tenant, on_delete=models.CASCADE, related_name="config")
 
     # Agent
-    agent_name = models.CharField(max_length=120, default="Alex")
+    agent_name = models.CharField(max_length=120, default="Hailey")
     business_name = models.CharField(max_length=160, blank=True)
     agent_prompt = models.TextField(blank=True)
     welcome_greeting = models.CharField(max_length=500, blank=True)
-
-    # Branding & Agency
-    logo_url = models.URLField(blank=True)
-    primary_color = models.CharField(max_length=7, default="#000000")
-    email_footer = models.TextField(blank=True)
-    custom_domain = models.CharField(max_length=120, blank=True)
-    enable_ai_scoring = models.BooleanField(
-        default=True, help_text="Run post-call AI QA scoring + deep lead extraction (uses OpenAI).")
-
-    class Provider(models.TextChoices):
-        TWILIO = "twilio", "Twilio"
-        TELNYX = "telnyx", "Telnyx"
-        RETELL = "retell", "Retell"
-
-    primary_provider = models.CharField(max_length=20, choices=Provider.choices, default=Provider.TWILIO)
-    fallback_provider = models.CharField(max_length=20, choices=Provider.choices, blank=True)
-    primary_language = models.CharField(max_length=20, default="en-US")
-
-    class VoiceMode(models.TextChoices):
-        TEXT = "text", "Text (ConversationRelay)"
-        REALTIME = "realtime", "Speech-to-Speech (Realtime API)"
-
-    voice_mode = models.CharField(max_length=20, choices=VoiceMode.choices, default=VoiceMode.TEXT)
-    vad_silence_ms = models.PositiveIntegerField(default=500, help_text="Silence duration in ms before the AI responds (Realtime API only).")
+    # Recording disclosure (Part P2.8): when set, spoken BEFORE the greeting on every call
+    # (e.g. "This call may be recorded for quality purposes.") — per-tenant so each
+    # business can meet its own jurisdiction's consent wording requirements.
+    recording_disclosure = models.CharField(max_length=300, blank=True)
 
     # Voice (Twilio ConversationRelay voice id)
     tts_voice = models.CharField(max_length=80, default="en-US-Journey-O")
+    # Voice (Telnyx ConversationRelay voice id) — used when the tenant's active provider is Telnyx.
+    telnyx_tts_voice = models.CharField(max_length=80, blank=True, default="Telnyx.NaturalHD.astra")
 
     # Telephony (per-tenant Twilio — encrypted at rest)
     twilio_account_sid = EncryptedTextField(blank=True, default="")
@@ -117,26 +83,27 @@ class TenantConfig(models.Model):
     twilio_from_number = models.CharField(max_length=32, blank=True)
     transfer_number = models.CharField(max_length=32, blank=True)
 
-    # Telephony (per-tenant Telnyx)
-    telnyx_api_key = EncryptedTextField(blank=True, default="")
-    telnyx_from_number = models.CharField(max_length=32, blank=True)
-    telnyx_texml_app_id = models.CharField(max_length=64, blank=True)
-    # TeXML Account SID (stable per-account UUID) — required for in-flight call transfers.
-    telnyx_account_sid = models.CharField(max_length=64, blank=True)
-    telnyx_tts_voice = models.CharField(max_length=80, blank=True)
-
-    # Scheduling overrides (fall back to settings.SCHEDULING when blank)
+    # Scheduling overrides (fall back to settings.SCHEDULING when blank) — Part P1.4
     timezone = models.CharField(max_length=64, default="America/New_York")
     open_hour = models.PositiveSmallIntegerField(null=True, blank=True)
     close_hour = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Working weekdays, Mon=0..Sun=6. Empty list = use settings.SCHEDULING's default (Mon-Fri).
+    workdays = models.JSONField(default=list, blank=True)
+    # Appointments start no earlier than this many days out. None = use SCHED_MIN_LEAD_DAYS.
+    min_lead_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Nothing bookable beyond this many days out. None = a sane global default (90).
+    max_booking_window_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    slot_step_minutes = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Minimum notice before a slot is offered at all (on top of min_lead_days' whole-day rule).
+    buffer_minutes = models.PositiveSmallIntegerField(null=True, blank=True)
+    # {event_type: minutes} overriding crm.services.scheduling's per-type defaults.
+    event_durations = models.JSONField(default=dict, blank=True)
+    # ["YYYY-MM-DD", ...] fully blocked regardless of workdays/hours.
+    holidays = models.JSONField(default=list, blank=True)
 
     # Knowledge base
     kb_website_url = models.URLField(blank=True)
     kb_last_ingested = models.DateTimeField(null=True, blank=True)
-    # Manually-entered / onboarding-captured business facts (services, service area, hours, FAQ).
-    # Ingested as TOP-priority approved knowledge so the agent is informed from day one, even with
-    # no website or uploaded docs. Editable in Settings; re-ingested on save/rebuild.
-    business_facts = models.TextField(blank=True, default="")
 
     # Google OAuth app credentials (per-tenant; falls back to settings.GOOGLE_OAUTH env).
     # The tenant pastes their own Google Cloud OAuth client here from the Settings page.
@@ -165,16 +132,11 @@ class KnowledgeSource(models.Model):
         PDF = "pdf", "PDF"
         DOCX = "docx", "DOCX"
         MARKDOWN = "markdown", "Markdown"
-        TEXT = "text", "Pasted text"
-        SCREENSHOT = "screenshot", "Website screenshot"
 
     tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="kb_sources")
-    kind = models.CharField(max_length=20, choices=Kind.choices)
+    kind = models.CharField(max_length=10, choices=Kind.choices)
     url = models.URLField(blank=True)
     file = models.FileField(upload_to="kb/", blank=True, null=True)
-    # Pasted raw text (kind=text), and the CACHED vision/OCR transcription of an uploaded
-    # screenshot (kind=screenshot) — cached so we don't re-run (and re-bill) vision on every rebuild.
-    content = models.TextField(blank=True, default="")
     title = models.CharField(max_length=255, blank=True)
     chunks = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=40, default="pending")  # pending/ingested/error
@@ -195,9 +157,9 @@ class TenantPhoneNumber(models.Model):
 
 # Plan presets → monthly limits (None = unlimited). Used at signup + enforcement.
 PLAN_LIMITS = {
-    "free":    {"call_minutes": 60,    "sms": 50,    "email": 100,  "llm_tokens": 100000, "embedding_tokens": 100000},
-    "starter": {"call_minutes": 1000,  "sms": 2000,  "email": 5000, "llm_tokens": 5000000, "embedding_tokens": 5000000},
-    "pro":     {"call_minutes": 10000, "sms": 20000, "email": 50000,"llm_tokens": 50000000,"embedding_tokens": 50000000},
+    "free":    {"call_minutes": 60,    "sms": 50},
+    "starter": {"call_minutes": 1000,  "sms": 2000},
+    "pro":     {"call_minutes": 10000, "sms": 20000},
 }
 
 
@@ -214,9 +176,6 @@ class Subscription(models.Model):
         ACTIVE = "active", "Active"
         PAST_DUE = "past_due", "Past due"
         CANCELED = "canceled", "Canceled"
-        UNPAID = "unpaid", "Unpaid"
-        INCOMPLETE = "incomplete", "Incomplete"
-        INCOMPLETE_EXPIRED = "incomplete_expired", "Incomplete Expired"
 
     tenant = models.OneToOneField(Tenant, on_delete=models.CASCADE, related_name="subscription")
     plan = models.CharField(max_length=20, choices=Plan.choices, default=Plan.FREE)
@@ -224,10 +183,6 @@ class Subscription(models.Model):
     # null = unlimited
     monthly_call_minutes = models.PositiveIntegerField(null=True, blank=True, default=60)
     monthly_sms = models.PositiveIntegerField(null=True, blank=True, default=50)
-    monthly_email = models.PositiveIntegerField(null=True, blank=True, default=100)
-    monthly_llm_tokens = models.PositiveIntegerField(null=True, blank=True, default=100000)
-    monthly_embedding_tokens = models.PositiveIntegerField(null=True, blank=True, default=100000)
-    
     current_period_start = models.DateTimeField(null=True, blank=True)
     current_period_end = models.DateTimeField(null=True, blank=True)
     # Billing provider refs (kept for when Stripe is wired — Part P4b)
@@ -244,9 +199,6 @@ class Subscription(models.Model):
         self.plan = plan
         self.monthly_call_minutes = limits["call_minutes"]
         self.monthly_sms = limits["sms"]
-        self.monthly_email = limits.get("email")
-        self.monthly_llm_tokens = limits.get("llm_tokens")
-        self.monthly_embedding_tokens = limits.get("embedding_tokens")
 
 
 class UsageRecord(models.Model):
@@ -297,39 +249,6 @@ class AuditLog(models.Model):
         return f"{self.action} by {self.actor_id} @ {self.created_at:%Y-%m-%d %H:%M}"
 
 
-class SystemLog(models.Model):
-    """Persisted application log records (WARNING+ by default) captured from Python logging
-    via tenants.log_handler.DBLogHandler, so operators can see errors/warnings in-app.
-    Tenant is best-effort: request-scoped logs carry the request's tenant; background/relay
-    logs have tenant=None (visible only to platform admins)."""
-
-    class Level(models.TextChoices):
-        DEBUG = "DEBUG", "Debug"
-        INFO = "INFO", "Info"
-        WARNING = "WARNING", "Warning"
-        ERROR = "ERROR", "Error"
-        CRITICAL = "CRITICAL", "Critical"
-
-    tenant = models.ForeignKey(
-        Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="system_logs"
-    )
-    level = models.CharField(max_length=10, choices=Level.choices, db_index=True)
-    logger_name = models.CharField(max_length=120, blank=True)
-    message = models.TextField()
-    traceback = models.TextField(blank=True)
-    module = models.CharField(max_length=120, blank=True)
-    func = models.CharField(max_length=120, blank=True)
-    line = models.PositiveIntegerField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
-
-    class Meta:
-        ordering = ["-created_at"]
-        indexes = [models.Index(fields=["level", "-created_at"])]
-
-    def __str__(self):
-        return f"[{self.level}] {self.logger_name}: {self.message[:60]}"
-
-
 class PlatformSetting(models.Model):
     """Singleton platform-wide config (admin-set). Holds the GLOBAL OpenAI key."""
     openai_api_key = EncryptedTextField(blank=True, default="")
@@ -346,17 +265,26 @@ class PlatformSetting(models.Model):
         return obj
 
 
-class TenantWebhook(models.Model):
-    """External webhook to push events (e.g. call completed, lead booked) to third parties."""
-    tenant = models.ForeignKey(
-        Tenant, on_delete=models.CASCADE, related_name="webhooks"
-    )
-    url = models.URLField(max_length=500)
-    secret = EncryptedTextField(blank=True, default="", help_text="Used to sign webhook payloads")
-    event_types = models.JSONField(default=list, help_text="e.g. ['call.completed', 'lead.created']")
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
+class VoiceSample(models.Model):
+    """A pre-recorded real-carrier audio sample for one curated TTS voice (Settings voice
+    preview). Global, not per-tenant — generated once via `generate_voice_samples` by placing
+    a short real Twilio/Telnyx call and recording it, so the preview is byte-identical to what
+    callers actually hear (not an approximation from an unrelated TTS engine)."""
+
+    class Provider(models.TextChoices):
+        TWILIO = "twilio", "Twilio"
+        TELNYX = "telnyx", "Telnyx"
+
+    provider = models.CharField(max_length=16, choices=Provider.choices)
+    voice_id = models.CharField(max_length=80)
+    audio_file = models.FileField(upload_to="voice_samples/", blank=True)
+    sample_text = models.TextField(blank=True)
+    generated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["provider", "voice_id"], name="uniq_voice_sample"),
+        ]
 
     def __str__(self):
-        return f"{self.tenant.name} -> {self.url}"
+        return f"VoiceSample<{self.provider}:{self.voice_id}>"

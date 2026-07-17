@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Clock,
   FileText,
+  Loader2,
   Mail,
   MessageSquare,
   Pencil,
@@ -21,7 +22,7 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
@@ -34,12 +35,13 @@ import Spinner from "../components/Spinner";
 import StatusBadge from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
 import { budgetRange, formatDate, formatInTz, timeAgo } from "../lib/format";
-import type { CallLog, CallScript, CallScriptObjection, LeadDetail as LeadDetailT, Message } from "../types";
+import type { CallLog, CallScript, CallScriptObjection, Message } from "../types";
 
 export default function LeadDetail() {
   const { id } = useParams();
   const qc = useQueryClient();
   const toast = useToast();
+  const navigate = useNavigate();
 
   const { data: lead, isLoading, isError, refetch } = useQuery({
     queryKey: ["lead", id],
@@ -60,11 +62,7 @@ export default function LeadDetail() {
       else toast.info(`Skipped: ${data.reason}`);
       refresh();
     },
-    onError: (err: any) => {
-      const d = err?.response?.data;
-      const msg = d?.detail || d?.error || d?.reason || "Call failed — check telephony configuration.";
-      toast.error(msg);
-    },
+    onError: () => toast.error("Call failed — backend/Retell not configured."),
   });
 
   const dncMut = useMutation({
@@ -76,17 +74,25 @@ export default function LeadDetail() {
     onError: () => toast.error("Could not mark do-not-contact."),
   });
 
-  const navigate = useNavigate();
-  const [editOpen, setEditOpen] = useState(false);
-
   const deleteMut = useMutation({
     mutationFn: () => api.deleteLead(Number(id)),
     onSuccess: () => {
-      toast.success("Lead moved to bin.");
-      refresh();
+      toast.success("Lead archived.");
+      qc.removeQueries({ queryKey: ["lead", id] });
+      qc.invalidateQueries({ queryKey: ["leads"] });
+      qc.invalidateQueries({ queryKey: ["metrics"] });
       navigate("/leads");
     },
-    onError: () => toast.error("Could not delete lead."),
+    onError: () => toast.error("Could not archive lead."),
+  });
+
+  const restoreMut = useMutation({
+    mutationFn: () => api.restoreLead(Number(id)),
+    onSuccess: () => {
+      toast.success("Lead restored.");
+      refresh();
+    },
+    onError: () => toast.error("Could not restore lead."),
   });
 
   if (isLoading) return <Spinner />;
@@ -170,10 +176,6 @@ export default function LeadDetail() {
               </>
             )}
           </button>
-          <button className="btn-outline" onClick={() => setEditOpen(true)}>
-            <Pencil className="h-4 w-4" />
-            Edit
-          </button>
           <button
             className="btn-danger"
             onClick={() => dncMut.mutate()}
@@ -182,21 +184,53 @@ export default function LeadDetail() {
             <Ban className="h-4 w-4" />
             Mark DNC
           </button>
-          <button
-            className="btn-ghost text-danger hover:text-danger"
-            onClick={() => {
-              if (window.confirm("Move this lead to the bin? Its call history is kept, and an admin can restore it."))
-                deleteMut.mutate();
-            }}
-            disabled={deleteMut.isPending}
-          >
-            <Trash2 className="h-4 w-4" />
-            Delete
-          </button>
+          {lead.is_archived ? (
+            <button
+              className="btn-outline"
+              onClick={() => restoreMut.mutate()}
+              disabled={restoreMut.isPending}
+            >
+              {restoreMut.isPending ? (
+                <>
+                  <RefreshCw className="h-4 w-4 animate-spin" />
+                  Restoring…
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="h-4 w-4" />
+                  Restore
+                </>
+              )}
+            </button>
+          ) : (
+            <button
+              className="btn-danger"
+              onClick={() => {
+                if (
+                  window.confirm(
+                    `Archive ${lead.full_name || lead.phone}? They'll leave the active list and all automated workflows, but their history is kept and they can be restored.`,
+                  )
+                ) {
+                  deleteMut.mutate();
+                }
+              }}
+              disabled={deleteMut.isPending}
+            >
+              {deleteMut.isPending ? (
+                <>
+                  <RefreshCw className="h-4 w-4 animate-spin" />
+                  Archiving…
+                </>
+              ) : (
+                <>
+                  <Trash2 className="h-4 w-4" />
+                  Archive
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
-
-      {editOpen && <LeadEditModal lead={lead} onClose={() => setEditOpen(false)} />}
 
       <div className="grid gap-6 lg:grid-cols-3">
         {/* Left: qualification + source */}
@@ -821,59 +855,37 @@ function MessageItem({ message }: { message: Message }) {
 
 // ── Call history ────────────────────────────────────────────────────────────
 
-function fmtDuration(s: number | null): string {
-  if (s == null) return "";
-  return `${Math.floor(s / 60)}m ${s % 60}s`;
-}
-
-/** Loads the recording through the authed proxy on demand (a raw <audio src> can't send the
- *  Bearer token, and Twilio recording URLs are private), then plays it. */
-function RecordingPlayer({ callId }: { callId: number }) {
-  const [src, setSrc] = useState<string | null>(null);
-  const [state, setState] = useState<"idle" | "loading" | "error">("idle");
-
-  // Free the object URL when it changes or the row unmounts.
-  useEffect(() => () => { if (src) URL.revokeObjectURL(src); }, [src]);
-
-  if (src) {
-    return <audio controls autoPlay src={src} className="h-8 w-56" title="Call recording" />;
-  }
-  if (state === "loading") return <span className="text-faint">Loading recording…</span>;
-  if (state === "error") return <span className="text-faint">Recording unavailable</span>;
-  return (
-    <button
-      onClick={() => {
-        setState("loading");
-        api
-          .getCallRecording(callId)
-          .then((url) => { setSrc(url); setState("idle"); })
-          .catch(() => setState("error"));
-      }}
-      className="inline-flex items-center gap-1 text-muted transition hover:text-ink"
-    >
-      <Play className="h-3.5 w-3.5" /> Play recording
-    </button>
-  );
-}
-
 function CallItem({ call }: { call: CallLog }) {
   const [open, setOpen] = useState(false);
+  // Only trust the explicit backend status — an ended call with no recording_status simply
+  // never had recording started (e.g. pre-feature calls) and should show nothing.
+  const stillProcessing = !call.has_recording && call.recording_status === "pending";
   return (
     <li className="rounded-lg border border-line p-4">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Phone className="h-4 w-4 text-faint" />
           <span className="text-sm font-medium text-ink">{call.call_type}</span>
+          {call.direction && <span className="chip capitalize">{call.direction}</span>}
           {call.disposition_display && <span className="chip">{call.disposition_display}</span>}
         </div>
-        <div className="flex items-center gap-2 text-xs text-faint">
-          {call.duration_seconds != null && <span>{fmtDuration(call.duration_seconds)}</span>}
-          <span>{formatDate(call.created_at)}</span>
-        </div>
+        <span className="text-xs text-faint">{formatDate(call.created_at)}</span>
       </div>
       {call.summary && <p className="mt-2 text-sm text-muted">{call.summary}</p>}
+
+      {call.has_recording ? (
+        <RecordingPlayer callId={call.id} />
+      ) : stillProcessing ? (
+        <p className="mt-2 flex items-center gap-1.5 text-xs text-faint">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Recording processing…
+        </p>
+      ) : call.recording_url ? (
+        <a href={call.recording_url} target="_blank" rel="noreferrer" className="link mt-2 inline-flex items-center gap-1 text-xs">
+          <Play className="h-3.5 w-3.5" /> Recording
+        </a>
+      ) : null}
+
       <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
-        {call.recording_url && <RecordingPlayer callId={call.id} />}
         {call.transcript && (
           <button
             onClick={() => setOpen((o) => !o)}
@@ -885,7 +897,6 @@ function CallItem({ call }: { call: CallLog }) {
         )}
         {call.sentiment && <span className="text-faint">Sentiment: {call.sentiment}</span>}
       </div>
-      {call.analysis && <CallQuality analysis={call.analysis} />}
       {open && call.transcript && (
         <pre className="mt-3 max-h-60 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-base p-3 text-xs text-muted">
           {call.transcript}
@@ -895,31 +906,44 @@ function CallItem({ call }: { call: CallLog }) {
   );
 }
 
-function CallQuality({ analysis }: { analysis: NonNullable<CallLog["analysis"]> }) {
-  const { ai_score, hallucination_detected, objection_handling_score, improvement_suggestions } = analysis;
-  // green >=80, amber >=60, red below — a quick at-a-glance QA read
-  const tone = (s: number | null) =>
-    s == null ? "text-faint" : s >= 80 ? "text-emerald-600" : s >= 60 ? "text-amber-600" : "text-red-600";
+// Recording audio is served through an authenticated API route (JWT Bearer), so a bare
+// <audio src> can't fetch it directly — pull it as a blob once, then play from an object URL.
+function RecordingPlayer({ callId }: { callId: number }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const toast = useToast();
+
+  useEffect(() => {
+    // Revoke the object URL on unmount/callId change to avoid leaking memory across a long
+    // call-history list.
+    return () => { if (src) URL.revokeObjectURL(src); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [src]);
+
+  async function load() {
+    setLoading(true);
+    try {
+      const blob = await api.getCallRecording(callId);
+      setSrc(URL.createObjectURL(blob));
+    } catch {
+      toast.error("Couldn’t load the recording");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  if (src) {
+    return <audio className="mt-2 h-9 w-full max-w-sm" controls autoPlay src={src} />;
+  }
   return (
-    <div className="mt-3 rounded-lg border border-line bg-base p-3 text-xs">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <span className="font-medium text-muted">AI QA</span>
-        {ai_score != null && (
-          <span className={tone(ai_score)}>Score {ai_score}/100</span>
-        )}
-        {objection_handling_score != null && (
-          <span className={tone(objection_handling_score)}>Objections {objection_handling_score}/100</span>
-        )}
-        {hallucination_detected && (
-          <span className="inline-flex items-center gap-1 font-medium text-red-600">
-            <AlertTriangle className="h-3.5 w-3.5" /> Possible hallucination
-          </span>
-        )}
-      </div>
-      {improvement_suggestions && (
-        <p className="mt-1.5 text-muted">{improvement_suggestions}</p>
-      )}
-    </div>
+    <button
+      onClick={load}
+      disabled={loading}
+      className="btn-outline btn-sm mt-2 inline-flex items-center gap-1.5"
+    >
+      {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+      {loading ? "Loading…" : "Play recording"}
+    </button>
   );
 }
 
@@ -967,108 +991,5 @@ function Consent({ ok, label }: { ok: boolean; label: string }) {
       {ok ? <Check className="h-3 w-3 text-success" /> : <X className="h-3 w-3 text-faint" />}
       {label}
     </span>
-  );
-}
-
-const STATUS_OPTS = ["new", "calling", "contacted", "booked", "transferred", "callback", "no_answer", "nurture", "closed", "dnc"];
-const URGENCY_OPTS = ["hot", "warm", "nurture", "unqualified", "unknown"];
-const SERVICE_OPTS = ["buying", "selling", "rental", "investor", "mortgage", "insurance", "foreclosure", "career", "general"];
-
-function LeadEditModal({ lead, onClose }: { lead: LeadDetailT; onClose: () => void }) {
-  const qc = useQueryClient();
-  const toast = useToast();
-  const [form, setForm] = useState({
-    first_name: lead.first_name ?? "",
-    last_name: lead.last_name ?? "",
-    phone: lead.phone ?? "",
-    email: lead.email ?? "",
-    service_interest: lead.service_interest ?? "general",
-    status: lead.status ?? "new",
-    urgency_score: lead.urgency_score ?? "unknown",
-    target_locations: lead.target_locations ?? "",
-    property_type: lead.property_type ?? "",
-    budget_min: lead.budget_min ?? "",
-    budget_max: lead.budget_max ?? "",
-    timeline: lead.timeline ?? "",
-    financing_status: lead.financing_status ?? "",
-    next_action: lead.next_action ?? "",
-    message: lead.message ?? "",
-  });
-  const upd = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
-
-  const saveMut = useMutation({
-    mutationFn: () => {
-      const payload: Record<string, unknown> = { ...form };
-      // send numbers (or null) for budget, not "" strings
-      payload.budget_min = form.budget_min === "" ? null : Number(form.budget_min);
-      payload.budget_max = form.budget_max === "" ? null : Number(form.budget_max);
-      return api.updateLead(lead.id, payload as Partial<LeadDetailT>);
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["lead", String(lead.id)] });
-      qc.invalidateQueries({ queryKey: ["leads"] });
-      qc.invalidateQueries({ queryKey: ["metrics"] });
-      toast.success("Lead updated.");
-      onClose();
-    },
-    onError: () => toast.error("Couldn’t update lead."),
-  });
-
-  return (
-    <Modal
-      open
-      onClose={onClose}
-      title="Edit lead"
-      wide
-      footer={
-        <>
-          <button className="btn-ghost" onClick={onClose} disabled={saveMut.isPending}>Cancel</button>
-          <button className="btn-primary" onClick={() => saveMut.mutate()} disabled={saveMut.isPending}>
-            {saveMut.isPending ? (<><RefreshCw className="h-4 w-4 animate-spin" /> Saving…</>) : (<><Check className="h-4 w-4" /> Save</>)}
-          </button>
-        </>
-      }
-    >
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <EditField label="First name"><input className="input" value={form.first_name} onChange={(e) => upd({ first_name: e.target.value })} /></EditField>
-        <EditField label="Last name"><input className="input" value={form.last_name} onChange={(e) => upd({ last_name: e.target.value })} /></EditField>
-        <EditField label="Phone"><input className="input" value={form.phone} onChange={(e) => upd({ phone: e.target.value })} /></EditField>
-        <EditField label="Email"><input className="input" value={form.email} onChange={(e) => upd({ email: e.target.value })} /></EditField>
-        <EditField label="Status">
-          <select className="input" value={form.status} onChange={(e) => upd({ status: e.target.value })}>
-            {STATUS_OPTS.map((s) => <option key={s} value={s}>{s}</option>)}
-          </select>
-        </EditField>
-        <EditField label="Urgency">
-          <select className="input" value={form.urgency_score} onChange={(e) => upd({ urgency_score: e.target.value as typeof form.urgency_score })}>
-            {URGENCY_OPTS.map((s) => <option key={s} value={s}>{s}</option>)}
-          </select>
-        </EditField>
-        <EditField label="Service interest">
-          <select className="input" value={form.service_interest} onChange={(e) => upd({ service_interest: e.target.value })}>
-            {SERVICE_OPTS.map((s) => <option key={s} value={s}>{s}</option>)}
-          </select>
-        </EditField>
-        <EditField label="Target locations"><input className="input" value={form.target_locations} onChange={(e) => upd({ target_locations: e.target.value })} /></EditField>
-        <EditField label="Property type"><input className="input" value={form.property_type} onChange={(e) => upd({ property_type: e.target.value })} /></EditField>
-        <EditField label="Timeline"><input className="input" value={form.timeline} onChange={(e) => upd({ timeline: e.target.value })} /></EditField>
-        <EditField label="Budget min"><input className="input" type="number" value={form.budget_min} onChange={(e) => upd({ budget_min: e.target.value })} /></EditField>
-        <EditField label="Budget max"><input className="input" type="number" value={form.budget_max} onChange={(e) => upd({ budget_max: e.target.value })} /></EditField>
-        <EditField label="Financing"><input className="input" value={form.financing_status} onChange={(e) => upd({ financing_status: e.target.value })} /></EditField>
-        <EditField label="Next action"><input className="input" value={form.next_action} onChange={(e) => upd({ next_action: e.target.value })} /></EditField>
-        <div className="sm:col-span-2">
-          <EditField label="Message / notes"><textarea className="textarea min-h-[80px]" value={form.message} onChange={(e) => upd({ message: e.target.value })} /></EditField>
-        </div>
-      </div>
-    </Modal>
-  );
-}
-
-function EditField({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <label className="block">
-      <span className="mb-1 block text-xs font-medium text-faint">{label}</span>
-      {children}
-    </label>
   );
 }

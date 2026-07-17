@@ -1,20 +1,21 @@
 from django.urls import path
 
-from api import auth, views, billing, dashboard_views, log_views
+from api import views
 
 urlpatterns = [
     path("health", views.health, name="health"),
+    path("health/workers", views.health_workers, name="health-workers"),
 
     # ── Retell / intake (write) ──
     path("leads/intake", views.leads_intake, name="leads-intake"),
     path("calls/start", views.calls_start, name="calls-start"),
     path("webhooks/retell", views.retell_webhook, name="retell-webhook"),
-
-    # ── Billing ──
-    path("billing/checkout", billing.checkout_session),
-    path("billing/portal", billing.customer_portal),
-    path("webhooks/stripe", billing.stripe_webhook),
-
+    path("webhooks/telnyx", views.telnyx_webhook, name="telnyx-webhook"),
+    path("webhooks/sms-status/twilio", views.sms_status_webhook_twilio, name="sms-status-webhook-twilio"),
+    path("webhooks/sms-status/telnyx", views.sms_status_webhook_telnyx, name="sms-status-webhook-telnyx"),
+    path("webhooks/recording/twilio", views.recording_webhook_twilio, name="recording-webhook-twilio"),
+    path("webhooks/recording/telnyx", views.recording_webhook_telnyx, name="recording-webhook-telnyx"),
+    path("voice/sample-twiml", views.sample_twiml, name="voice-sample-twiml"),
     path("functions/check-availability", views.fn_check_availability, name="fn-check-availability"),
     path("functions/book-appointment", views.fn_book_appointment, name="fn-book-appointment"),
     path("functions/appointment-booking", views.fn_appointment_booking, name="fn-appointment-booking"),
@@ -25,28 +26,18 @@ urlpatterns = [
 
     # ── Frontend read / action API (Part C-1) ──
     path("leads", views.LeadListView.as_view(), name="leads-list"),
-    # Bin (admin-only) — declared before <int:pk> for clarity (the int converter won't match "bin").
-    path("leads/bin", views.LeadBinView.as_view(), name="leads-bin"),
-    path("leads/bin/<int:pk>/restore", views.lead_restore, name="lead-restore"),
-    path("leads/bin/<int:pk>", views.lead_purge, name="lead-purge"),
-    path("leads/<int:pk>", views.LeadDetailView.as_view(), name="lead-detail"),  # GET/PATCH/DELETE
+    path("leads/<int:pk>", views.LeadDetailView.as_view(), name="lead-detail"),
+    path("leads/<int:pk>/restore", views.lead_restore, name="lead-restore"),
+    path("leads/<int:pk>/purge", views.lead_purge, name="lead-purge"),
     path("leads/<int:pk>/call", views.lead_call, name="lead-call"),
     path("leads/<int:pk>/dnc", views.lead_dnc, name="lead-dnc"),
     path("leads/<int:pk>/script", views.lead_script, name="lead-script"),
     path("leads/<int:pk>/script/generate", views.lead_script_generate, name="lead-script-generate"),
     path("leads/<int:pk>/message", views.lead_send_message, name="lead-message"),
+    path("calls/<int:pk>/recording", views.call_recording, name="call-recording"),
     path("appointments", views.AppointmentListCreateView.as_view(), name="appointments"),
     path("availability", views.availability, name="availability"),
     path("metrics", views.metrics, name="metrics"),
-    path("metrics/funnel", dashboard_views.funnel_metrics, name="funnel-metrics"),
-    path("calls/live", dashboard_views.live_calls, name="live-calls"),
-    path("calls/<int:call_id>/recording", log_views.call_recording, name="call-recording"),
-    path("exports", dashboard_views.export_csv, name="exports"),
-
-    # ── Logs viewer (system errors / audit activity / call events) ──
-    path("logs/system", log_views.system_logs, name="logs-system"),
-    path("logs/activity", log_views.activity_logs, name="logs-activity"),
-    path("logs/calls", log_views.call_logs, name="logs-calls"),
 
     # ── calendar: tasks, day-off, unified feed (Part C-2) ──
     path("calendar", views.calendar_feed, name="calendar-feed"),

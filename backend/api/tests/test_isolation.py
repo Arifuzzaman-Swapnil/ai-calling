@@ -293,6 +293,151 @@ class TenantSchedulingIsolationTests(TestCase):
         self.assertGreaterEqual(len(slots_b), len(slots_a))
 
 
+class TenantLeadDeleteTests(TestCase):
+    """DELETE /api/leads/<id> ARCHIVES only the tenant's own lead (Part P1.11): the lead
+    leaves the active list and workflows but its Consent/DNC/audit history is preserved
+    and it can be restored. Permanent removal is the separate typed-confirmation purge."""
+
+    def setUp(self):
+        self.tenant_a, self.user_a = _make_tenant("del_a")
+        self.tenant_b, self.user_b = _make_tenant("del_b")
+        self.lead_a = _make_lead(self.tenant_a, 500)
+        self.lead_b = _make_lead(self.tenant_b, 501)
+        self.client_a = _auth_client(self.user_a)
+
+    def test_delete_archives_and_preserves_history(self):
+        from crm.models import Consent
+
+        CallLog.objects.create(
+            tenant=self.tenant_a, lead=self.lead_a, call_type="qualify", status="ended"
+        )
+        Consent.objects.create(lead=self.lead_a, channel="voice", action="granted",
+                               source="test")
+        resp = self.client_a.delete(f"/api/leads/{self.lead_a.id}")
+        self.assertEqual(resp.status_code, 204)
+        self.lead_a.refresh_from_db()
+        self.assertTrue(self.lead_a.is_archived)
+        self.assertIsNotNone(self.lead_a.archived_at)
+        # Nothing cascaded — the whole point of archive-over-delete.
+        self.assertTrue(CallLog.objects.filter(lead_id=self.lead_a.id).exists())
+        self.assertTrue(Consent.objects.filter(lead_id=self.lead_a.id).exists())
+
+    def test_archived_lead_hidden_from_list_and_uncallable(self):
+        from crm.utils.consent import can_call
+
+        self.client_a.delete(f"/api/leads/{self.lead_a.id}")
+        resp = self.client_a.get("/api/leads")
+        ids = [row["id"] for row in resp.data["results"]]
+        self.assertNotIn(self.lead_a.id, ids)
+        # Visible with the explicit archived filter.
+        resp = self.client_a.get("/api/leads?archived=1")
+        ids = [row["id"] for row in resp.data["results"]]
+        self.assertIn(self.lead_a.id, ids)
+        # And the dial gate refuses it.
+        self.lead_a.refresh_from_db()
+        allowed, reason = can_call(self.lead_a)
+        self.assertFalse(allowed)
+        self.assertIn("archived", reason)
+
+    def test_restore_brings_lead_back(self):
+        self.client_a.delete(f"/api/leads/{self.lead_a.id}")
+        resp = self.client_a.post(f"/api/leads/{self.lead_a.id}/restore")
+        self.assertEqual(resp.status_code, 200)
+        self.lead_a.refresh_from_db()
+        self.assertFalse(self.lead_a.is_archived)
+        self.assertIsNone(self.lead_a.archived_at)
+
+    def test_delete_cross_tenant_returns_404(self):
+        resp = self.client_a.delete(f"/api/leads/{self.lead_b.id}")
+        self.assertEqual(resp.status_code, 404)
+        self.lead_b.refresh_from_db()
+        self.assertFalse(self.lead_b.is_archived)
+
+    def test_delete_unauthenticated_rejected(self):
+        resp = APIClient().delete(f"/api/leads/{self.lead_a.id}")
+        self.assertIn(resp.status_code, (401, 403))
+        self.lead_a.refresh_from_db()
+        self.assertFalse(self.lead_a.is_archived)
+
+    def test_delete_writes_audit_log(self):
+        from tenants.models import AuditLog
+
+        resp = self.client_a.delete(f"/api/leads/{self.lead_a.id}")
+        self.assertEqual(resp.status_code, 204)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action="lead.archive", target_type="lead", target_id=str(self.lead_a.id)
+            ).exists()
+        )
+
+
+class LeadPurgeSuppressionTests(TestCase):
+    """Permanent purge (Part P1.11): typed confirmation required; a DNC lead's number is
+    written to SuppressedNumber BEFORE the hard delete, and a re-imported suppressed
+    number is born DNC and unroutable — the full archive→purge→re-import demo scenario."""
+
+    def setUp(self):
+        self.tenant, self.user = _make_tenant("purge_a")
+        self.lead = _make_lead(self.tenant, 510)
+        # _make_lead's "555" area code fails phonenumbers validation at the public intake
+        # endpoint — use a normalizable number so the re-import leg of the test works.
+        self.lead.phone = "+12025550510"
+        self.lead.phone_hash = ""  # force re-hash for the new number on save
+        self.lead.save()
+        self.client = _auth_client(self.user)
+
+    def test_purge_requires_typed_confirmation(self):
+        resp = self.client.post(f"/api/leads/{self.lead.id}/purge", {"confirm": "wrong"},
+                                format="json")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data["code"], "confirmation_required")
+        self.assertTrue(Lead.objects.filter(id=self.lead.id).exists())
+
+    def test_purge_dnc_lead_writes_suppression_and_reimport_is_born_dnc(self):
+        from unittest.mock import patch
+
+        from crm.models import SuppressedNumber
+        from crm.utils.consent import revoke_all
+
+        phone = self.lead.phone
+        revoke_all(self.lead, source="test")  # make it a real DNC lead first
+
+        resp = self.client.post(f"/api/leads/{self.lead.id}/purge", {"confirm": phone},
+                                format="json")
+        self.assertEqual(resp.status_code, 204)
+        self.assertFalse(Lead.objects.filter(id=self.lead.id).exists())
+        self.assertTrue(SuppressedNumber.is_suppressed(phone, tenant=self.tenant))
+
+        # Re-import the same number through public intake with full consent claimed —
+        # it must be created DNC with every consent stripped and the call refused.
+        with patch("api.views.trigger_outbound_call") as dial:
+            resp = APIClient().post(
+                "/api/leads/intake",
+                {"tenant": self.tenant.slug, "phone": phone, "first_name": "Back",
+                 "voice_consent": True, "sms_consent": True, "call_now": True},
+                format="json")
+        self.assertEqual(resp.status_code, 201)
+        self.assertFalse(dial.called)  # never dialed
+        reborn = Lead.objects.get(phone=phone, tenant=self.tenant)
+        self.assertTrue(reborn.is_dnc)
+        self.assertFalse(reborn.voice_consent)
+        self.assertFalse(reborn.sms_consent)
+
+        from crm.utils.consent import can_call
+
+        allowed, reason = can_call(reborn)
+        self.assertFalse(allowed)
+
+    def test_purge_non_dnc_lead_does_not_suppress(self):
+        from crm.models import SuppressedNumber
+
+        phone = self.lead.phone
+        resp = self.client.post(f"/api/leads/{self.lead.id}/purge", {"confirm": phone},
+                                format="json")
+        self.assertEqual(resp.status_code, 204)
+        self.assertFalse(SuppressedNumber.is_suppressed(phone, tenant=self.tenant))
+
+
 class TenantCallLogIsolationTests(TestCase):
     """CallLog records are scoped to the owning tenant."""
 
@@ -317,3 +462,95 @@ class TenantCallLogIsolationTests(TestCase):
         self.assertNotIn(self.log_b.id, a_ids)
         self.assertIn(self.log_b.id, b_ids)
         self.assertNotIn(self.log_a.id, b_ids)
+
+
+class VoiceToolTenantIsolationTests(TestCase):
+    """The voice-call path (tools.get_lead, postcall.save_call, the Retell webhook) must
+    never resolve a lead belonging to a different tenant than the session/webhook claims,
+    even when a crafted/mistaken lead_id from another tenant is supplied (Phase 1a fix —
+    these previously did `Lead.objects.filter(id=session.lead_id)` with no tenant filter)."""
+
+    def setUp(self):
+        self.tenant_a, self.user_a = _make_tenant("vt_a")
+        self.tenant_b, self.user_b = _make_tenant("vt_b")
+        self.lead_a = _make_lead(self.tenant_a, 600)
+        self.lead_b = _make_lead(self.tenant_b, 601)
+        # _make_lead's "555" area code fails phonenumbers.is_valid_number() (555 isn't a
+        # real assigned NANP area code) — override with a normalizable number so the
+        # phone-fallback path below (which round-trips through normalize_phone) works.
+        self.lead_a.phone = "+12025550600"
+        self.lead_a.save(update_fields=["phone"])
+
+    def _session(self, **over):
+        from types import SimpleNamespace
+
+        base = dict(call_sid="cs-iso", lead_id=None, tenant_id=None, phone="",
+                    provider="telnyx", is_test=False, transcript=[])
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    def test_get_lead_cross_tenant_id_falls_back_to_same_tenant_match(self):
+        from voice.tools import get_lead
+
+        # Session claims tenant A but supplies tenant B's lead id (spoofed/stale lead_id).
+        session = self._session(lead_id=self.lead_b.id, tenant_id=self.tenant_a.id,
+                                phone=self.lead_a.phone)
+        lead = get_lead(session)
+        # Must not resolve to tenant B's lead — falls back to the phone-based lookup,
+        # scoped to tenant A, which finds lead_a.
+        self.assertIsNotNone(lead)
+        self.assertEqual(lead.id, self.lead_a.id)
+        self.assertNotEqual(lead.id, self.lead_b.id)
+
+    def test_get_lead_cross_tenant_id_no_fallback_never_leaks(self):
+        from voice.tools import get_lead
+
+        session = self._session(lead_id=self.lead_b.id, tenant_id=self.tenant_a.id,
+                                phone="+12025559999")
+        lead = get_lead(session)
+        # No existing tenant-A lead matches this phone → a NEW lead is created for tenant A;
+        # tenant B's lead is never returned.
+        self.assertIsNotNone(lead)
+        self.assertNotEqual(lead.id, self.lead_b.id)
+        self.assertEqual(lead.tenant_id, self.tenant_a.id)
+
+    def test_save_call_cross_tenant_lead_id_writes_nothing(self):
+        from voice.postcall import save_call
+
+        session = self._session(lead_id=self.lead_b.id, tenant_id=self.tenant_a.id,
+                                transcript=[("user", "hi")])
+        before = CallLog.objects.count()
+        save_call(session)
+        # Cross-tenant lead_id resolves to nothing under tenant A → save_call bails out
+        # early rather than silently attaching the call to tenant B's lead.
+        self.assertEqual(CallLog.objects.count(), before)
+        self.assertFalse(CallLog.objects.filter(lead=self.lead_b).exists())
+
+    def test_retell_webhook_cross_tenant_metadata_rejected(self):
+        payload = {
+            "event": "call_analyzed",
+            "call": {
+                "call_id": "retell-cross-1",
+                "metadata": {"lead_id": str(self.lead_b.id), "tenant_id": str(self.tenant_a.id)},
+                "call_analysis": {},
+            },
+        }
+        with patch("api.views.verify_retell_webhook", return_value=True):
+            resp = APIClient().post("/api/webhooks/retell", payload, format="json")
+        self.assertEqual(resp.status_code, 404)
+        self.assertFalse(CallLog.objects.filter(retell_call_id="retell-cross-1").exists())
+
+    def test_retell_webhook_correct_tenant_still_works(self):
+        payload = {
+            "event": "call_analyzed",
+            "call": {
+                "call_id": "retell-correct-1",
+                "metadata": {"lead_id": str(self.lead_a.id), "tenant_id": str(self.tenant_a.id)},
+                "call_analysis": {"call_summary": "ok"},
+            },
+        }
+        with patch("api.views.verify_retell_webhook", return_value=True):
+            resp = APIClient().post("/api/webhooks/retell", payload, format="json")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(CallLog.objects.filter(retell_call_id="retell-correct-1",
+                                               tenant=self.tenant_a).exists())

@@ -46,6 +46,28 @@ def _no_answer(ctx):
     )
 
 
+def _post_call(ctx):
+    parts = [f"Hi {ctx['first_name']}, thanks for speaking with {_BRAND}."]
+    if ctx["summary"]:
+        parts.append(ctx["summary"])
+    if ctx["when"]:
+        parts.append(f"Your {ctx['event_type']} is booked for {ctx['when']}.")
+    if ctx["meet_link"]:
+        parts.append(f"Join: {ctx['meet_link']}")
+    parts.append(_SIGNOFF)
+    return " ".join(parts)
+
+
+def _callback_confirm(ctx):
+    parts = [f"Hi {ctx['first_name']}, thanks for speaking with {_BRAND}."]
+    if ctx["when"]:
+        parts.append(f"We'll call you back on {ctx['when']} as requested.")
+    else:
+        parts.append("We'll call you back as requested.")
+    parts.append(_SIGNOFF)
+    return " ".join(parts)
+
+
 _RENDERERS = {
     Message.Kind.CONFIRMATION: _confirmation,
     Message.Kind.FOLLOWUP: _call_followup,
@@ -53,13 +75,12 @@ _RENDERERS = {
     Message.Kind.REMINDER_2H: _reminder_2h,
     Message.Kind.REMINDER_30M: _reminder_30m,
     Message.Kind.NO_ANSWER: _no_answer,
+    Message.Kind.POST_CALL: _post_call,
+    Message.Kind.CALLBACK_CONFIRM: _callback_confirm,
 }
 
 
-from django.template import Context, Template
-from crm.models import MessageTemplate
-
-def render(kind: str, ctx: dict, tenant=None) -> str:
+def render(kind: str, ctx: dict) -> str:
     """Render an SMS body. `ctx` should provide the keys the template uses."""
     safe = {
         "first_name": "there",
@@ -68,23 +89,10 @@ def render(kind: str, ctx: dict, tenant=None) -> str:
         "reschedule_url": "",
         "booking_url": "",
         "next_step": "we'll follow up shortly",
+        "summary": "",
+        "meet_link": "",
         **(ctx or {}),
     }
-    
-    if tenant:
-        template_obj = MessageTemplate.objects.filter(
-            tenant=tenant, 
-            kind=kind, 
-            channel=MessageTemplate.Channel.SMS
-        ).first()
-        
-        if template_obj and template_obj.body_template:
-            try:
-                t = Template(template_obj.body_template)
-                return t.render(Context(safe))
-            except Exception:
-                pass # fallback on error
-                
     renderer = _RENDERERS.get(kind)
     if not renderer:
         raise ValueError(f"Unknown SMS kind: {kind}")

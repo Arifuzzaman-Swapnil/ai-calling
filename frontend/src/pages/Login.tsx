@@ -29,7 +29,7 @@ export default function Login() {
   return (
     <AuthShell title="Sign in" subtitle="Welcome back to your AI calling dashboard.">
       <form onSubmit={submit} className="space-y-4">
-        <Field label="Email or Username" type="text" value={email} onChange={setEmail} />
+        <Field label="Email" type="email" value={email} onChange={setEmail} />
         <Field label="Password" type="password" value={password} onChange={setPassword} />
         {err && <p className="field-error">{err}</p>}
         <button className="btn-primary w-full" disabled={busy}>

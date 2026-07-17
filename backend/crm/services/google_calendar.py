@@ -41,11 +41,23 @@ _STATE_MAX_AGE = 600  # seconds
 
 
 class GoogleNotConfigured(Exception):
-    """Raised when GOOGLE_OAUTH credentials are missing or the client libs aren't installed."""
+    """Raised when GOOGLE_OAUTH credentials are missing or the client libs aren't installed.
+
+    Carries a machine-readable `code` so callers can build a stable API contract instead
+    of string-matching the message, which is free to reword."""
+
+    def __init__(self, message: str, code: str = "google_not_configured"):
+        super().__init__(message)
+        self.code = code
 
 
 class GoogleSyncError(Exception):
-    """Raised when a sync fails (auth revoked, network, API error)."""
+    """Raised when a sync fails (auth revoked, network, API error). See GoogleNotConfigured
+    for why this carries a `code`."""
+
+    def __init__(self, message: str, code: str = "google_sync_error"):
+        super().__init__(message)
+        self.code = code
 
 
 def _cfg(tenant=None) -> dict:
@@ -168,7 +180,8 @@ def _credentials_for(account):
     )
     if not creds.valid:
         if not creds.refresh_token:
-            raise GoogleSyncError("No refresh token — reconnect the Google account.")
+            raise GoogleSyncError("No refresh token — reconnect the Google account.",
+                                  code="reauth_required")
         creds.refresh(Request())
         account.access_token = creds.token or ""
         account.token_expiry = creds.expiry

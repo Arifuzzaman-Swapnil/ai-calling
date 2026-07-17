@@ -186,16 +186,14 @@ class Lead(models.Model):
     call_attempts = models.PositiveSmallIntegerField(default=0)
     # No-answer auto-retry: when set, the scheduler re-dials at/after this time (max 2 retries).
     next_retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # Soft delete (Part P1.11): the default "Delete" archives — removes the lead from active
+    # workflows (list, retries, campaigns) while preserving its Consent/DNC/audit history.
+    # Hard removal is a separate, typed-confirmation purge that writes a SuppressedNumber
+    # first (see api.views.lead_purge).
+    is_archived = models.BooleanField(default=False, db_index=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
-
-    # Soft delete → "bin". We NEVER hard-delete a lead from the UI: all 5 child FKs (CallLog,
-    # Consent, Appointment, Message, LeadEnrollment) CASCADE off Lead, so a hard delete would wipe
-    # the call/consent history. Binning just flips is_deleted; an admin can restore or purge.
-    is_deleted = models.BooleanField(default=False, db_index=True)
-    deleted_at = models.DateTimeField(null=True, blank=True)
-    deleted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
-                                   on_delete=models.SET_NULL, related_name="deleted_leads")
 
     class Meta:
         ordering = ["-created_at"]
@@ -208,23 +206,6 @@ class Lead(models.Model):
         if self.phone and not self.phone_hash:
             self.phone_hash = hashlib.sha256(self.phone.encode()).hexdigest()
         super().save(*args, **kwargs)
-
-    def soft_delete(self, user=None):
-        """Move to the bin: hide from tenant views AND stop all automation targeting it. Clearing
-        next_retry_at is critical — otherwise the scheduler would keep auto-dialing a 'deleted' lead."""
-        from django.utils import timezone
-
-        self.is_deleted = True
-        self.deleted_at = timezone.now()
-        self.deleted_by = user if (user and getattr(user, "is_authenticated", False)) else None
-        self.next_retry_at = None
-        self.save(update_fields=["is_deleted", "deleted_at", "deleted_by", "next_retry_at", "updated_at"])
-
-    def restore(self):
-        self.is_deleted = False
-        self.deleted_at = None
-        self.deleted_by = None
-        self.save(update_fields=["is_deleted", "deleted_at", "deleted_by", "updated_at"])
 
     @property
     def full_name(self):
@@ -260,6 +241,40 @@ class Consent(models.Model):
         return f"{self.lead_id} {self.channel} {self.action} @ {self.created_at:%Y-%m-%d}"
 
 
+class SuppressedNumber(models.Model):
+    """A phone number that must never be contacted again, independent of any Lead row
+    (Part P1.11). Written when a DNC lead is permanently purged — the Lead and its Consent
+    rows cascade-delete, but this survives, so re-importing the same number (CSV, sheet,
+    web form) can never resurrect it as a callable lead. Keyed by the same sha256 phone
+    hash Lead.phone_hash uses; the raw number is deliberately NOT stored (the purge's
+    whole point is removing the PII)."""
+
+    tenant = _tenant_fk("suppressed_numbers")
+    phone_hash = models.CharField(max_length=64, db_index=True)
+    reason = models.CharField(max_length=200, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "phone_hash"],
+                                    name="uniq_suppressed_number_per_tenant"),
+        ]
+
+    def __str__(self):
+        return f"SuppressedNumber<{self.phone_hash[:12]}… tenant={self.tenant_id}>"
+
+    @classmethod
+    def is_suppressed(cls, phone: str, tenant=None) -> bool:
+        if not phone:
+            return False
+        h = hashlib.sha256(phone.encode()).hexdigest()
+        qs = cls.objects.filter(phone_hash=h)
+        if tenant is not None:
+            qs = qs.filter(tenant=tenant)
+        return qs.exists()
+
+
 # ─────────────────────────── call log ───────────────────────────
 
 class CallLog(models.Model):
@@ -268,8 +283,7 @@ class CallLog(models.Model):
     tenant = _tenant_fk("calls")
     lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="calls")
     retell_call_id = models.CharField(max_length=120, blank=True, db_index=True)
-    provider = models.CharField(max_length=20, default="twilio")
-    prompt = models.ForeignKey("crm.AgentPrompt", on_delete=models.SET_NULL, null=True, blank=True, related_name="calls")
+    provider = models.CharField(max_length=16, blank=True)  # twilio / telnyx / retell
     call_type = models.CharField(max_length=40, default="qualify")  # qualify/follow-up/book/re-engage
 
     status = models.CharField(max_length=40, choices=CallStatus.choices, blank=True)
@@ -277,7 +291,17 @@ class CallLog(models.Model):
 
     transcript = models.TextField(blank=True)
     summary = models.TextField(blank=True)
-    recording_url = models.URLField(blank=True)
+    recording_url = models.URLField(blank=True)  # legacy Retell hot-link
+    recording_file = models.FileField(upload_to="recordings/%Y/%m/", blank=True)
+    recording_status = models.CharField(max_length=20, blank=True)  # pending/ready/failed/expired
+    recording_sha256 = models.CharField(max_length=64, blank=True)  # integrity checksum of the stored file
+    # Decision trace (Part P2.4): tool events (name/status/code/latency), LLM metadata
+    # (model, turns, latency, interruptions), scheduling-preference snapshot, end reason —
+    # written once by voice/postcall.save_call so support can diagnose a bad call without
+    # raw server logs. `retell_call_id` ("provider:call_sid") doubles as the trace id.
+    trace = models.JSONField(default=dict, blank=True)
+    prompt_version = models.CharField(max_length=20, blank=True)  # sha256 prefix of the live prompt
+    direction = models.CharField(max_length=8, blank=True)  # inbound/outbound
     collected_fields = models.JSONField(default=dict, blank=True)  # raw structured extraction
     script = models.JSONField(default=dict, blank=True)  # pre-call AI Q&A script snapshot
     sentiment = models.CharField(max_length=40, blank=True)
@@ -334,6 +358,67 @@ class Appointment(models.Model):
         return f"{settings.FRONTEND_BASE_URL}/manage/{self.reschedule_token}"
 
 
+class SlotHoldStatus(models.TextChoices):
+    ACTIVE = "active", "Active"
+    FINALIZED = "finalized", "Finalized"
+    EXPIRED = "expired", "Expired"
+    CANCELLED = "cancelled", "Cancelled"
+
+
+class SlotHold(models.Model):
+    """A temporary hold on a slot between the caller picking a time and confirming the
+    read-back (spec P1.3 confirmation gate). No appointment is ever created without one of
+    these being finalized first — it's what makes "I do not want Monday" and a full,
+    heard-and-confirmed read-back binding on the AI, not just the prompt's word.
+
+    Two overlapping calls can hold the same slot; only one finalize wins (create_booking's
+    existing select_for_update re-check inside finalize_appointment is the actual guard) —
+    the hold itself is an early, cheap rejection, not the source of truth for conflicts.
+    """
+    tenant = _tenant_fk("slot_holds")
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="slot_holds")
+    event_type = models.CharField(max_length=40, choices=EventType.choices)
+    start_time = models.DateTimeField()  # UTC, same convention as Appointment.start_time
+    timezone = models.CharField(max_length=64)  # business tz the slot was computed in
+    idempotency_key = models.CharField(max_length=140, unique=True, db_index=True)
+    status = models.CharField(max_length=20, choices=SlotHoldStatus.choices,
+                              default=SlotHoldStatus.ACTIVE)
+    expires_at = models.DateTimeField()
+    appointment = models.ForeignKey(Appointment, null=True, blank=True,
+                                    on_delete=models.SET_NULL, related_name="slot_hold")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"SlotHold<{self.status} {self.event_type} for lead {self.lead_id} @ {self.start_time}>"
+
+
+class CallAnalysis(models.Model):
+    """Automated call-quality evaluation (Part P2.5). One row per evaluated call:
+    deterministic rule results computed from the transcript + decision trace (each failed
+    rule names its evidence — no unsupported "hallucination" guesses), a 0-100 score from
+    the weighted pass ratio, and an optional LLM secondary layer (skipped cleanly when no
+    OpenAI key is configured)."""
+
+    tenant = _tenant_fk("call_analyses")
+    call_log = models.OneToOneField(CallLog, on_delete=models.CASCADE, related_name="analysis")
+    # {rule_name: {"passed": bool, "evidence": str, "weight": int}}
+    rules = models.JSONField(default=dict, blank=True)
+    score = models.PositiveSmallIntegerField(default=0)  # 0-100 weighted pass ratio
+    flags = models.JSONField(default=list, blank=True)   # failed rule names, for filtering
+    llm = models.JSONField(default=dict, blank=True)     # optional secondary layer output
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name_plural = "call analyses"
+
+    def __str__(self):
+        return f"CallAnalysis<call={self.call_log_id} score={self.score}>"
+
+
 # ─────────────────────────── message ───────────────────────────
 
 class Message(models.Model):
@@ -350,6 +435,8 @@ class Message(models.Model):
         REMINDER_2H = "reminder_2h", "Reminder 2h"
         REMINDER_30M = "reminder_30m", "Reminder 30m"
         NO_ANSWER = "no_answer", "No-answer follow-up"
+        POST_CALL = "post_call", "Post-call recap"
+        CALLBACK_CONFIRM = "callback_confirm", "Callback-time confirmation"
         MANUAL = "manual", "Manual message"
 
     tenant = _tenant_fk("messages")
@@ -555,166 +642,3 @@ class GoogleCalendarEvent(models.Model):
 
     def __str__(self):
         return f"GEvent<{self.summary}> @ {self.start}"
-
-
-# ─────────────────────────── campaigns & templates ───────────────────────────
-
-class MessageTemplate(models.Model):
-    """Editable SMS/Email templates per tenant."""
-    class Channel(models.TextChoices):
-        SMS = "sms", "SMS"
-        EMAIL = "email", "Email"
-        
-    tenant = _tenant_fk("message_templates")
-    name = models.CharField(max_length=120)
-    kind = models.CharField(max_length=40, help_text="e.g. confirmation, no_answer, custom")
-    channel = models.CharField(max_length=10, choices=Channel.choices, default=Channel.SMS)
-    body_template = models.TextField()
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        ordering = ["-created_at"]
-        unique_together = [("tenant", "kind", "channel")]
-
-    def __str__(self):
-        return f"{self.name} ({self.channel})"
-
-
-class Campaign(models.Model):
-    """A multi-step automation workflow."""
-    class TriggerEvent(models.TextChoices):
-        LEAD_NEW = "lead_new", "New Lead"
-        CALL_NO_ANSWER = "call_no_answer", "Call No Answer"
-        APPT_BOOKED = "appt_booked", "Appointment Booked"
-        MANUAL = "manual", "Manual Enrollment"
-
-    tenant = _tenant_fk("campaigns")
-    name = models.CharField(max_length=120)
-    description = models.TextField(blank=True)
-    trigger_event = models.CharField(max_length=40, choices=TriggerEvent.choices, default=TriggerEvent.MANUAL)
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        ordering = ["-created_at"]
-
-    def __str__(self):
-        return self.name
-
-
-class CampaignStep(models.Model):
-    """A node in the campaign workflow."""
-    class StepType(models.TextChoices):
-        WAIT = "wait", "Wait (Delay)"
-        CALL = "call", "Outbound AI Call"
-        SMS = "sms", "Send SMS"
-        EMAIL = "email", "Send Email"
-        CONDITION = "condition", "Condition (Branch)"
-
-    campaign = models.ForeignKey(Campaign, on_delete=models.CASCADE, related_name="steps")
-    name = models.CharField(max_length=120, blank=True)
-    step_type = models.CharField(max_length=20, choices=StepType.choices)
-    config = models.JSONField(default=dict, blank=True)
-    
-    # Branching
-    next_step_success = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="success_from")
-    next_step_failure = models.ForeignKey("self", on_delete=models.SET_NULL, null=True, blank=True, related_name="failure_from")
-    
-    # For simple linear sequences where we don't have multiple branches, we can just use next_step_success.
-    is_start_node = models.BooleanField(default=False)
-
-    def __str__(self):
-        return f"{self.campaign.name} -> {self.step_type} ({self.pk})"
-
-
-class LeadEnrollment(models.Model):
-    """Tracks a lead's progress through a campaign."""
-    class Status(models.TextChoices):
-        ACTIVE = "active", "Active"
-        PAUSED = "paused", "Paused"
-        COMPLETED = "completed", "Completed"
-        CANCELLED = "cancelled", "Cancelled"
-        ERROR = "error", "Error"
-
-    tenant = _tenant_fk("enrollments")
-    lead = models.ForeignKey("crm.Lead", on_delete=models.CASCADE, related_name="enrollments")
-    campaign = models.ForeignKey(Campaign, on_delete=models.CASCADE, related_name="enrollments")
-    current_step = models.ForeignKey(CampaignStep, on_delete=models.SET_NULL, null=True, blank=True)
-    status = models.CharField(max_length=20, choices=Status.choices, default=Status.ACTIVE)
-    
-    next_execution_at = models.DateTimeField(null=True, blank=True, db_index=True)
-    log = models.JSONField(default=list, blank=True)
-    
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        ordering = ["-created_at"]
-        unique_together = [("lead", "campaign")]
-
-    def __str__(self):
-        return f"{self.lead} in {self.campaign} ({self.status})"
-
-# ─────────────────────────── ai quality & analytics ───────────────────────────
-
-class AgentPrompt(models.Model):
-    """Versioned system prompts for A/B testing."""
-    tenant = _tenant_fk("prompts")
-    name = models.CharField(max_length=120)
-    content = models.TextField()
-    version = models.PositiveIntegerField(default=1)
-    is_active = models.BooleanField(default=True)
-    weight = models.PositiveIntegerField(default=50, help_text="Weight for A/B routing")
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-    
-    class Meta:
-        ordering = ["-created_at"]
-        
-    def __str__(self):
-        return f"{self.name} v{self.version}"
-
-class CallAnalysis(models.Model):
-    """Post-call AI evaluation scores."""
-    call_log = models.OneToOneField("crm.CallLog", on_delete=models.CASCADE, related_name="analysis")
-    ai_score = models.PositiveIntegerField(null=True, blank=True)
-    hallucination_detected = models.BooleanField(default=False)
-    objection_handling_score = models.PositiveIntegerField(null=True, blank=True)
-    improvement_suggestions = models.TextField(blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-
-class EvalRun(models.Model):
-    """One offline eval-harness invocation (manage.py eval_agent), persisted so a prompt version's
-    quality history is queryable and comparable over time — not just a loose JSON file. Written AFTER
-    the harness's rolled-back transaction (the eval fixtures roll back; the SCORES persist)."""
-    prompt = models.ForeignKey("crm.AgentPrompt", null=True, blank=True,
-                               on_delete=models.SET_NULL, related_name="eval_runs")
-    prompt_source = models.CharField(max_length=200)   # "bundled …" or "AgentPrompt#12 name v3"
-    prompt_sha = models.CharField(max_length=16, db_index=True)
-    agent_model = models.CharField(max_length=60)
-    judge_model = models.CharField(max_length=60, blank=True)
-    samples = models.PositiveIntegerField(default=1)
-    git_sha = models.CharField(max_length=40, blank=True)
-    overall = models.CharField(max_length=12)          # PASS / WARN / FAIL / PARTIAL
-    totals = models.JSONField(default=dict)            # {"pass":n,"warn":n,"fail":n,"partial":n}
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        ordering = ["-created_at"]
-
-    def __str__(self):
-        return f"eval {self.prompt_source} [{self.prompt_sha}] {self.overall}"
-
-
-class EvalResult(models.Model):
-    """Per-scenario outcome within an EvalRun."""
-    run = models.ForeignKey(EvalRun, on_delete=models.CASCADE, related_name="results")
-    scenario_id = models.CharField(max_length=80)
-    verdict = models.CharField(max_length=12)
-    deterministic = models.JSONField(default=dict)     # {check_id: {passes,total,rate,hard,...}}
-    judge = models.JSONField(default=dict)             # {dim: {median,scores,...}}
-    errors = models.JSONField(default=list)

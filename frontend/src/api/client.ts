@@ -1,11 +1,8 @@
 import axios from "axios";
 
 import type {
-  AgentPrompt,
-  PromptReportRow,
   Appointment,
   AvailabilitySlots,
-  BinnedLead,
   CalendarFeed,
   CallScript,
   GoogleStatus,
@@ -78,7 +75,6 @@ export interface AuthResult {
 export interface Me {
   email: string;
   is_staff: boolean;
-  role: "owner" | "admin" | "member" | null;
   tenant: { name: string; slug: string } | null;
 }
 
@@ -88,12 +84,16 @@ export interface AgentSettings {
   agent_prompt: string;
   welcome_greeting: string;
   tts_voice: string;
-  voice_mode: "text" | "realtime";
-  vad_silence_ms: number;
+  telnyx_tts_voice: string;
 }
 export interface VoiceOption {
   id: string;
   label: string;
+}
+export interface VoiceCatalog {
+  twilio: VoiceOption[];
+  telnyx: VoiceOption[];
+  active_provider: string;
 }
 export interface TelephonyStatus {
   configured: boolean;
@@ -103,9 +103,6 @@ export interface TelephonyStatus {
   provider: string;
   telnyx_configured: boolean;
   telnyx_from_number: string;
-  telnyx_api_key_masked?: string;
-  telnyx_texml_app_id?: string;
-  telnyx_account_sid?: string;
   public_base_configured: boolean;
 }
 export interface TelephonyInput {
@@ -113,11 +110,6 @@ export interface TelephonyInput {
   twilio_auth_token?: string;
   twilio_from_number?: string;
   transfer_number?: string;
-  telnyx_api_key?: string;
-  telnyx_from_number?: string;
-  telnyx_texml_app_id?: string;
-  telnyx_account_sid?: string;
-  telnyx_tts_voice?: string;
 }
 
 export interface GoogleSettings {
@@ -209,63 +201,6 @@ export interface OpenAiKeyStatus {
   updated_at: string;
 }
 
-export interface LogParams {
-  scope?: "all";
-  tenant_id?: number;
-  q?: string;
-  level?: string;
-  status?: string;
-  disposition?: string;
-  since_hours?: number;
-  limit?: number;
-  offset?: number;
-}
-export interface LogPage<T> {
-  results: T[];
-  count: number;
-  limit: number;
-  offset: number;
-}
-export interface LogTenant {
-  id: number;
-  name: string;
-}
-export interface SystemLogRow {
-  id: number;
-  level: "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
-  logger_name: string;
-  message: string;
-  traceback: string;
-  module: string;
-  func: string;
-  line: number | null;
-  created_at: string;
-  tenant: LogTenant | null;
-}
-export interface ActivityLogRow {
-  id: number;
-  action: string;
-  actor: string | null;
-  target_type: string;
-  target_id: string;
-  ip: string | null;
-  metadata: Record<string, unknown>;
-  created_at: string;
-  tenant: LogTenant | null;
-}
-export interface CallLogRow {
-  id: number;
-  provider: string;
-  call_type: string;
-  status: string;
-  disposition: string;
-  duration_seconds: number | null;
-  summary: string;
-  lead: { id: number; name: string; phone: string } | null;
-  created_at: string;
-  tenant: LogTenant | null;
-}
-
 export const api = {
   // ── auth ──
   signup: (email: string, password: string, business_name: string) =>
@@ -285,8 +220,13 @@ export const api = {
   getAgentSettings: () => http.get<AgentSettings>("/settings/agent").then((r) => r.data),
   saveAgentSettings: (p: Partial<AgentSettings>) =>
     http.patch<AgentSettings>("/settings/agent", p).then((r) => r.data),
-  getVoices: () =>
-    http.get<{ voices: VoiceOption[] }>("/settings/voices").then((r) => r.data.voices),
+  getVoices: () => http.get<VoiceCatalog>("/settings/voices").then((r) => r.data),
+  getVoiceSample: (provider: string, voiceId: string) =>
+    http
+      .get(`/settings/voices/${provider}/${encodeURIComponent(voiceId)}/sample`, { responseType: "blob" })
+      .then((r) => r.data as Blob),
+  getCallRecording: (callId: number) =>
+    http.get(`/calls/${callId}/recording`, { responseType: "blob" }).then((r) => r.data as Blob),
   getTelephony: (validate = false) =>
     http
       .get<TelephonyStatus>("/settings/telephony", { params: validate ? { validate: 1 } : {} })
@@ -327,11 +267,6 @@ export const api = {
     fd.append("file", file);
     return http.post("/settings/knowledge", fd).then((r) => r.data);
   },
-  addKnowledgeText: (text: string) => {
-    const fd = new FormData();
-    fd.append("text", text);
-    return http.post("/settings/knowledge", fd).then((r) => r.data);
-  },
   deleteKnowledge: (id: number) =>
     http.delete(`/settings/knowledge/${id}`).then((r) => r.data),
   rebuildKnowledge: () =>
@@ -344,20 +279,6 @@ export const api = {
     http.post<{ reply: string }>("/agent/test/turn", { session_id, text }).then((r) => r.data),
   testEnd: (session_id: string) =>
     http.post("/agent/test/end", { session_id }).then((r) => r.data),
-
-  // ── prompt versions + A/B (tenant admin) ──
-  listPrompts: () => http.get<AgentPrompt[]>("/settings/prompts").then((r) => r.data),
-  promptReport: () =>
-    http.get<{ report: PromptReportRow[] }>("/settings/prompts/report").then((r) => r.data.report),
-  createPrompt: (p: { name: string; content: string }) =>
-    http.post<AgentPrompt>("/settings/prompts", p).then((r) => r.data),
-  updatePrompt: (id: number, p: Partial<Pick<AgentPrompt, "name" | "content" | "weight">>) =>
-    http.patch<AgentPrompt>(`/settings/prompts/${id}`, p).then((r) => r.data),
-  deletePrompt: (id: number) => http.delete(`/settings/prompts/${id}`).then((r) => r.data),
-  activatePrompt: (id: number, opts?: { exclusive?: boolean; weight?: number }) =>
-    http.post<AgentPrompt>(`/settings/prompts/${id}/activate`, opts ?? {}).then((r) => r.data),
-  deactivatePrompt: (id: number) =>
-    http.post<AgentPrompt>(`/settings/prompts/${id}/deactivate`, {}).then((r) => r.data),
 
   // ── platform admin (staff only) ──
   adminTenants: () =>
@@ -372,23 +293,6 @@ export const api = {
 
   // ── reads ──
   getMetrics: () => http.get<Metrics>("/metrics").then((r) => r.data),
-  getFunnelMetrics: () => http.get("/metrics/funnel").then((r) => r.data),
-  getLiveCalls: () => http.get("/calls/live").then((r) => r.data),
-
-  // ── logs viewer ──
-  getSystemLogs: (params: LogParams = {}) =>
-    http.get<LogPage<SystemLogRow>>("/logs/system", { params }).then((r) => r.data),
-  getActivityLogs: (params: LogParams = {}) =>
-    http.get<LogPage<ActivityLogRow>>("/logs/activity", { params }).then((r) => r.data),
-  getCallLogs: (params: LogParams = {}) =>
-    http.get<LogPage<CallLogRow>>("/logs/calls", { params }).then((r) => r.data),
-
-  // Fetch a call recording through the authed proxy and return a playable object URL.
-  // (A raw <audio src> can't send the Bearer token, so we fetch bytes and wrap them.)
-  getCallRecording: (id: number) =>
-    http
-      .get(`/calls/${id}/recording`, { responseType: "blob" })
-      .then((r) => URL.createObjectURL(r.data)),
 
   getLeads: (filters: LeadFilters = {}) =>
     http
@@ -397,18 +301,6 @@ export const api = {
 
   getLead: (id: number | string) =>
     http.get<LeadDetail>(`/leads/${id}`).then((r) => r.data),
-  updateLead: (id: number | string, payload: Partial<LeadDetail>) =>
-    http.patch<LeadDetail>(`/leads/${id}`, payload).then((r) => r.data),
-  deleteLead: (id: number | string) =>
-    http.delete(`/leads/${id}`).then((r) => r.data),
-
-  // ── bin / trash (admin only) ──
-  getBinnedLeads: () =>
-    http.get<Paginated<BinnedLead>>("/leads/bin").then((r) => r.data),
-  restoreLead: (id: number | string) =>
-    http.post(`/leads/bin/${id}/restore`, {}).then((r) => r.data),
-  permanentDeleteLead: (id: number | string) =>
-    http.delete(`/leads/bin/${id}`).then((r) => r.data),
 
   getAppointments: (when?: "upcoming" | "past") =>
     http
@@ -454,6 +346,11 @@ export const api = {
 
   markDnc: (id: number, reason = "") =>
     http.post(`/leads/${id}/dnc`, { reason }).then((r) => r.data),
+
+  // DELETE archives (soft delete, restorable); permanent purge is a separate backend
+  // endpoint requiring typed confirmation and is deliberately not exposed in the UI yet.
+  deleteLead: (id: number) => http.delete(`/leads/${id}`).then((r) => r.data),
+  restoreLead: (id: number) => http.post(`/leads/${id}/restore`, {}).then((r) => r.data),
 
   // ── pre-call AI Q&A script ──
   getLeadScript: (id: number) =>

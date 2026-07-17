@@ -2,14 +2,10 @@ import {
   CalendarCheck,
   CalendarDays,
   ExternalLink,
-  Layers,
   LayoutDashboard,
   Mic,
-  PhoneCall,
-  ScrollText,
   Settings,
   ShieldCheck,
-  Trash2,
   Users,
   type LucideIcon,
 } from "lucide-react";
@@ -26,23 +22,17 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   { to: "/", label: "Overview", icon: LayoutDashboard, end: true },
-  { to: "/calls/live", label: "Live calls", icon: PhoneCall },
   { to: "/leads", label: "Leads", icon: Users },
   { to: "/appointments", label: "Appointments", icon: CalendarCheck },
   { to: "/calendar", label: "Calendar", icon: CalendarDays },
   { to: "/test-agent", label: "Test agent", icon: Mic },
-  { to: "/logs", label: "Logs", icon: ScrollText },
   { to: "/settings", label: "Settings", icon: Settings },
 ];
 
 export function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const { user } = useAuth();
-  const isTenantAdmin = user?.role === "owner" || user?.role === "admin";
   const items: NavItem[] = [
     ...NAV,
-    // Admin-only pages — visible to tenant owner/admin (matches the backend IsTenantAdmin guard).
-    ...(isTenantAdmin ? [{ to: "/prompts", label: "Prompts", icon: Layers } as NavItem] : []),
-    ...(isTenantAdmin ? [{ to: "/leads/bin", label: "Bin", icon: Trash2 } as NavItem] : []),
     ...(user?.is_staff ? [{ to: "/admin", label: "Platform admin", icon: ShieldCheck } as NavItem] : []),
   ];
 

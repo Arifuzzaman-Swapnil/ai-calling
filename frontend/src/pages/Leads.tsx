@@ -1,15 +1,15 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, Download, Search, Users } from "lucide-react";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChevronLeft, ChevronRight, Search, Trash2, Users } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
-import { api, http, type LeadFilters } from "../api/client";
-import { tokenStore } from "../api/client";
+import { api, type LeadFilters } from "../api/client";
 import EmptyState from "../components/EmptyState";
 import ErrorState from "../components/ErrorState";
 import ScoreBadge from "../components/ScoreBadge";
 import { TableSkeleton } from "../components/Skeleton";
 import StatusBadge from "../components/StatusBadge";
+import { useToast } from "../components/Toast";
 import { initials, timeAgo } from "../lib/format";
 
 const STATUS_OPTIONS = [
@@ -42,11 +42,23 @@ const SCORE_OPTIONS = [
 
 export default function Leads() {
   const [filters, setFilters] = useState<LeadFilters>({ page: 1 });
+  const qc = useQueryClient();
+  const toast = useToast();
 
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["leads", filters],
     queryFn: () => api.getLeads(filters),
     placeholderData: keepPreviousData,
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (id: number) => api.deleteLead(id),
+    onSuccess: () => {
+      toast.success("Lead archived.");
+      qc.invalidateQueries({ queryKey: ["leads"] });
+      qc.invalidateQueries({ queryKey: ["metrics"] });
+    },
+    onError: () => toast.error("Could not archive lead."),
   });
 
   const set = (patch: Partial<LeadFilters>) =>
@@ -80,18 +92,6 @@ export default function Leads() {
           options={SCORE_OPTIONS}
         />
         <span className="ml-auto text-sm text-muted">{data?.count ?? 0} leads</span>
-        <button
-          onClick={() => {
-            const url = new URL(`${http.defaults.baseURL}/exports`);
-            url.searchParams.set("entity", "leads");
-            const token = tokenStore.access;
-            if (token) url.searchParams.set("token", token);
-            window.open(url.toString(), "_blank");
-          }}
-          className="btn-outline btn-sm h-[38px]"
-        >
-          <Download className="h-4 w-4" /> Export
-        </button>
       </div>
 
       {isLoading ? (
@@ -114,6 +114,7 @@ export default function Leads() {
                 <th>Score</th>
                 <th>Status</th>
                 <th>Created</th>
+                <th className="w-px" />
               </tr>
             </thead>
             <tbody>
@@ -141,6 +142,25 @@ export default function Leads() {
                     <StatusBadge status={l.status} label={l.status_display} />
                   </td>
                   <td className="text-faint">{timeAgo(l.created_at)}</td>
+                  <td>
+                    <button
+                      className="btn-ghost btn-sm text-faint hover:text-danger"
+                      title="Archive lead"
+                      aria-label={`Archive ${l.full_name || l.phone}`}
+                      disabled={deleteMut.isPending}
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            `Archive ${l.full_name || l.phone}? They'll leave the active list and all automated workflows, but their history is kept and they can be restored.`,
+                          )
+                        ) {
+                          deleteMut.mutate(l.id);
+                        }
+                      }}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>

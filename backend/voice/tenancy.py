@@ -55,12 +55,6 @@ def openai_model() -> str:
     return settings.VOICE.get("OPENAI_MODEL", "gpt-4o-mini")
 
 
-def voice_mode(tenant) -> str:
-    cfg = config_for(tenant)
-    if cfg and getattr(cfg, "voice_mode", ""):
-        return cfg.voice_mode
-    return settings.VOICE.get("MODE", "text")
-
 def embed_model() -> str:
     ps = _platform()
     if ps and ps.embed_model:
@@ -68,14 +62,7 @@ def embed_model() -> str:
     return settings.KB.get("EMBED_MODEL", "text-embedding-3-small")
 
 
-
 # ── per-tenant voice/telephony config ──
-
-def primary_language(tenant) -> str:
-    cfg = config_for(tenant)
-    if cfg and cfg.primary_language:
-        return cfg.primary_language
-    return "en-US"
 
 def tts_voice(tenant) -> str:
     cfg = config_for(tenant)
@@ -85,53 +72,24 @@ def tts_voice(tenant) -> str:
 
 
 def greeting(tenant, lead) -> str:
-    """The first spoken line. Per-tenant welcome, else a personalized default."""
+    """The first spoken line. Per-tenant welcome, else a personalized default. When the
+    tenant has a recording disclosure configured (Part P2.8) it is spoken FIRST, before
+    any greeting — disclosure that comes after pleasantries isn't disclosure."""
     cfg = config_for(tenant)
     name = f" {lead.first_name}" if lead and getattr(lead, "first_name", "") else ""
+    disclosure = ""
+    if cfg and getattr(cfg, "recording_disclosure", ""):
+        disclosure = cfg.recording_disclosure.strip()
+        if disclosure and not disclosure.endswith((".", "!", "?")):
+            disclosure += "."
+        disclosure += " "
     if cfg and cfg.welcome_greeting:
         # Allow a {name} placeholder in the tenant's custom greeting.
-        return cfg.welcome_greeting.replace("{name}", name.strip())
-    agent = (cfg.agent_name if cfg and cfg.agent_name else settings.VOICE.get("DEFAULT_AGENT_NAME", "Alex"))
-    biz = (cfg.business_name if cfg and cfg.business_name else settings.VOICE.get("DEFAULT_BUSINESS_NAME", "our office"))
-    # Warmer, more engaging opener: acknowledge WHY we're calling (their inquiry) and ask a light,
-    # easy-to-answer opener — not a stiff "calling on behalf of". Reference the lead's interest if known.
-    interest = ""
-    if lead and getattr(lead, "service_interest", ""):
-        try:
-            interest = f" about {lead.get_service_interest_display().lower()}"
-        except Exception:
-            interest = ""
-    return (f"Hi{name}, it's {agent} from {biz} — thanks for reaching out{interest}! "
-            f"Do you have a quick minute?")
-
-def active_prompt(tenant):
-    """Return the currently selected active AgentPrompt for A/B testing."""
-    if not tenant:
-        return None
-    from crm.models import AgentPrompt
-    import random
-    
-    active_prompts = list(AgentPrompt.objects.filter(tenant=tenant, is_active=True))
-    if not active_prompts:
-        return None
-        
-    if len(active_prompts) == 1:
-        return active_prompts[0]
-        
-    weights = [p.weight for p in active_prompts]
-    return random.choices(active_prompts, weights=weights, k=1)[0]
-    
-
-def system_prompt(tenant) -> tuple[str, int | None]:
-    """Return (prompt_content, prompt_id)"""
-    prompt_obj = active_prompt(tenant)
-    if prompt_obj:
-        return prompt_obj.content, prompt_obj.id
-        
-    cfg = config_for(tenant)
-    if cfg and cfg.agent_prompt:
-        return cfg.agent_prompt, None
-    return settings.VOICE.get("AGENT_PROMPT", ""), None
+        return disclosure + cfg.welcome_greeting.replace("{name}", name.strip())
+    agent = (cfg.agent_name if cfg and cfg.agent_name else "Hailey")
+    biz = (cfg.business_name if cfg and cfg.business_name else "Jahid Khan with Coldwell Banker")
+    return (f"{disclosure}Hi{name}, this is {agent} calling on behalf of {biz}. "
+            f"Is now a good time for a quick chat?")
 
 
 def twilio_creds(tenant):
@@ -158,28 +116,6 @@ def telnyx_creds(tenant):
         )
     t = settings.TELNYX
     return t.get("API_KEY", ""), t.get("FROM_NUMBER", ""), t.get("TEXML_APP_ID", "")
-
-
-def realtime_voice(tenant) -> str:
-    """OpenAI Realtime (speech-to-speech) voice, tenant override else platform default (Marin).
-    GA voices: marin, cedar (recommended), alloy, ash, ballad, coral, echo, sage, shimmer, verse."""
-    cfg = config_for(tenant)
-    val = getattr(cfg, "realtime_voice", "") if cfg else ""
-    return val or settings.VOICE.get("REALTIME_VOICE", "marin")
-
-
-def telnyx_account_sid(tenant) -> str:
-    """TeXML Account SID (per-account UUID) for in-flight transfers.
-
-    Resolved from the SAME source as telnyx_creds so the account_sid always belongs to the same
-    Telnyx account as the api_key: a tenant using its own Telnyx key+number uses its own
-    account_sid only (never the platform's, which is a different account); otherwise the platform
-    env value. Returns "" when a tenant with own creds hasn't set it → callers raise a clear
-    config error rather than pairing a tenant key with a mismatched platform account_sid."""
-    cfg = config_for(tenant)
-    if cfg and getattr(cfg, "telnyx_api_key", "") and getattr(cfg, "telnyx_from_number", ""):
-        return getattr(cfg, "telnyx_account_sid", "")
-    return settings.TELNYX.get("ACCOUNT_SID", "")
 
 
 def telnyx_voice(tenant) -> str:

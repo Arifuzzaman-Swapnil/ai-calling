@@ -24,9 +24,7 @@ _SYS = (
     "You are a sales-operations assistant for a real-estate calling team. Given a lead's "
     "profile and approved knowledge-base facts, produce a concise, practical phone-call plan "
     "the live AI agent will follow. Be specific to THIS lead and their stated interest. Give "
-    "NO legal, tax, mortgage, valuation, or price advice. Objection responses should acknowledge "
-    "the lead's point, reflect their situation, and end on one safe next step — never a price, "
-    "number, date, or guarantee. Output STRICT JSON only."
+    "NO legal, tax, mortgage, valuation, or price advice. Output STRICT JSON only."
 )
 
 
@@ -134,7 +132,7 @@ def generate_call_script(lead, tenant=None) -> dict:
         "  opening: one warm, natural sentence to open the call\n"
         "  goals: array of 3-5 short objectives for this call\n"
         "  questions: array of 4-8 specific questions tailored to this lead\n"
-        "  objections: array of {trigger, response} for likely pushback; each response must ACKNOWLEDGE their point, REFLECT their situation, then offer ONE safe next step (a consultation, callback, or one qualifier) — never a price, number, date, market prediction, or guarantee\n"
+        "  objections: array of {trigger, response} for likely pushback\n"
         "  talking_points: array of 2-5 short points to weave in\n"
     )
     try:

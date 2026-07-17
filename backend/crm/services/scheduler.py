@@ -26,18 +26,14 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 STALE_CALL_MINUTES = 3      # dial happened, relay never connected → treat as no-answer
+LIVE_SESSION_MAX_SILENCE_SECONDS = 300  # a live session must heartbeat at least this often
+                                        # (state.save() on every relay message) or it stops
+                                        # protecting its call — bounds a crashed/orphaned
+                                        # in-memory session from blocking the sweep forever
 RETRY_DELAY = timedelta(hours=2)
 RETRY_MAX = 2               # retries AFTER the first attempt (so 3 dials max)
 REMINDER_WINDOW_MIN = 30
 SHEETS_EVERY_TICKS = 5      # ~ every 5 minutes at a 60s tick
-
-# Calendar reconciliation (durability): a booking's initial Google Calendar push is best-effort and
-# never retried, so a transient API/auth blip leaves the appointment with no event/Meet link. This
-# sweep repairs those, bounded so it can't hammer the API or scan the whole table.
-RECONCILE_EVERY_TICKS = 5   # ~ every 5 minutes
-RECONCILE_WINDOW_DAYS = 30  # only UPCOMING appointments within this horizon
-RECONCILE_MIN_AGE_MIN = 10  # let the live booking flow finish before we retry its push
-RECONCILE_CAP = 20          # max Google inserts per pass
 
 _tick_count = 0
 
@@ -73,13 +69,53 @@ def mark_no_answer(call, now=None):
 
 
 def _sweep_stale_calls(now):
-    """Detect never-answered dials and mark lead + call 'didn't pick up' with a retry."""
+    """Detect never-answered dials and mark lead + call 'didn't pick up' with a retry.
+
+    Provider webhooks are the final authority on call status: a hangup webhook already
+    flips CallLog.status away from "ongoing" (see api.views.telnyx_webhook), so this sweep
+    only ever considers rows no webhook has resolved yet — an ongoing, empty-transcript row
+    genuinely in progress (the transcript is only written at hangup) vs. one that was
+    actually never answered. For that ambiguous window, a live relay session is the
+    disambiguating signal, checked two ways:
+
+      1. Exact call-id match (CallLog.retell_call_id == "{provider}:{session.call_sid}")
+         when the two id systems align — the precise signal, immune to two overlapping
+         calls sharing one lead.
+      2. Falling back to lead_id, bounded by how recently that session actually
+         heartbeated (LIVE_SESSION_MAX_SILENCE_SECONDS) rather than trusting mere
+         presence in the registry — needed because Telnyx's outbound dial-time call id
+         differs from its relay-websocket id (voice/state.py's _session_summary), so
+         exact-id matching alone would silently stop protecting live Telnyx outbound calls.
+
+    Session visibility requires running inside the relay process (default) or Redis-backed
+    sessions when using `manage.py run_scheduler` as a separate process."""
     from crm.models import CallLog
 
+    try:
+        from voice import state
+
+        live = state.active_sessions()
+    except Exception:
+        logger.exception("scheduler: could not read active sessions — skipping sweep")
+        return 0
+
+    live_exact_keys = {s["exact_key"] for s in live if s["exact_key"]}
+    live_lead_heartbeats: dict[int, float] = {}
+    for s in live:
+        if s["lead_id"] is not None:
+            live_lead_heartbeats[s["lead_id"]] = max(
+                live_lead_heartbeats.get(s["lead_id"], 0.0), s["last_activity"])
+
     cutoff = now - timedelta(minutes=STALE_CALL_MINUTES)
+    now_epoch = now.timestamp()
     stale = CallLog.objects.filter(status="ongoing", transcript="", created_at__lt=cutoff)
     handled = 0
     for call in stale.select_related("lead"):
+        if call.retell_call_id in live_exact_keys:
+            continue  # exact match — unambiguously this call's own live session
+        heartbeat = live_lead_heartbeats.get(call.lead_id) if call.lead_id else None
+        if heartbeat is not None and (now_epoch - heartbeat) < LIVE_SESSION_MAX_SILENCE_SECONDS:
+            continue  # a live session for this lead heartbeated recently — treat as in progress
         mark_no_answer(call, now)
         handled += 1
     if handled:
@@ -94,52 +130,29 @@ def _no_answer_followup(lead):
         from crm.tasks import send_email_task, send_sms_task
 
         ctx = {"first_name": lead.first_name}
-        send_sms_task(lead.id, Message.Kind.NO_ANSWER, ctx)
-        send_email_task(lead.id, "no_answer", ctx)
+        send_sms_task.delay(lead.id, Message.Kind.NO_ANSWER, ctx)
+        send_email_task.delay(lead.id, "no_answer", ctx)
     except Exception:
         logger.exception("no-answer follow-up failed for lead %s", lead.id)
 
 
 def _run_due_retries(now):
     """Re-dial leads whose retry window has arrived."""
-    from django.db import transaction
     from crm.models import Lead
     from crm.services.retell import trigger_outbound_call
 
+    due = Lead.objects.filter(next_retry_at__lte=now, is_dnc=False, voice_consent=True,
+                              is_archived=False)
     dialed = 0
-    # Process one at a time to keep transactions very short and prevent deadlocks
-    # between multiple scheduler workers grabbing the same slice.
-    while True:
-        with transaction.atomic():
-            lead = Lead.objects.filter(
-                next_retry_at__lte=now, is_dnc=False, voice_consent=True, is_deleted=False
-            ).select_for_update(skip_locked=True).first()
-            
-            if not lead or dialed >= 10:  # safety cap per tick
-                break
-                
-            lead.next_retry_at = None
-            lead.save(update_fields=["next_retry_at", "updated_at"])
-            
-        # Execute dial outside the DB transaction to avoid blocking other workers
-        # during the API request.
+    for lead in due[:10]:  # safety cap per tick
+        lead.next_retry_at = None
+        lead.save(update_fields=["next_retry_at", "updated_at"])
         try:
             result = trigger_outbound_call(lead, call_type="follow-up")
             logger.info("scheduler: retry dial lead %s → %s", lead.id, result.get("reason"))
-            
-            # If the call was blocked by the calling window, don't drop the lead.
-            # Requeue it for the next valid morning.
-            if not result.get("started") and "outside calling window" in (result.get("reason") or ""):
-                from crm.utils.hours import get_next_morning
-                lead.next_retry_at = get_next_morning(lead, now)
-                lead.next_action = f"auto-retry at {lead.next_retry_at:%b %d, %H:%M} (was outside window)"
-                lead.save(update_fields=["next_retry_at", "next_action", "updated_at"])
-                logger.info("scheduler: rescheduled lead %s to next morning due to window", lead.id)
-                
             dialed += 1
         except Exception:
             logger.exception("scheduler: retry dial failed for lead %s", lead.id)
-            
     return dialed
 
 
@@ -152,15 +165,19 @@ def _send_30min_reminders(now):
     upcoming = Appointment.objects.filter(
         status="booked", is_test=False,
         start_time__gt=now, start_time__lte=window_end,
-    ).exclude(lead__is_deleted=True).select_related("lead")  # no reminders for binned leads
+    ).select_related("lead")
 
     sent = 0
     for appt in upcoming:
         # Idempotency: one 30m reminder per appointment, ever.
         if Message.objects.filter(appointment=appt, kind=Message.Kind.REMINDER_30M).exists():
             continue
-        from crm.utils.tzfmt import format_when
-        when = format_when(appt.start_time, appt.timezone, getattr(appt.lead, "timezone", ""), with_date=False)
+        try:
+            from zoneinfo import ZoneInfo
+            local = appt.start_time.astimezone(ZoneInfo(appt.timezone or "America/New_York"))
+            when = local.strftime("%I:%M %p").lstrip("0")
+        except Exception:
+            when = appt.start_time.strftime("%I:%M %p")
         ctx = {
             "first_name": appt.lead.first_name,
             "event_type": appt.get_event_type_display(),
@@ -169,48 +186,12 @@ def _send_30min_reminders(now):
             "reschedule_url": appt.manage_url,
             "meet_link": appt.meet_link or "",
         }
-        send_email_task(appt.lead_id, "reminder_30m", ctx, appt.id)
-        send_sms_task(appt.lead_id, Message.Kind.REMINDER_30M, ctx, appt.id)
+        send_email_task.delay(appt.lead_id, "reminder_30m", ctx, appt.id)
+        send_sms_task.delay(appt.lead_id, Message.Kind.REMINDER_30M, ctx, appt.id)
         sent += 1
     if sent:
         logger.info("scheduler: sent %d 30-minute reminder(s)", sent)
     return sent
-
-
-def _send_24h_reminders(now):
-    """Email (+SMS) reminder for appointments starting within 24 hours."""
-    from crm.models import Appointment, Message
-    from crm.tasks import send_email_task, send_sms_task
-
-    window_end = now + timedelta(hours=24)
-    upcoming = Appointment.objects.filter(
-        status="booked", is_test=False,
-        start_time__gt=now + timedelta(hours=23, minutes=30), start_time__lte=window_end,
-    ).exclude(lead__is_deleted=True).select_related("lead")  # no reminders for binned leads
-
-    sent = 0
-    for appt in upcoming:
-        # Idempotency: one 24h reminder per appointment, ever.
-        if Message.objects.filter(appointment=appt, kind=Message.Kind.REMINDER_24H).exists():
-            continue
-        from crm.utils.tzfmt import format_when
-        when = format_when(appt.start_time, appt.timezone, getattr(appt.lead, "timezone", ""))
-        ctx = {
-            "first_name": appt.lead.first_name,
-            "event_type": appt.get_event_type_display(),
-            "when": when,
-            "manage_url": appt.manage_url,
-            "reschedule_url": appt.manage_url,
-            "meet_link": appt.meet_link or "",
-        }
-        # In a real app we might have a separate email template, but for now we reuse.
-        send_email_task(appt.lead_id, "reminder_30m", ctx, appt.id)
-        send_sms_task(appt.lead_id, Message.Kind.REMINDER_24H, ctx, appt.id)
-        sent += 1
-    if sent:
-        logger.info("scheduler: sent %d 24-hour reminder(s)", sent)
-    return sent
-
 
 
 def _sync_sheets():
@@ -221,43 +202,6 @@ def _sync_sheets():
     if totals.get("created"):
         logger.info("scheduler: sheet sync %s", totals)
     return totals
-
-
-def _reconcile_calendar(now):
-    """Durability sweep: create the Google Calendar event + Meet link for any UPCOMING booked
-    appointment whose initial best-effort push failed (google_event_id still empty). Skips tenants
-    with no Google account connected; bounded to the near future, past a settle delay, with a
-    per-pass cap so a persistent auth failure can't hammer the API or scan the whole table."""
-    from crm.models import Appointment
-    from crm.services import google_calendar
-
-    horizon = now + timedelta(days=RECONCILE_WINDOW_DAYS)
-    settle = now - timedelta(minutes=RECONCILE_MIN_AGE_MIN)
-    pending = (Appointment.objects
-               .filter(status="booked", is_test=False, google_event_id="",
-                       start_time__gt=now, start_time__lte=horizon, created_at__lt=settle)
-               .select_related("tenant", "lead")
-               .order_by("start_time")[:RECONCILE_CAP])
-
-    accounts: dict = {}   # tenant_id -> GoogleAccount|None (resolved once per pass)
-    fixed = 0
-    for appt in pending:
-        tid = appt.tenant_id
-        if tid not in accounts:
-            accounts[tid] = google_calendar.account_for_tenant(appt.tenant)
-        account = accounts[tid]
-        if account is None:
-            continue  # skip non-Google tenants — nothing to reconcile against
-        try:
-            google_calendar.create_meet_event(account, appt)  # sets google_event_id on success
-        except Exception:
-            logger.exception("calendar reconcile failed for appointment %s", appt.id)
-            continue
-        if appt.google_event_id:
-            fixed += 1
-    if fixed:
-        logger.info("scheduler: reconciled %d calendar event(s)", fixed)
-    return fixed
 
 
 # ─────────────────────────── runner ───────────────────────────
@@ -272,7 +216,6 @@ def run_pending(now=None) -> dict:
         ("stale_calls", lambda: _sweep_stale_calls(now)),
         ("retries", lambda: _run_due_retries(now)),
         ("reminders", lambda: _send_30min_reminders(now)),
-        ("reminders_24h", lambda: _send_24h_reminders(now)),
     ):
         try:
             results[name] = job()
@@ -285,12 +228,6 @@ def run_pending(now=None) -> dict:
         except Exception:
             logger.exception("scheduler job sheets failed")
             results["sheets"] = "error"
-    if _tick_count % RECONCILE_EVERY_TICKS == 1:
-        try:
-            results["calendar"] = _reconcile_calendar(now)
-        except Exception:
-            logger.exception("scheduler job calendar failed")
-            results["calendar"] = "error"
     return results
 
 
@@ -300,11 +237,6 @@ _lock = threading.Lock()
 
 def start_background(interval_seconds: int = 60):
     """Start the scheduler daemon thread (idempotent; used by the relay server)."""
-    from django.conf import settings
-    if getattr(settings, "CELERY_ENABLED", False):
-        logger.info("scheduler thread skipped (CELERY_ENABLED=True, relying on Celery Beat)")
-        return
-
     global _started
     with _lock:
         if _started:

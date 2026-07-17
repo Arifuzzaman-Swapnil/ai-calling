@@ -25,8 +25,6 @@ if env_file.exists():
 SECRET_KEY = env("DJANGO_SECRET_KEY", default="dev-insecure-change-me")
 DEBUG = env("DJANGO_DEBUG")
 ALLOWED_HOSTS = env("DJANGO_ALLOWED_HOSTS")
-CALL_WINDOW_START_HOUR = env("CALL_WINDOW_START_HOUR")
-CALL_WINDOW_END_HOUR = env("CALL_WINDOW_END_HOUR")
 
 # Refuse to boot in production with the insecure dev SECRET_KEY (security fix, Part P).
 if not DEBUG and SECRET_KEY == "dev-insecure-change-me":
@@ -60,7 +58,6 @@ INSTALLED_APPS = [
     "tenants",
     "crm",
     "api",
-    "django_celery_results",
 ]
 
 MIDDLEWARE = [
@@ -72,9 +69,6 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
-    # Clears the per-request tenant log-context so SystemLog attribution never leaks
-    # between requests on the same worker thread.
-    "tenants.logctx.TenantLogContextMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -127,6 +121,38 @@ STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "media/"
 MEDIA_ROOT = BASE_DIR / "media"          # KB file uploads (PDF/DOCX) — Part P3
+
+# ─── Call recordings (Part P1.10) ───
+RECORDING_MAX_MB = env("RECORDING_MAX_MB", default=100, cast=int)
+RECORDING_RETENTION_DAYS = env("RECORDING_RETENTION_DAYS", default=90, cast=int)
+# Optional S3-compatible object storage for ALL media (recordings, KB uploads, voice
+# samples). Local disk (MEDIA_ROOT) is the default; set RECORDINGS_S3_BUCKET to switch.
+# Requires `pip install django-storages[s3]` — deliberately NOT in requirements.txt so a
+# default install stays light; the ImproperlyConfigured error below says exactly what to do.
+_RECORDINGS_S3_BUCKET = env("RECORDINGS_S3_BUCKET", default="")
+if _RECORDINGS_S3_BUCKET:
+    try:
+        import storages  # noqa: F401
+    except ImportError:
+        from django.core.exceptions import ImproperlyConfigured
+
+        raise ImproperlyConfigured(
+            "RECORDINGS_S3_BUCKET is set but django-storages is not installed — "
+            "run `pip install django-storages[s3]` (adds boto3)."
+        )
+    STORAGES = {
+        "default": {
+            "BACKEND": "storages.backends.s3.S3Storage",
+            "OPTIONS": {
+                "bucket_name": _RECORDINGS_S3_BUCKET,
+                "region_name": env("RECORDINGS_S3_REGION", default=""),
+                "endpoint_url": env("RECORDINGS_S3_ENDPOINT", default=None),
+                "default_acl": "private",
+                "file_overwrite": False,
+            },
+        },
+        "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Frontend base URL (public SPA) — used to build reschedule/manage links in emails.
@@ -154,8 +180,12 @@ REST_FRAMEWORK = {
         "rest_framework.parsers.FormParser",
     ],
     # JWT populates request.user when a token is present. Sensitive dashboard views
-    # set permission_classes=[IsAuthenticated] explicitly and scope by tenant; public/
-    # token-gated views (webhook, functions, intake, manage) stay AllowAny.
+    # set permission_classes=[IsAuthenticated] explicitly and scope by tenant.
+    # AllowAny governs PERMISSIONS ONLY — authentication still runs first, so a view
+    # gated by its own bearer token (/api/functions/*) must ALSO set
+    # authentication_classes=[] or JWTAuthentication claims the Bearer scheme and 401s
+    # the non-JWT token before the view runs. Assuming AllowAny was enough is what let
+    # every /api/functions/* call 401 unnoticed.
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ],
@@ -177,20 +207,10 @@ SIMPLE_JWT = {
 }
 
 # CORS — allow the Vite dev server (and any configured origins) to call the API.
-CORS_ALLOWED_ORIGINS = env.list(
+CORS_ALLOWED_ORIGINS = env(
     "CORS_ALLOWED_ORIGINS",
-    default=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:5123", "http://127.0.0.1:5123"],
+    default=["http://localhost:5173", "http://127.0.0.1:5173"],
 )
-CORS_ALLOW_ALL_ORIGINS = DEBUG  # Allow all origins in dev mode
-CORS_ALLOW_CREDENTIALS = True
-CORS_ALLOW_HEADERS = [
-    "accept",
-    "authorization",
-    "content-type",
-    "origin",
-    "x-csrftoken",
-    "x-requested-with",
-]
 
 # ─── Production transport/security hardening (active only when DEBUG=False) ───
 if not DEBUG:
@@ -204,18 +224,6 @@ if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
 # ─── Integration config (read by crm/services/*) ───
-
-# Webhook signatures (fail closed in prod if missing)
-
-# Stripe Billing
-STRIPE_SECRET_KEY = env.str("STRIPE_SECRET_KEY", default="")
-STRIPE_WEBHOOK_SECRET = env.str("STRIPE_WEBHOOK_SECRET", default="")
-STRIPE_STARTER_PRICE_ID = env.str("STRIPE_STARTER_PRICE_ID", default="")
-STRIPE_PRO_PRICE_ID = env.str("STRIPE_PRO_PRICE_ID", default="")
-
-# URL configs
-FRONTEND_URL = env.str("FRONTEND_URL", default="http://localhost:3000")
-
 RETELL = {
     "API_KEY": env("RETELL_API_KEY", default=""),
     "AGENT_ID": env("RETELL_AGENT_ID", default=""),
@@ -235,13 +243,19 @@ SCHEDULING = {
     "DEFAULT_SLOT_MINUTES": env("SCHED_SLOT_MINUTES", default=30, cast=int),
     "SLOT_STEP_MINUTES": env("SCHED_SLOT_STEP_MINUTES", default=30, cast=int),
     "LEAD_TIME_BUFFER_MINUTES": env("SCHED_BUFFER_MINUTES", default=120, cast=int),
+    # Spec: appointments start no earlier than the day after tomorrow (business tz).
+    "MIN_LEAD_DAYS": env("SCHED_MIN_LEAD_DAYS", default=2, cast=int),
 }
+
+# Pluggable web-search backend (Part P2.1) — see crm/services/web_search.py. No provider
+# is wired up yet; setting this alone does not enable live search, it only satisfies
+# is_configured() so a future provider integration isn't silently skipped.
+WEB_SEARCH_API_KEY = env("WEB_SEARCH_API_KEY", default="")
 
 TWILIO = {
     "ACCOUNT_SID": env("TWILIO_ACCOUNT_SID", default=""),
     "AUTH_TOKEN": env("TWILIO_AUTH_TOKEN", default=""),
     "FROM_NUMBER": env("TWILIO_FROM_NUMBER", default=""),
-    "WEBHOOK_SECRET": env("TWILIO_WEBHOOK_SECRET", default=""),
 }
 
 # ─── Telnyx (alternative voice provider — Conversation Relay, same text protocol) ───
@@ -252,13 +266,17 @@ TELNYX = {
     "FROM_NUMBER": env("TELNYX_FROM_NUMBER", default=""),
     # TeXML Application ID — the {connection_id} path param in POST /v2/texml/calls/{id}.
     "TEXML_APP_ID": env("TELNYX_TEXML_APP_ID", default=""),
-    # TeXML Account SID (stable per-account UUID) — required in the Twilio-compatible
-    # update-call endpoint POST /v2/texml/Accounts/{account_sid}/Calls/{call_sid} used for
-    # in-flight transfers. Find it in the Telnyx portal (Voice → TeXML) or a create-call response.
+    # Telnyx ACCOUNT sid (distinct from TEXML_APP_ID/connection id!) — the {account_sid} path
+    # param the Recordings sub-resource needs (POST/GET /v2/texml/Accounts/{account_sid}/
+    # Calls/{CallSid}/Recordings.json). Not documented clearly anywhere; the reliable way to
+    # get it is the `AccountSid` form field Telnyx sends when it POSTs to fetch your TeXML.
     "ACCOUNT_SID": env("TELNYX_ACCOUNT_SID", default=""),
     # ConversationRelay TTS voice + STT engine (Telnyx-flavored; NOT Twilio voice ids).
     "TTS_VOICE": env("TELNYX_TTS_VOICE", default="Telnyx.Natural.abbie"),
     "TRANSCRIPTION_PROVIDER": env("TELNYX_TRANSCRIPTION_PROVIDER", default="deepgram"),
+    # Deepgram model for ConversationRelay STT — nova-3 is Telnyx's recommended
+    # highest-accuracy English model (default without this is a legacy model).
+    "SPEECH_MODEL": env("TELNYX_SPEECH_MODEL", default="nova-3"),
     "LANGUAGE": env("TELNYX_LANGUAGE", default="en"),
     # Ed25519 public key (base64) from the Telnyx portal — verifies webhook signatures.
     "PUBLIC_KEY": env("TELNYX_PUBLIC_KEY", default=""),
@@ -280,15 +298,8 @@ GOOGLE_OAUTH = {
 # ─── Self-hosted AI voice (Twilio ConversationRelay + OpenAI) — Part M ───
 VOICE = {
     "PROVIDER": env("VOICE_PROVIDER", default="twilio"),       # twilio | telnyx | retell
-    "MODE": env("VOICE_MODE", default="text"),                 # text | realtime
-    # Master switch for the raw-audio Realtime (speech-to-speech) path. OFF by default: this
-    # product uses only Telnyx ConversationRelay (text). Realtime depends on codec negotiation we
-    # don't control and produced noisy/dead-air calls. Set VOICE_ALLOW_REALTIME=true to re-enable.
-    "ALLOW_REALTIME": env("VOICE_ALLOW_REALTIME", default="false").lower() in ("1", "true", "yes"),
     "OPENAI_API_KEY": env("OPENAI_API_KEY", default=""),
     "OPENAI_MODEL": env("OPENAI_MODEL", default="gpt-4o-mini"),
-    "OPENAI_REALTIME_MODEL": env("OPENAI_REALTIME_MODEL", default="gpt-realtime-2.1"),
-    "REALTIME_VOICE": env("OPENAI_REALTIME_VOICE", default="marin"),  # GA voices: marin, cedar, alloy, ash, ballad, coral, echo, sage, shimmer, verse
     # Public base of the FastAPI relay server (ngrok). https:// for TwiML, wss:// derived.
     "PUBLIC_BASE": env("VOICE_PUBLIC_BASE", default=""),       # e.g. https://abc.ngrok-free.dev
     "TTS_VOICE": env("VOICE_TTS_VOICE", default="en-US-Journey-O"),  # ConversationRelay voice
@@ -306,9 +317,6 @@ SCRIPT_MODEL = env("SCRIPT_MODEL", default="")
 # ─── Knowledge base RAG (Part N) ───
 KB = {
     "EMBED_MODEL": env("KB_EMBED_MODEL", default="text-embedding-3-small"),
-    # Vision model for reading uploaded website screenshots into business facts. Must be a
-    # vision-capable, non-reasoning model (takes an image_url part + temperature): gpt-4.1 fits.
-    "VISION_MODEL": env("KB_VISION_MODEL", default="gpt-4.1"),
     # Markdown files under knowledge/ ingested by default.
     "FILES": ["faq.md", "compliance.md"],
     # Website pages crawled with `ingest_knowledge --website` (spec §21).
@@ -326,39 +334,37 @@ KB = {
 CALL_WINDOW_START_HOUR = env("CALL_WINDOW_START_HOUR")
 CALL_WINDOW_END_HOUR = env("CALL_WINDOW_END_HOUR")
 
-# Post-call QA: fire a `call.quality_alert` (webhook + Logs warning) when a call scores below this.
-QUALITY_ALERT_MIN_SCORE = env.int("QUALITY_ALERT_MIN_SCORE", default=50)
-
-# ─── Celery (optional in MVP) ───
+# ─── Celery (optional in MVP; REQUIRED once DEBUG=False) ───
 CELERY_ENABLED = env("CELERY_ENABLED")
 CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="redis://localhost:6379/0")
-CELERY_RESULT_BACKEND = "django-db"
-# When Celery is disabled, tasks execute eagerly (synchronously) — no worker needed.
+CELERY_RESULT_BACKEND = env("CELERY_RESULT_BACKEND", default="redis://localhost:6379/1")
+# When Celery is disabled, tasks execute eagerly (synchronously) — no worker needed. That's
+# fine for local dev, but in production it means SMS/email/Google Calendar/recording network
+# calls block whatever thread triggered them (the live-call websocket, an HTTP request) —
+# refuse to boot rather than silently degrade to that. Broker/worker *reachability* (as
+# opposed to this static flag) is a runtime concern, checked continuously by
+# /api/health/workers, not a one-time boot check.
+if not DEBUG and not CELERY_ENABLED:
+    from django.core.exceptions import ImproperlyConfigured
+
+    raise ImproperlyConfigured(
+        "CELERY_ENABLED must be true in production (DJANGO_DEBUG=False) — background work "
+        "(SMS, email, Google Calendar, call recording) must run on a durable worker queue, "
+        "not synchronously on the request/call thread."
+    )
 CELERY_TASK_ALWAYS_EAGER = not CELERY_ENABLED
 
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
-    "formatters": {
-        "json": {
-            "()": "utils.logging.JSONFormatter",
-        },
-        "simple": {
-            "format": "%(levelname)s %(message)s"
-        }
+    "filters": {
+        # PII redaction (Part P2.8): mask phone numbers before any log line is emitted.
+        "redact_phones": {"()": "crm.utils.log_redaction.PhoneRedactionFilter"},
     },
     "handlers": {
-        "console": {
-            "class": "logging.StreamHandler",
-            "formatter": "json" if not DEBUG else "simple",
-        },
-        # Persist WARNING+ (configurable) to the SystemLog table for the in-app Logs viewer.
-        "db": {
-            "class": "tenants.log_handler.DBLogHandler",
-            "level": env("SYSTEM_LOG_LEVEL", default="WARNING"),
-        },
+        "console": {"class": "logging.StreamHandler", "filters": ["redact_phones"]},
     },
-    "root": {"handlers": ["console", "db"], "level": "INFO"},
+    "root": {"handlers": ["console"], "level": "INFO"},
 }
 
 # ─── Sentry (optional, enabled when SENTRY_DSN is set) ───

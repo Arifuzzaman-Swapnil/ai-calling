@@ -65,62 +65,25 @@ class LeadListSerializer(serializers.ModelSerializer):
             "service_interest", "service_interest_display",
             "status", "status_display", "urgency_score", "disposition",
             "next_action", "is_dnc", "voice_consent", "sms_consent",
-            "target_locations", "call_attempts", "created_at",
+            "target_locations", "call_attempts", "is_archived", "created_at",
         )
-
-
-class LeadEditSerializer(serializers.ModelSerializer):
-    """Editable whitelist for the lead-edit form. EXCLUDES system/derived fields, `call_script`
-    (its own PATCH endpoint) and `is_dnc` (only via lead_dnc + Consent audit) so a raw edit can
-    never bypass those trails. Used with partial=True → every field optional."""
-    class Meta:
-        model = Lead
-        fields = (
-            "first_name", "last_name", "phone", "email",
-            "service_interest", "message", "lead_source", "source_page",
-            "property_id", "listing_url", "utm_source", "utm_campaign",
-            "target_locations", "property_type", "budget_min", "budget_max",
-            "timeline", "financing_status",
-            "voice_consent", "sms_consent", "email_consent",
-            "status", "urgency_score", "disposition", "next_action",
-            "callback_datetime", "timezone",
-        )
-
-
-class LeadBinSerializer(LeadListSerializer):
-    """Bin (trash) table row = the list row + who/when it was binned."""
-    deleted_by_email = serializers.CharField(source="deleted_by.email", read_only=True)
-
-    class Meta(LeadListSerializer.Meta):
-        fields = LeadListSerializer.Meta.fields + ("deleted_at", "deleted_by_email")
 
 
 class CallLogSerializer(serializers.ModelSerializer):
     disposition_display = serializers.CharField(source="get_disposition_display", read_only=True)
-    analysis = serializers.SerializerMethodField()
+    has_recording = serializers.SerializerMethodField()
 
     class Meta:
         model = CallLog
         fields = (
             "id", "retell_call_id", "provider", "call_type", "status", "disposition",
             "disposition_display", "summary", "transcript", "recording_url",
-            "sentiment", "duration_seconds", "script", "created_at", "ended_at", "analysis",
+            "has_recording", "recording_status", "direction",
+            "sentiment", "duration_seconds", "script", "created_at", "ended_at",
         )
 
-    def get_analysis(self, obj):
-        """Post-call QA scores, if scoring ran for this call (enable_ai_scoring)."""
-        try:
-            a = obj.analysis
-        except Exception:
-            return None
-        if a is None:
-            return None
-        return {
-            "ai_score": a.ai_score,
-            "hallucination_detected": a.hallucination_detected,
-            "objection_handling_score": a.objection_handling_score,
-            "improvement_suggestions": a.improvement_suggestions,
-        }
+    def get_has_recording(self, obj):
+        return bool(obj.recording_file)
 
 
 class AppointmentSerializer(serializers.ModelSerializer):
@@ -168,7 +131,7 @@ class LeadDetailSerializer(serializers.ModelSerializer):
             "status", "status_display", "urgency_score", "disposition",
             "next_action", "callback_datetime", "timezone", "call_attempts",
             "next_retry_at", "call_script", "call_script_updated_at",
-            "created_at", "updated_at",
+            "is_archived", "archived_at", "created_at", "updated_at",
             "calls", "appointments", "messages",
         )
 

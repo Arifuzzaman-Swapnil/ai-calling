@@ -10,39 +10,22 @@ from voice.url_guard import is_safe_public_url
 logger = logging.getLogger(__name__)
 
 # Upload limits / allowed kinds.
-MAX_FILE_BYTES = 10 * 1024 * 1024   # 10 MB
-MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB — screenshots run larger than docs
-ALLOWED_EXTENSIONS = {".pdf", ".docx", ".md", ".markdown", ".txt",
-                      ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".md", ".markdown", ".txt"}
 
 
 class ExtractError(Exception):
     """Raised when a source can't be turned into usable text."""
 
 
-# (raw magic prefix → mime) for uploaded screenshots. RIFF covers WebP.
-_IMAGE_MAGIC = [(b"\x89PNG", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
-                (b"GIF8", "image/gif"), (b"RIFF", "image/webp")]
-
 # Magic-byte signatures for each accepted file kind.
 # DOCX is a ZIP archive (PK header); PDF starts with %PDF; text files have no required header.
 _MAGIC = {
-    "pdf":        [(0, b"%PDF")],
-    "docx":       [(0, b"PK\x03\x04")],
-    "markdown":   [],  # plain text — no magic bytes required
-    "txt":        [],
-    "screenshot": [(0, m) for m, _ in _IMAGE_MAGIC],
+    "pdf":      [(0, b"%PDF")],
+    "docx":     [(0, b"PK\x03\x04")],
+    "markdown": [],  # plain text — no magic bytes required
+    "txt":      [],
 }
-
-
-def detect_image_mime(fileobj) -> str | None:
-    """Sniff an uploaded image's mime from its magic bytes (rejects renamed binaries)."""
-    head = fileobj.read(12)
-    fileobj.seek(0)
-    for magic, mime in _IMAGE_MAGIC:
-        if head[: len(magic)] == magic:
-            return mime
-    return None
 
 
 def validate_file_magic(fileobj, kind: str) -> None:
@@ -185,29 +168,10 @@ def crawl_website(start_url: str, max_pages: int = 25) -> list[tuple[str, str]]:
     return pages
 
 
-def extract_screenshot(fileobj, tenant=None) -> str:
-    """OCR/vision-read an uploaded website screenshot into clean business text."""
-    from voice import vision
-
-    mime = detect_image_mime(fileobj)
-    if not mime:
-        raise ExtractError("not a supported image (PNG, JPEG, WebP or GIF)")
-    fileobj.seek(0)  # detect_image_mime read the header — rewind before reading the whole file
-    raw = fileobj.read()
-    if len(raw) > MAX_IMAGE_BYTES:
-        raise ExtractError("image too large (max 15 MB)")
-    return vision.extract_business_info([(raw, mime)], tenant=tenant)
-
-
-def extract_source(*, kind: str, fileobj=None, url: str = "", content: str = "", tenant=None) -> str:
+def extract_source(*, kind: str, fileobj=None, url: str = "") -> str:
     """Dispatch by KnowledgeSource.kind → plain text."""
     if kind == "website":
         return extract_website(url)
-    if kind == "text":
-        t = (content or "").strip()
-        if not t:
-            raise ExtractError("no text provided")
-        return t
     if fileobj is None:
         raise ExtractError("no file provided")
     if kind == "pdf":
@@ -216,8 +180,6 @@ def extract_source(*, kind: str, fileobj=None, url: str = "", content: str = "",
         return extract_docx(fileobj)
     if kind in ("markdown", "txt"):
         return extract_text_file(fileobj)
-    if kind == "screenshot":
-        return extract_screenshot(fileobj, tenant=tenant)
     raise ExtractError(f"unsupported source kind: {kind}")
 
 
@@ -232,6 +194,4 @@ def kind_for_filename(name: str) -> str | None:
         return "markdown"
     if lower.endswith(".txt"):
         return "markdown"
-    if lower.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
-        return "screenshot"
     return None

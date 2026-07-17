@@ -18,8 +18,6 @@ def record(tenant, kind: str, quantity: float = 1, call_log=None) -> None:
         from tenants.models import UsageRecord
 
         UsageRecord.objects.create(tenant=tenant, kind=kind, quantity=quantity, call_log=call_log)
-        if getattr(tenant, "parent_agency_id", None):
-            UsageRecord.objects.create(tenant=tenant.parent_agency, kind=kind, quantity=quantity, call_log=call_log)
     except Exception:
         logger.exception("usage.record failed (%s, %s)", kind, quantity)
 
@@ -73,13 +71,6 @@ def within_call_quota(tenant) -> tuple[bool, str]:
     used = month_total(tenant, UsageRecord.Kind.CALL_MINUTES)
     if used >= limit:
         return False, f"monthly call quota reached ({int(used)}/{limit} min)"
-        
-    parent = getattr(tenant, "parent_agency", None)
-    if parent:
-        ok, reason = within_call_quota(parent)
-        if not ok:
-            return False, f"agency: {reason}"
-            
     return True, "ok"
 
 
@@ -88,7 +79,7 @@ def within_sms_quota(tenant) -> tuple[bool, str]:
     sub = getattr(tenant, "subscription", None)
     if not sub:
         return True, "ok"
-    if sub.status in ("past_due", "canceled", "unpaid"):
+    if sub.status in ("past_due", "canceled"):
         return False, f"subscription {sub.status}"
     limit = sub.monthly_sms
     if limit is None:  # unlimited
@@ -98,83 +89,4 @@ def within_sms_quota(tenant) -> tuple[bool, str]:
     used = month_total(tenant, UsageRecord.Kind.SMS)
     if used >= limit:
         return False, f"monthly SMS quota reached ({int(used)}/{limit})"
-        
-    parent = getattr(tenant, "parent_agency", None)
-    if parent:
-        ok, reason = within_sms_quota(parent)
-        if not ok:
-            return False, f"agency: {reason}"
-            
-    return True, "ok"
-
-
-def within_email_quota(tenant) -> tuple[bool, str]:
-    """Gate an outbound email against the tenant's monthly limit."""
-    sub = getattr(tenant, "subscription", None)
-    if not sub:
-        return True, "ok"
-    if sub.status in ("past_due", "canceled", "unpaid"):
-        return False, f"subscription {sub.status}"
-    limit = getattr(sub, "monthly_email", None)
-    if limit is None:
-        return True, "ok"
-    from tenants.models import UsageRecord
-    used = month_total(tenant, UsageRecord.Kind.EMAIL)
-    if used >= limit:
-        return False, f"monthly email quota reached ({int(used)}/{limit})"
-        
-    parent = getattr(tenant, "parent_agency", None)
-    if parent:
-        ok, reason = within_email_quota(parent)
-        if not ok:
-            return False, f"agency: {reason}"
-            
-    return True, "ok"
-
-
-def within_llm_quota(tenant, requested_tokens: int = 1000) -> tuple[bool, str]:
-    """Gate LLM execution (estimated) against the monthly token limit."""
-    sub = getattr(tenant, "subscription", None)
-    if not sub:
-        return True, "ok"
-    if sub.status in ("past_due", "canceled", "unpaid"):
-        return False, f"subscription {sub.status}"
-    limit = getattr(sub, "monthly_llm_tokens", None)
-    if limit is None:
-        return True, "ok"
-    from tenants.models import UsageRecord
-    used = month_total(tenant, UsageRecord.Kind.LLM_TOKENS)
-    if used + requested_tokens > limit:
-        return False, f"monthly LLM token limit reached ({int(used)}/{limit})"
-        
-    parent = getattr(tenant, "parent_agency", None)
-    if parent:
-        ok, reason = within_llm_quota(parent, requested_tokens)
-        if not ok:
-            return False, f"agency: {reason}"
-            
-    return True, "ok"
-
-
-def within_embedding_quota(tenant, requested_tokens: int = 1000) -> tuple[bool, str]:
-    """Gate embedding ingestion against the monthly token limit."""
-    sub = getattr(tenant, "subscription", None)
-    if not sub:
-        return True, "ok"
-    if sub.status in ("past_due", "canceled", "unpaid"):
-        return False, f"subscription {sub.status}"
-    limit = getattr(sub, "monthly_embedding_tokens", None)
-    if limit is None:
-        return True, "ok"
-    from tenants.models import UsageRecord
-    used = month_total(tenant, UsageRecord.Kind.EMBEDDING_TOKENS)
-    if used + requested_tokens > limit:
-        return False, f"monthly embedding token limit reached ({int(used)}/{limit})"
-        
-    parent = getattr(tenant, "parent_agency", None)
-    if parent:
-        ok, reason = within_embedding_quota(parent, requested_tokens)
-        if not ok:
-            return False, f"agency: {reason}"
-            
     return True, "ok"

@@ -67,10 +67,17 @@ def send_sms(lead, *, kind: str, body: str, appointment=None) -> Message:
     )
     try:
         if _twilio_configured():
+            # status_callback (Part P1.12): Twilio reports delivered/undelivered back to
+            # /api/webhooks/sms-status/twilio, keyed by the MessageSid we store below.
+            callback_kwargs = {}
+            base = (settings.PUBLIC_BASE_URL or "").rstrip("/")
+            if base.startswith("https://"):
+                callback_kwargs["status_callback"] = f"{base}/api/webhooks/sms-status/twilio"
             sent = _client().messages.create(
                 to=lead.phone,
                 from_=settings.TWILIO["FROM_NUMBER"],
                 body=body,
+                **callback_kwargs,
             )
             msg.provider_sid = getattr(sent, "sid", "") or ""
         elif _telnyx_configured():

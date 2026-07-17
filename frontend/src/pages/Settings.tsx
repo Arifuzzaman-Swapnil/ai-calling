@@ -6,8 +6,10 @@ import {
   CalendarDays,
   Check,
   Link2,
+  Loader2,
   Mic,
   Phone,
+  Play,
   Plus,
   RefreshCw,
   Table2,
@@ -16,7 +18,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { api, type AgentSettings, type TelephonyInput } from "../api/client";
+import { api, type AgentSettings, type TelephonyInput, type VoiceOption } from "../api/client";
 import Spinner from "../components/Spinner";
 import { useToast } from "../components/Toast";
 import { timeAgo } from "../lib/format";
@@ -39,7 +41,6 @@ function KnowledgeCard() {
   const toast = useToast();
   const { data, isLoading } = useQuery({ queryKey: ["knowledge"], queryFn: api.getKnowledge });
   const [url, setUrl] = useState("");
-  const [text, setText] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: ["knowledge"] });
 
@@ -52,11 +53,6 @@ function KnowledgeCard() {
     mutationFn: (f: File) => api.addKnowledgeFile(f),
     onSuccess: () => { refresh(); toast.success("File uploaded"); },
     onError: () => toast.error("Couldn’t upload file"),
-  });
-  const addText = useMutation({
-    mutationFn: () => api.addKnowledgeText(text),
-    onSuccess: () => { setText(""); refresh(); toast.success("Text added"); },
-    onError: () => toast.error("Couldn’t add text"),
   });
   const del = useMutation({
     mutationFn: (id: number) => api.deleteKnowledge(id),
@@ -86,7 +82,7 @@ function KnowledgeCard() {
   return (
     <Card
       title="Knowledge base"
-      subtitle="Your agent answers only from these sources — website, PDF/DOCX, pasted text, or website screenshots (read on Rebuild). Click Rebuild after adding."
+      subtitle="Your agent answers only from these sources (website + PDF/DOCX)."
       icon={<BookOpen className="h-5 w-5" />}
     >
       <div className="flex flex-wrap items-center gap-3 text-sm">
@@ -107,22 +103,10 @@ function KnowledgeCard() {
         </button>
       </div>
       <div>
-        <input ref={fileRef} type="file" multiple accept=".pdf,.docx,.md,.txt,.png,.jpg,.jpeg,.webp,.gif" className="hidden"
-          onChange={(e) => { Array.from(e.target.files ?? []).forEach((f) => addFile.mutate(f)); e.target.value = ""; }} />
+        <input ref={fileRef} type="file" accept=".pdf,.docx,.md,.txt" className="hidden"
+          onChange={(e) => { const f = e.target.files?.[0]; if (f) addFile.mutate(f); e.target.value = ""; }} />
         <button className="btn-outline" disabled={addFile.isPending} onClick={() => fileRef.current?.click()}>
-          <Upload className="h-4 w-4" /> {addFile.isPending ? "Uploading…" : "Upload PDF / DOCX / screenshot"}
-        </button>
-      </div>
-      <div>
-        <textarea
-          className="textarea min-h-[90px] w-full"
-          placeholder="Or paste text copied from your website — services, service area, hours, contact, FAQ…"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-        />
-        <button className="btn-outline mt-2" disabled={text.trim().length < 20 || addText.isPending}
-          onClick={() => addText.mutate()}>
-          <Plus className="h-4 w-4" /> {addText.isPending ? "Adding…" : "Add pasted text"}
+          <Upload className="h-4 w-4" /> {addFile.isPending ? "Uploading…" : "Upload PDF / DOCX"}
         </button>
       </div>
 
@@ -496,6 +480,11 @@ function AgentCard() {
   if (isLoading || !form) return <Card title="Agent" icon={<Bot className="h-5 w-5" />}><Spinner /></Card>;
   const upd = (p: Partial<AgentSettings>) => setForm((f) => ({ ...(f as AgentSettings), ...p }));
 
+  const provider = voices?.active_provider ?? "twilio";
+  const voiceList = provider === "telnyx" ? (voices?.telnyx ?? []) : (voices?.twilio ?? []);
+  const voiceField = provider === "telnyx" ? "telnyx_tts_voice" : "tts_voice";
+  const selectedVoice = provider === "telnyx" ? form.telnyx_tts_voice : form.tts_voice;
+
   return (
     <Card title="Agent" subtitle="How your AI voice agent introduces itself and answers." icon={<Bot className="h-5 w-5" />}>
       <div className="grid gap-4 sm:grid-cols-2">
@@ -506,15 +495,13 @@ function AgentCard() {
           <input className="input" value={form.business_name} onChange={(e) => upd({ business_name: e.target.value })} />
         </Labeled>
       </div>
-      <Labeled label="Voice">
-        <div className="relative">
-          <Mic className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
-          <select className="select pl-9" value={form.tts_voice} onChange={(e) => upd({ tts_voice: e.target.value })}>
-            {(voices ?? []).map((v) => (
-              <option key={v.id} value={v.id}>{v.label}</option>
-            ))}
-          </select>
-        </div>
+      <Labeled label="Voice" hint={`Active provider: ${provider === "telnyx" ? "Telnyx" : "Twilio"}. Click ▶ to hear the real call voice.`}>
+        <VoicePicker
+          provider={provider}
+          voices={voiceList}
+          value={selectedVoice}
+          onChange={(id) => upd({ [voiceField]: id } as Partial<AgentSettings>)}
+        />
       </Labeled>
       <Labeled label="Welcome greeting" hint="Spoken first. Use {name} to insert the caller's name.">
         <input className="input" value={form.welcome_greeting} onChange={(e) => upd({ welcome_greeting: e.target.value })} />
@@ -531,6 +518,96 @@ function AgentCard() {
         onSave={() => mut.mutate(form)}
       />
     </Card>
+  );
+}
+
+/* Voice picker: a listbox where each row can be previewed (▶ plays a pre-recorded real-carrier
+   sample, see tenants.VoiceSample / generate_voice_samples) before selecting it. */
+function VoicePicker({
+  provider,
+  voices,
+  value,
+  onChange,
+}: {
+  provider: string;
+  voices: VoiceOption[];
+  value: string;
+  onChange: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const selected = voices.find((v) => v.id === value);
+
+  return (
+    <div className="relative">
+      <button
+        type="button"
+        className="select flex items-center gap-2 pl-9 text-left"
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Mic className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
+        <span className="flex-1 truncate">{selected?.label ?? value ?? "Select a voice…"}</span>
+      </button>
+      {open && (
+        <>
+          {/* Click-outside backdrop */}
+          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
+          <ul className="absolute z-20 mt-1 max-h-72 w-full overflow-y-auto rounded-lg border border-line bg-base p-1 shadow-lg">
+            {voices.map((v) => (
+              <li key={v.id} className="flex items-center gap-1 rounded-md hover:bg-raised">
+                <button
+                  type="button"
+                  className={`flex-1 truncate px-3 py-2 text-left text-sm ${v.id === value ? "font-medium text-accent" : "text-ink"}`}
+                  onClick={() => { onChange(v.id); setOpen(false); }}
+                >
+                  {v.label}
+                </button>
+                <VoicePreviewButton provider={provider} voiceId={v.id} />
+              </li>
+            ))}
+            {voices.length === 0 && (
+              <li className="px-3 py-2 text-sm text-faint">No curated voices for this provider yet.</li>
+            )}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
+// Fetches the pre-recorded real-carrier sample for one voice and plays it — same
+// authenticated-blob pattern as the call-recording player (LeadDetail.tsx's RecordingPlayer).
+function VoicePreviewButton({ provider, voiceId }: { provider: string; voiceId: string }) {
+  const [state, setState] = useState<"idle" | "loading" | "missing">("idle");
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  async function play(e: React.MouseEvent) {
+    e.stopPropagation();
+    if (state === "loading") return;
+    setState("loading");
+    try {
+      const blob = await api.getVoiceSample(provider, voiceId);
+      const url = URL.createObjectURL(blob);
+      const audio = audioRef.current ?? new Audio();
+      audioRef.current = audio;
+      audio.src = url;
+      audio.onended = () => URL.revokeObjectURL(url);
+      await audio.play();
+      setState("idle");
+    } catch {
+      setState("missing");
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      title={state === "missing" ? "Preview not generated yet" : "Play a real sample of this voice"}
+      className="mr-1 grid h-7 w-7 shrink-0 place-items-center rounded-md text-muted transition hover:bg-accent/15 hover:text-accent disabled:opacity-40"
+      disabled={state === "missing"}
+      onClick={play}
+    >
+      {state === "loading" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+    </button>
   );
 }
 
@@ -596,7 +673,7 @@ function TelephonyCard() {
           <span className="text-muted">
             Telnyx —{" "}
             {data.telnyx_configured
-              ? `from ${data.telnyx_from_number || "(no number)"} · App ID ${data.telnyx_texml_app_id || "(no app)"} · API ${data.telnyx_api_key_masked}`
+              ? `from ${data.telnyx_from_number || "(no number)"}`
               : "not configured"}
           </span>
         </div>
@@ -628,31 +705,6 @@ function TelephonyCard() {
             onChange={(e) => setInput((i) => ({ ...i, transfer_number: e.target.value }))} />
         </Labeled>
       </div>
-      
-      <h3 className="section-title pt-6">Telnyx credentials (Optional)</h3>
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Labeled label="API Key" hint="Stored encrypted; never shown again.">
-          <input className="input" type="password" placeholder="KEY••••••" value={input.telnyx_api_key ?? ""}
-            onChange={(e) => setInput((i) => ({ ...i, telnyx_api_key: e.target.value }))} />
-        </Labeled>
-        <Labeled label="From number">
-          <input className="input" placeholder="+1…" value={input.telnyx_from_number ?? ""}
-            onChange={(e) => setInput((i) => ({ ...i, telnyx_from_number: e.target.value }))} />
-        </Labeled>
-        <Labeled label="TeXML App ID">
-          <input className="input" placeholder="UUID…" value={input.telnyx_texml_app_id ?? ""}
-            onChange={(e) => setInput((i) => ({ ...i, telnyx_texml_app_id: e.target.value }))} />
-        </Labeled>
-        <Labeled label="Account SID" hint="Required for live-agent transfers.">
-          <input className="input" placeholder="UUID…" value={input.telnyx_account_sid ?? ""}
-            onChange={(e) => setInput((i) => ({ ...i, telnyx_account_sid: e.target.value }))} />
-        </Labeled>
-        <Labeled label="TTS Voice (Optional)">
-          <input className="input" placeholder="e.g. en-US-Journey-O" value={input.telnyx_tts_voice ?? ""}
-            onChange={(e) => setInput((i) => ({ ...i, telnyx_tts_voice: e.target.value }))} />
-        </Labeled>
-      </div>
-      
       <SaveRow pending={mut.isPending} onSave={() => mut.mutate(input)} label="Save & validate" />
     </Card>
   );

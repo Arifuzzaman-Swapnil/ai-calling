@@ -10,7 +10,7 @@ from .models import (
     TenantMembership,
     TenantPhoneNumber,
     UsageRecord,
-    TenantWebhook,
+    VoiceSample,
 )
 
 
@@ -28,32 +28,14 @@ class ConfigInline(admin.StackedInline):
 
 @admin.register(Tenant)
 class TenantAdmin(admin.ModelAdmin):
-    list_display = ("name", "slug", "owner", "status", "subscription_status", "twilio_ready", "created_at")
+    list_display = ("name", "slug", "owner", "status", "twilio_ready", "created_at")
     list_filter = ("status",)
     search_fields = ("name", "slug", "owner__username", "owner__email")
     inlines = [ConfigInline, MembershipInline]
-    actions = ["action_suspend_tenant", "action_activate_tenant"]
-
-    @admin.display(description="Billing Status")
-    def subscription_status(self, obj):
-        sub = getattr(obj, "subscription", None)
-        if sub:
-            return f"{sub.get_plan_display()} - {sub.get_status_display()}"
-        return "None"
 
     @admin.display(boolean=True, description="Twilio")
     def twilio_ready(self, obj):
         return bool(getattr(obj, "config", None) and obj.config.twilio_configured)
-
-    @admin.action(description="Suspend selected tenants")
-    def action_suspend_tenant(self, request, queryset):
-        updated = queryset.update(status=Tenant.Status.SUSPENDED)
-        self.message_user(request, f"Suspended {updated} tenant(s).")
-
-    @admin.action(description="Activate selected tenants")
-    def action_activate_tenant(self, request, queryset):
-        updated = queryset.update(status=Tenant.Status.ACTIVE)
-        self.message_user(request, f"Activated {updated} tenant(s).")
 
 
 @admin.register(KnowledgeSource)
@@ -96,6 +78,20 @@ class UsageRecordAdmin(admin.ModelAdmin):
         return False
 
 
+@admin.register(VoiceSample)
+class VoiceSampleAdmin(admin.ModelAdmin):
+    """Ops visibility into which curated voices have a generated preview sample
+    (see `python manage.py generate_voice_samples`)."""
+    list_display = ("provider", "voice_id", "has_audio", "generated_at")
+    list_filter = ("provider",)
+    search_fields = ("voice_id",)
+    readonly_fields = ("generated_at",)
+
+    @admin.display(boolean=True, description="Audio")
+    def has_audio(self, obj):
+        return bool(obj.audio_file)
+
+
 @admin.register(AuditLog)
 class AuditLogAdmin(admin.ModelAdmin):
     list_display = ("created_at", "action", "actor", "tenant", "target_type", "target_id", "ip")
@@ -108,9 +104,3 @@ class AuditLogAdmin(admin.ModelAdmin):
 
     def has_change_permission(self, request, obj=None):
         return False  # append-only
-
-@admin.register(TenantWebhook)
-class TenantWebhookAdmin(admin.ModelAdmin):
-    list_display = ("url", "tenant", "is_active", "created_at")
-    list_filter = ("is_active",)
-    search_fields = ("tenant__name", "url")

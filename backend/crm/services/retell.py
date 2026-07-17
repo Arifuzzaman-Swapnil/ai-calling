@@ -44,15 +44,25 @@ def build_dynamic_variables(lead) -> dict:
     }
 
 
-def _retell_call(lead, call_type: str = "qualify") -> dict:
+def trigger_outbound_call(lead, call_type: str = "qualify") -> dict:
+    """
+    Gate → place call → log. Returns {started, reason, call_id?}.
+    Single entry point for ALL dialing (admin, intake, test_call, sheet, /calls/start).
+    Routes to the configured voice provider (Twilio self-hosted by default; Retell legacy).
+    """
+    if settings.VOICE["PROVIDER"] == "twilio":
+        from crm.services.telephony import start_outbound_call
+
+        return start_outbound_call(lead, call_type=call_type)
+
+    if settings.VOICE["PROVIDER"] == "telnyx":
+        from crm.services.telephony_telnyx import start_outbound_call
+
+        return start_outbound_call(lead, call_type=call_type)
 
     allowed, reason = can_call(lead)
     if not allowed:
         logger.info("Call skipped for lead %s: %s", lead.id, reason)
-        CallLog.objects.create(
-            tenant=getattr(lead, "tenant", None), lead=lead, provider="retell",
-            call_type=call_type, status="failed", summary=f"Blocked: {reason}"
-        )
         return {"started": False, "reason": reason}
 
     try:
@@ -62,7 +72,10 @@ def _retell_call(lead, call_type: str = "qualify") -> dict:
             to_number=lead.phone,
             override_agent_id=settings.RETELL["AGENT_ID"] or None,
             retell_llm_dynamic_variables=build_dynamic_variables(lead),
-            metadata={"lead_id": str(lead.id), "call_type": call_type},
+            metadata={
+                "lead_id": str(lead.id), "call_type": call_type,
+                "tenant_id": str(lead.tenant_id) if lead.tenant_id else "",
+            },
         )
     except Exception as exc:  # network/SDK/credential error
         logger.exception("Retell call creation failed for lead %s", lead.id)
@@ -80,18 +93,11 @@ def _retell_call(lead, call_type: str = "qualify") -> dict:
     except Exception:
         logger.exception("call-script snapshot failed for lead %s", lead.id)
         call_script = {}
-    try:
-        from voice.tenancy import active_prompt
-        prompt_obj = active_prompt(getattr(lead, "tenant", None))
-    except Exception:
-        prompt_obj = None
-
     CallLog.objects.create(
         tenant=getattr(lead, "tenant", None),
         lead=lead,
         retell_call_id=call_id,
         provider="retell",
-        prompt=prompt_obj,
         call_type=call_type,
         status=getattr(call, "call_status", "registered"),
         script=call_script,
@@ -102,35 +108,3 @@ def _retell_call(lead, call_type: str = "qualify") -> dict:
 
     logger.info("Started Retell call %s for lead %s", call_id, lead.id)
     return {"started": True, "reason": "ok", "call_id": call_id}
-
-def trigger_outbound_call(lead, call_type: str = "qualify") -> dict:
-    """
-    Gate → place call → log. Returns {started, reason, call_id?}.
-    Single entry point for ALL dialing (admin, intake, test_call, sheet, /calls/start).
-    Routes to the configured voice provider with automatic fallback circuit breaker.
-    """
-    tenant = getattr(lead, "tenant", None)
-    cfg = getattr(tenant, "config", None) if tenant else None
-    
-    primary = cfg.primary_provider if cfg else settings.VOICE.get("PROVIDER", "twilio")
-    fallback = cfg.fallback_provider if cfg else None
-    
-    def _call(provider):
-        if provider == "twilio":
-            from crm.services.telephony import start_outbound_call
-            return start_outbound_call(lead, call_type=call_type)
-        elif provider == "telnyx":
-            try:
-                from crm.services.telephony_telnyx import start_outbound_call
-                return start_outbound_call(lead, call_type=call_type)
-            except ImportError:
-                return {"started": False, "reason": "Telnyx provider not configured"}
-        else:
-            return _retell_call(lead, call_type)
-            
-    res = _call(primary)
-    if not res.get("started") and fallback and fallback != primary:
-        logger.warning(f"Primary provider {primary} failed for lead {lead.id}. Failing over to {fallback}.")
-        res = _call(fallback)
-        
-    return res

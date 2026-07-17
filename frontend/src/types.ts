@@ -21,12 +21,8 @@ export interface LeadListItem {
   sms_consent: boolean;
   target_locations: string;
   call_attempts: number;
+  is_archived: boolean;
   created_at: string;
-}
-
-export interface BinnedLead extends LeadListItem {
-  deleted_at: string | null;
-  deleted_by_email: string | null;
 }
 
 export interface CallScriptObjection {
@@ -52,44 +48,14 @@ export interface CallLog {
   summary: string;
   transcript: string;
   recording_url: string;
+  has_recording: boolean;
+  recording_status: string;
+  direction: string;
   sentiment: string;
   duration_seconds: number | null;
   script?: CallScript;
   created_at: string;
   ended_at: string | null;
-  analysis?: CallAnalysis | null;
-}
-
-export interface AgentPrompt {
-  id: number;
-  name: string;
-  content: string;
-  version: number;
-  is_active: boolean;
-  weight: number;
-  char_count: number;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface PromptReportRow {
-  prompt_id: number;
-  name: string;
-  version: number | null;
-  is_active: boolean;
-  calls: number;
-  booked: number;
-  booking_rate: number;
-  avg_ai_score: number | null;
-  avg_objection_score: number | null;
-  hallucination_rate: number;
-}
-
-export interface CallAnalysis {
-  ai_score: number | null;
-  hallucination_detected: boolean;
-  objection_handling_score: number | null;
-  improvement_suggestions: string;
 }
 
 export interface Appointment {
