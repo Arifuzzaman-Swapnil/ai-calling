@@ -62,7 +62,10 @@ export default function LeadDetail() {
       else toast.info(`Skipped: ${data.reason}`);
       refresh();
     },
-    onError: () => toast.error("Call failed — backend/Retell not configured."),
+    onError: (err) => {
+      const data = (err as { response?: { data?: { reason?: string; detail?: string } } })?.response?.data;
+      toast.error(`Call failed — ${data?.reason || data?.detail || "check Telephony settings."}`);
+    },
   });
 
   const dncMut = useMutation({

@@ -705,6 +705,29 @@ function TelephonyCard() {
             onChange={(e) => setInput((i) => ({ ...i, transfer_number: e.target.value }))} />
         </Labeled>
       </div>
+
+      <h3 className="section-title pt-1">Telnyx credentials</h3>
+      <p className="-mt-2 mb-1 text-xs text-muted">
+        Set these to place calls via Telnyx (the active provider is <b>{activeProvider}</b>). Blank fields fall back to the platform default.
+      </p>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Labeled label="API key" hint="Stored encrypted; never shown again.">
+          <input className="input" type="password" placeholder={data.telnyx_api_key_masked || "KEY…"} value={input.telnyx_api_key ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, telnyx_api_key: e.target.value }))} />
+        </Labeled>
+        <Labeled label="From number">
+          <input className="input" placeholder={data.telnyx_from_number || "+1…"} value={input.telnyx_from_number ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, telnyx_from_number: e.target.value }))} />
+        </Labeled>
+        <Labeled label="TeXML App ID">
+          <input className="input" placeholder={data.telnyx_texml_app_id || "e.g. 2417…"} value={input.telnyx_texml_app_id ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, telnyx_texml_app_id: e.target.value }))} />
+        </Labeled>
+        <Labeled label="Account SID (optional)" hint="Enables call recording.">
+          <input className="input" placeholder={data.telnyx_account_sid || "e.g. v2…"} value={input.telnyx_account_sid ?? ""}
+            onChange={(e) => setInput((i) => ({ ...i, telnyx_account_sid: e.target.value }))} />
+        </Labeled>
+      </div>
       <SaveRow pending={mut.isPending} onSave={() => mut.mutate(input)} label="Save & validate" />
     </Card>
   );

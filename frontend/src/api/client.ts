@@ -103,6 +103,9 @@ export interface TelephonyStatus {
   provider: string;
   telnyx_configured: boolean;
   telnyx_from_number: string;
+  telnyx_api_key_masked: string;
+  telnyx_texml_app_id: string;
+  telnyx_account_sid: string;
   public_base_configured: boolean;
 }
 export interface TelephonyInput {
@@ -110,6 +113,10 @@ export interface TelephonyInput {
   twilio_auth_token?: string;
   twilio_from_number?: string;
   transfer_number?: string;
+  telnyx_api_key?: string;
+  telnyx_from_number?: string;
+  telnyx_texml_app_id?: string;
+  telnyx_account_sid?: string;
 }
 
 export interface GoogleSettings {
@@ -199,6 +206,64 @@ export interface OpenAiKeyStatus {
   model: string;
   embed_model: string;
   updated_at: string;
+}
+
+// ── in-app logs viewer ──
+export interface LogQuery {
+  scope?: "all";
+  tenant_id?: number;
+  q?: string;
+  level?: string;
+  status?: string;
+  since_hours?: number;
+  limit?: number;
+  offset?: number;
+}
+export interface LogPage<T> {
+  results: T[];
+  count: number;
+  limit: number;
+  offset: number;
+}
+export interface LogTenant {
+  id: number;
+  name: string;
+}
+export interface SystemLogRow {
+  id: number;
+  level: string;
+  logger_name: string;
+  message: string;
+  traceback: string;
+  has_traceback: boolean;
+  module: string;
+  func: string;
+  line: number | null;
+  created_at: string;
+  tenant: LogTenant | null;
+}
+export interface ActivityLogRow {
+  id: number;
+  action: string;
+  actor: string | null;
+  target_type: string;
+  target_id: string;
+  ip: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  tenant: LogTenant | null;
+}
+export interface CallLogRow {
+  id: number;
+  provider: string;
+  call_type: string;
+  status: string;
+  disposition: string;
+  duration_seconds: number | null;
+  summary: string;
+  lead: { id: number; name: string; phone: string } | null;
+  created_at: string;
+  tenant: LogTenant | null;
 }
 
 export const api = {
@@ -293,6 +358,14 @@ export const api = {
 
   // ── reads ──
   getMetrics: () => http.get<Metrics>("/metrics").then((r) => r.data),
+
+  // ── in-app logs viewer ──
+  getSystemLogs: (params: LogQuery = {}) =>
+    http.get<LogPage<SystemLogRow>>("/logs/system", { params }).then((r) => r.data),
+  getActivityLogs: (params: LogQuery = {}) =>
+    http.get<LogPage<ActivityLogRow>>("/logs/activity", { params }).then((r) => r.data),
+  getCallLogs: (params: LogQuery = {}) =>
+    http.get<LogPage<CallLogRow>>("/logs/calls", { params }).then((r) => r.data),
 
   getLeads: (filters: LeadFilters = {}) =>
     http

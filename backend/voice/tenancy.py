@@ -108,13 +108,15 @@ def telnyx_creds(tenant):
     not TenantConfig defines them); falls back to the global settings.TELNYX block.
     """
     cfg = config_for(tenant)
-    if cfg and getattr(cfg, "telnyx_api_key", "") and getattr(cfg, "telnyx_from_number", ""):
+    t = settings.TELNYX
+    # If the tenant configured its own Telnyx API key, use the tenant creds, falling back to the
+    # global env per-field for any value the tenant left blank.
+    if cfg and getattr(cfg, "telnyx_api_key", ""):
         return (
             cfg.telnyx_api_key,
-            cfg.telnyx_from_number,
-            getattr(cfg, "telnyx_texml_app_id", "") or settings.TELNYX.get("TEXML_APP_ID", ""),
+            getattr(cfg, "telnyx_from_number", "") or t.get("FROM_NUMBER", ""),
+            getattr(cfg, "telnyx_texml_app_id", "") or t.get("TEXML_APP_ID", ""),
         )
-    t = settings.TELNYX
     return t.get("API_KEY", ""), t.get("FROM_NUMBER", ""), t.get("TEXML_APP_ID", "")
 
 

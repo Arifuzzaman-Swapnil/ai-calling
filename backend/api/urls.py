@@ -1,6 +1,6 @@
 from django.urls import path
 
-from api import views
+from api import log_views, views
 
 urlpatterns = [
     path("health", views.health, name="health"),
@@ -35,6 +35,12 @@ urlpatterns = [
     path("leads/<int:pk>/script/generate", views.lead_script_generate, name="lead-script-generate"),
     path("leads/<int:pk>/message", views.lead_send_message, name="lead-message"),
     path("calls/<int:pk>/recording", views.call_recording, name="call-recording"),
+
+    # ── in-app logs viewer (system / activity / calls) ──
+    path("logs/system", log_views.system_logs, name="logs-system"),
+    path("logs/activity", log_views.activity_logs, name="logs-activity"),
+    path("logs/calls", log_views.call_logs, name="logs-calls"),
+
     path("appointments", views.AppointmentListCreateView.as_view(), name="appointments"),
     path("availability", views.availability, name="availability"),
     path("metrics", views.metrics, name="metrics"),

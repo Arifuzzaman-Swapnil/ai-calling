@@ -83,6 +83,13 @@ class TenantConfig(models.Model):
     twilio_from_number = models.CharField(max_length=32, blank=True)
     transfer_number = models.CharField(max_length=32, blank=True)
 
+    # Telephony (per-tenant Telnyx — falls back to global settings.TELNYX when blank).
+    # API key encrypted at rest; read via voice.tenancy.telnyx_creds().
+    telnyx_api_key = EncryptedTextField(blank=True, default="")
+    telnyx_from_number = models.CharField(max_length=32, blank=True)
+    telnyx_texml_app_id = models.CharField(max_length=64, blank=True)
+    telnyx_account_sid = models.CharField(max_length=64, blank=True)
+
     # Scheduling overrides (fall back to settings.SCHEDULING when blank) — Part P1.4
     timezone = models.CharField(max_length=64, default="America/New_York")
     open_hour = models.PositiveSmallIntegerField(null=True, blank=True)
@@ -118,6 +125,10 @@ class TenantConfig(models.Model):
     @property
     def twilio_configured(self):
         return bool(self.twilio_account_sid and self.twilio_auth_token and self.twilio_from_number)
+
+    @property
+    def telnyx_configured(self):
+        return bool(self.telnyx_api_key and self.telnyx_from_number and self.telnyx_texml_app_id)
 
     @property
     def google_configured(self):
@@ -247,6 +258,39 @@ class AuditLog(models.Model):
 
     def __str__(self):
         return f"{self.action} by {self.actor_id} @ {self.created_at:%Y-%m-%d %H:%M}"
+
+
+class SystemLog(models.Model):
+    """Persisted application log records (WARNING+ by default) captured from Python logging
+    via tenants.log_handler.DBLogHandler, so operators can see errors/warnings in-app.
+    Tenant is best-effort: request-scoped logs carry the request's tenant; background/relay
+    logs have tenant=None (visible only to platform admins)."""
+
+    class Level(models.TextChoices):
+        DEBUG = "DEBUG", "Debug"
+        INFO = "INFO", "Info"
+        WARNING = "WARNING", "Warning"
+        ERROR = "ERROR", "Error"
+        CRITICAL = "CRITICAL", "Critical"
+
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="system_logs"
+    )
+    level = models.CharField(max_length=10, choices=Level.choices, db_index=True)
+    logger_name = models.CharField(max_length=120, blank=True)
+    message = models.TextField()
+    traceback = models.TextField(blank=True)
+    module = models.CharField(max_length=120, blank=True)
+    func = models.CharField(max_length=120, blank=True)
+    line = models.PositiveIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["level", "-created_at"])]
+
+    def __str__(self):
+        return f"[{self.level}] {self.logger_name}: {self.message[:60]}"
 
 
 class PlatformSetting(models.Model):

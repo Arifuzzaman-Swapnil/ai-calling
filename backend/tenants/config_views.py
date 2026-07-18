@@ -92,6 +92,10 @@ def _twilio_status(cfg, validate=False):
     from django.conf import settings as dj
 
     tnx = getattr(dj, "TELNYX", {})
+    # Telnyx is configured if the tenant set its own creds OR the global env provides them.
+    telnyx_ready = cfg.telnyx_configured or bool(
+        tnx.get("API_KEY") and tnx.get("FROM_NUMBER") and tnx.get("TEXML_APP_ID")
+    )
     out = {
         "configured": cfg.twilio_configured,
         "from_number": cfg.twilio_from_number,
@@ -100,10 +104,12 @@ def _twilio_status(cfg, validate=False):
         # Active voice provider (platform-level VOICE_PROVIDER) + Telnyx readiness, so the
         # Settings UI can show which carrier is live and whether Telnyx is configured.
         "provider": dj.VOICE.get("PROVIDER", "twilio"),
-        "telnyx_configured": bool(
-            tnx.get("API_KEY") and tnx.get("FROM_NUMBER") and tnx.get("TEXML_APP_ID")
-        ),
-        "telnyx_from_number": tnx.get("FROM_NUMBER", ""),
+        "telnyx_configured": telnyx_ready,
+        # Per-tenant Telnyx credentials (secret masked; ids shown so the tenant can confirm).
+        "telnyx_from_number": cfg.telnyx_from_number or tnx.get("FROM_NUMBER", ""),
+        "telnyx_api_key_masked": _mask(cfg.telnyx_api_key),
+        "telnyx_texml_app_id": cfg.telnyx_texml_app_id,
+        "telnyx_account_sid": cfg.telnyx_account_sid,
         "public_base_configured": bool(dj.VOICE.get("PUBLIC_BASE")),
     }
     if validate and cfg.twilio_configured:
@@ -134,6 +140,16 @@ def telephony_settings(request):
             cfg.twilio_from_number = (data.get("twilio_from_number") or "").strip()
         if "transfer_number" in data:
             cfg.transfer_number = (data.get("transfer_number") or "").strip()
+        # Per-tenant Telnyx: API key is write-only (only overwrite on a non-empty value);
+        # the from-number / app-id / account-sid are plain and may be cleared.
+        if data.get("telnyx_api_key"):
+            cfg.telnyx_api_key = data["telnyx_api_key"].strip()
+        if "telnyx_from_number" in data:
+            cfg.telnyx_from_number = (data.get("telnyx_from_number") or "").strip()
+        if "telnyx_texml_app_id" in data:
+            cfg.telnyx_texml_app_id = (data.get("telnyx_texml_app_id") or "").strip()
+        if "telnyx_account_sid" in data:
+            cfg.telnyx_account_sid = (data.get("telnyx_account_sid") or "").strip()
         cfg.save()
         from tenants import audit
 

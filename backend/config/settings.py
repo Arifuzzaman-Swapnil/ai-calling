@@ -69,6 +69,9 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    # Brackets each request to reset the tenant log-context so a worker thread never leaks
+    # the previous request's tenant into SystemLog rows (require_tenant sets it in the view).
+    "tenants.logctx.TenantLogContextMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -363,8 +366,15 @@ LOGGING = {
     },
     "handlers": {
         "console": {"class": "logging.StreamHandler", "filters": ["redact_phones"]},
+        # Persist WARNING+ (configurable) to the SystemLog table for the in-app Logs viewer.
+        # DBLogHandler swallows all failures (incl. pre-migrate) so it can never break a request.
+        "db": {
+            "class": "tenants.log_handler.DBLogHandler",
+            "level": env("SYSTEM_LOG_LEVEL", default="WARNING"),
+            "filters": ["redact_phones"],
+        },
     },
-    "root": {"handlers": ["console"], "level": "INFO"},
+    "root": {"handlers": ["console", "db"], "level": "INFO"},
 }
 
 # ─── Sentry (optional, enabled when SENTRY_DSN is set) ───
