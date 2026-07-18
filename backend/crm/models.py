@@ -642,3 +642,79 @@ class GoogleCalendarEvent(models.Model):
 
     def __str__(self):
         return f"GEvent<{self.summary}> @ {self.start}"
+
+
+# ─────────────── merge-recovery Wave 3: prompt governance, templates, eval history ───────────────
+
+class AgentPrompt(models.Model):
+    """Versioned per-tenant system prompts for A/B testing (weighted routing across active versions)."""
+    tenant = _tenant_fk("prompts")
+    name = models.CharField(max_length=120)
+    content = models.TextField()
+    version = models.PositiveIntegerField(default=1)
+    is_active = models.BooleanField(default=True)
+    weight = models.PositiveIntegerField(default=50, help_text="Weight for A/B routing")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.name} v{self.version}"
+
+
+class MessageTemplate(models.Model):
+    """Editable SMS/Email templates per tenant, keyed by kind+channel."""
+    class Channel(models.TextChoices):
+        SMS = "sms", "SMS"
+        EMAIL = "email", "Email"
+
+    tenant = _tenant_fk("message_templates")
+    name = models.CharField(max_length=120)
+    kind = models.CharField(max_length=40, help_text="e.g. confirmation, no_answer, custom")
+    channel = models.CharField(max_length=10, choices=Channel.choices, default=Channel.SMS)
+    body_template = models.TextField()
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        unique_together = [("tenant", "kind", "channel")]
+
+    def __str__(self):
+        return f"{self.name} ({self.channel})"
+
+
+class EvalRun(models.Model):
+    """One offline eval-harness invocation (manage.py eval_agent), persisted so a prompt version's
+    quality history is queryable and comparable over time. Written after the harness's rolled-back
+    transaction, so eval fixtures roll back but the SCORES persist."""
+    prompt = models.ForeignKey("crm.AgentPrompt", null=True, blank=True,
+                               on_delete=models.SET_NULL, related_name="eval_runs")
+    prompt_source = models.CharField(max_length=200)
+    prompt_sha = models.CharField(max_length=16, db_index=True)
+    agent_model = models.CharField(max_length=60)
+    judge_model = models.CharField(max_length=60, blank=True)
+    samples = models.PositiveIntegerField(default=1)
+    git_sha = models.CharField(max_length=40, blank=True)
+    overall = models.CharField(max_length=12)
+    totals = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"eval {self.prompt_source} [{self.prompt_sha}] {self.overall}"
+
+
+class EvalResult(models.Model):
+    """Per-scenario outcome within an EvalRun."""
+    run = models.ForeignKey(EvalRun, on_delete=models.CASCADE, related_name="results")
+    scenario_id = models.CharField(max_length=80)
+    verdict = models.CharField(max_length=12)
+    deterministic = models.JSONField(default=dict)
+    judge = models.JSONField(default=dict)
+    errors = models.JSONField(default=list)

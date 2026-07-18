@@ -27,6 +27,10 @@ class Tenant(models.Model):
     name = models.CharField(max_length=160)
     slug = models.SlugField(max_length=80, unique=True)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.TRIAL)
+    # Agency / reseller: an agency tenant can own sub-account tenants (white-label).
+    is_agency = models.BooleanField(default=False)
+    parent_agency = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL,
+                                      related_name="sub_accounts")
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -71,6 +75,17 @@ class TenantConfig(models.Model):
     # (e.g. "This call may be recorded for quality purposes.") — per-tenant so each
     # business can meet its own jurisdiction's consent wording requirements.
     recording_disclosure = models.CharField(max_length=300, blank=True)
+    # Onboarding-captured facts, ingested as top-priority KB so the agent is informed day one.
+    business_facts = models.TextField(blank=True, default="")
+    # Gate post-call AI QA scoring + deep lead extraction (uses OpenAI).
+    enable_ai_scoring = models.BooleanField(
+        default=True, help_text="Run post-call AI QA scoring + deep lead extraction (uses OpenAI).")
+
+    # Branding & white-label (shown in the dashboard + emails).
+    logo_url = models.URLField(blank=True)
+    primary_color = models.CharField(max_length=7, default="#2563eb")
+    email_footer = models.TextField(blank=True)
+    custom_domain = models.CharField(max_length=120, blank=True)
 
     # Voice (Twilio ConversationRelay voice id)
     tts_voice = models.CharField(max_length=80, default="en-US-Journey-O")
@@ -143,11 +158,16 @@ class KnowledgeSource(models.Model):
         PDF = "pdf", "PDF"
         DOCX = "docx", "DOCX"
         MARKDOWN = "markdown", "Markdown"
+        TEXT = "text", "Pasted text"
+        SCREENSHOT = "screenshot", "Screenshot"
 
     tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="kb_sources")
-    kind = models.CharField(max_length=10, choices=Kind.choices)
+    kind = models.CharField(max_length=12, choices=Kind.choices)
     url = models.URLField(blank=True)
     file = models.FileField(upload_to="kb/", blank=True, null=True)
+    # Cached extracted/pasted text (raw pasted text, or a screenshot's vision transcription)
+    # so a KB rebuild doesn't re-bill vision/OCR on every pass.
+    content = models.TextField(blank=True, default="")
     title = models.CharField(max_length=255, blank=True)
     chunks = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=40, default="pending")  # pending/ingested/error
@@ -332,3 +352,36 @@ class VoiceSample(models.Model):
 
     def __str__(self):
         return f"VoiceSample<{self.provider}:{self.voice_id}>"
+
+
+# ─────────────── merge-recovery Wave 3: team invites + outbound webhooks ───────────────
+
+class TenantInvite(models.Model):
+    """Team invitation token — an owner/admin invites a member into a tenant with a role."""
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="invites")
+    email = models.EmailField()
+    role = models.CharField(max_length=10, choices=TenantMembership.Role.choices,
+                            default=TenantMembership.Role.MEMBER)
+    token = models.UUIDField(default=uuid.uuid4, unique=True)
+    expires_at = models.DateTimeField()
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+                                   null=True, related_name="sent_invites")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Invite {self.email} to {self.tenant.name}"
+
+
+class TenantWebhook(models.Model):
+    """External webhook endpoint to push events (call.completed, lead.created, quality alerts)
+    to a tenant-configured URL, HMAC-signed with `secret`."""
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="webhooks")
+    url = models.URLField(max_length=500)
+    secret = EncryptedTextField(blank=True, default="", help_text="Used to sign webhook payloads")
+    event_types = models.JSONField(default=list, help_text="e.g. ['call.completed', 'lead.created']")
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.tenant.name} -> {self.url}"
