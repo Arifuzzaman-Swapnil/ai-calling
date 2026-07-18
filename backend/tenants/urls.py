@@ -1,7 +1,10 @@
 from django.urls import path
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from tenants import admin_views, auth_views, config_views, kb_views, sandbox_views, sheets_views
+from tenants import (
+    admin_views, auth_views, config_views, kb_views, onboarding_views, prompt_views,
+    sandbox_views, sheets_views, team_views, template_views,
+)
 
 urlpatterns = [
     path("auth/signup", auth_views.signup, name="signup"),
@@ -39,4 +42,22 @@ urlpatterns = [
     path("admin/tenants/<int:pk>/suspend", admin_views.tenant_suspend, name="admin-tenant-suspend"),
     path("admin/audit", admin_views.audit_feed, name="admin-audit"),
     path("admin/openai-key", admin_views.openai_key, name="admin-openai-key"),
+
+    # ── merge-recovery Wave 3: prompt governance, message templates, team, onboarding ──
+    path("settings/prompts", prompt_views.AgentPromptListCreate.as_view(), name="prompts"),
+    path("settings/prompts/report", prompt_views.prompt_report, name="prompt-report"),
+    path("settings/prompts/<int:pk>", prompt_views.AgentPromptDetail.as_view(), name="prompt-detail"),
+    path("settings/prompts/<int:pk>/activate", prompt_views.activate_prompt, name="prompt-activate"),
+    path("settings/prompts/<int:pk>/deactivate", prompt_views.deactivate_prompt, name="prompt-deactivate"),
+
+    path("settings/templates", template_views.MessageTemplateListCreate.as_view(), name="template-list"),
+    path("settings/templates/<int:pk>", template_views.MessageTemplateDetail.as_view(), name="template-detail"),
+    path("settings/templates/preview", template_views.preview_template, name="template-preview"),
+    path("settings/templates/test", template_views.test_send_template, name="template-test"),
+
+    path("team/invites", team_views.generate_invite, name="team-generate-invite"),
+    path("team/invites/accept", team_views.accept_invite, name="team-accept-invite"),
+    path("team/members", team_views.list_members, name="team-list-members"),
+
+    path("onboarding/wizard", onboarding_views.submit_wizard, name="onboarding-wizard"),
 ]

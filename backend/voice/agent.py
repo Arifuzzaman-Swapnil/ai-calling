@@ -30,8 +30,32 @@ def _default_prompt() -> str:
         return "You are Hailey, a friendly real estate scheduling assistant for Jahid Khan."
 
 
+def _active_prompt_content(tenant):
+    """Weighted A/B selection across a tenant's active AgentPrompt versions (prompt governance);
+    returns None if the tenant has no active versions (falls back to TenantConfig / bundled)."""
+    if tenant is None:
+        return None
+    try:
+        from crm.models import AgentPrompt
+
+        actives = list(AgentPrompt.objects.filter(tenant=tenant, is_active=True))
+        if not actives:
+            return None
+        import random
+
+        weights = [max(1, p.weight) for p in actives]
+        return random.choices(actives, weights=weights, k=1)[0].content
+    except Exception:
+        logger.exception("active-prompt selection failed for tenant %s", getattr(tenant, "id", "?"))
+        return None
+
+
 def _base_prompt(tenant=None) -> str:
-    """Per-tenant agent prompt (TenantConfig.agent_prompt), else the bundled default."""
+    """Live agent prompt, most-specific first: the tenant's A/B-selected active AgentPrompt →
+    TenantConfig.agent_prompt → the bundled default."""
+    content = _active_prompt_content(tenant)
+    if content:
+        return content
     cfg = tenancy.config_for(tenant)
     if cfg and cfg.agent_prompt:
         return cfg.agent_prompt

@@ -175,6 +175,9 @@ DEFAULT_FROM_EMAIL = env(
     "DEFAULT_FROM_EMAIL", default="Jahid Khan <no-reply@cbamhomes.com>"
 )
 
+# Public dashboard base URL — used to build links in emails (team invites, etc.).
+FRONTEND_URL = env("FRONTEND_URL", default="http://localhost:5173")
+
 REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "DEFAULT_PARSER_CLASSES": [

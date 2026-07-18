@@ -64,7 +64,15 @@ def test_send_template(request):
     
     if not to_number or not body:
         return Response({"error": "Missing phone number or body"}, status=400)
-        
+
+    # Compliance gate: never test-send to a suppressed / do-not-contact number.
+    from crm.models import SuppressedNumber
+    from crm.utils.validate import normalize_phone
+
+    e164 = normalize_phone(to_number)
+    if e164 and SuppressedNumber.is_suppressed(e164, tenant=tenant):
+        return Response({"error": "That number is on the do-not-contact / suppression list."}, status=409)
+
     try:
         from tenants.models import TenantConfig
         from twilio.rest import Client

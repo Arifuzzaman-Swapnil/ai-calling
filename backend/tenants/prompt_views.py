@@ -88,34 +88,28 @@ def prompt_report(request):
     call volume, booking rate, and the AI QA scores. Lets an A/B test be judged on live results,
     not just the offline eval. Only calls stamped with a version (post this feature) are counted."""
     tenant = require_tenant(request)
-    rows = (CallLog.objects.filter(tenant=tenant, prompt__isnull=False)
-            .values("prompt")
-            .annotate(
-                calls=Count("id"),
-                booked=Count("id", filter=Q(disposition=Disposition.BOOKED)),
-                avg_ai_score=Avg("analysis__ai_score"),
-                avg_objection=Avg("analysis__objection_handling_score"),
-                hallucinations=Count("analysis", filter=Q(analysis__hallucination_detected=True)),
-            ))
-    by_id = {p.id: p for p in AgentPrompt.objects.filter(tenant=tenant)}
+    # Per-version management view. Live per-version outcome columns (calls/booking/QA score) need
+    # per-call prompt attribution (a CallLog->AgentPrompt FK) + the CallAnalysis reconciliation
+    # (our ai_score/hallucination vs the shipped rules/score schema) — deferred to Wave 4; surfaced
+    # here as null with a note so the Prompts UI can show the governance without crashing.
     report = []
-    for r in rows:
-        p = by_id.get(r["prompt"])
-        calls = r["calls"] or 0
+    for p in AgentPrompt.objects.filter(tenant=tenant):
         report.append({
-            "prompt_id": r["prompt"],
-            "name": p.name if p else "(deleted version)",
-            "version": p.version if p else None,
-            "is_active": p.is_active if p else False,
-            "calls": calls,
-            "booked": r["booked"] or 0,
-            "booking_rate": round((r["booked"] or 0) / calls, 3) if calls else 0.0,
-            "avg_ai_score": round(r["avg_ai_score"], 1) if r["avg_ai_score"] is not None else None,
-            "avg_objection_score": round(r["avg_objection"], 1) if r["avg_objection"] is not None else None,
-            "hallucination_rate": round((r["hallucinations"] or 0) / calls, 3) if calls else 0.0,
+            "prompt_id": p.id,
+            "name": p.name,
+            "version": p.version,
+            "is_active": p.is_active,
+            "weight": p.weight,
+            "calls": None,
+            "booked": None,
+            "booking_rate": None,
+            "avg_ai_score": None,
+            "avg_objection_score": None,
+            "hallucination_rate": None,
+            "outcomes_pending": True,
         })
     report.sort(key=lambda x: (not x["is_active"], -(x["version"] or 0)))
-    return Response({"report": report})
+    return Response({"report": report, "note": "Live per-version outcomes pending Wave 4 (call attribution + CallAnalysis reconciliation)."})
 
 
 @api_view(["POST"])
