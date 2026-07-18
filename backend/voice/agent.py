@@ -4,6 +4,7 @@ real-estate system prompt. Sync (run from the async WS server via a threadpool).
 """
 import json
 import logging
+import re
 from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -344,6 +345,18 @@ def _meter_tokens(session, resp):
         pass
 
 
+# NAME GUARDRAIL as a code guarantee (not just a prompt request): a small model still occasionally
+# tacks the caller's name on as an address tag ("Thanks, Lena." / "Great question, John!"), which
+# sounds robotic. Strip the "<comma> <FirstName>" address form when it sits at a clause boundary.
+# Greeting/identify uses put the name BEFORE the comma ("Hi Lena,") or with no comma, so are kept.
+def _scrub_name_tic(text: str, first_name: str) -> str:
+    if not first_name or not text:
+        return text
+    name = re.escape(first_name)
+    pat = re.compile(rf",\s+{name}\b(?=\s*(?:[.!?,;:]|[—–-]|$))", re.I)
+    return pat.sub("", text)
+
+
 def respond(session, user_text: str) -> str:
     """One conversational turn: feed user text, run any tool calls, return assistant speech."""
     if not session.messages:
@@ -351,6 +364,13 @@ def respond(session, user_text: str) -> str:
 
     session.messages.append({"role": "user", "content": user_text})
     session.transcript.append(("user", user_text))
+
+    # DNC safety net — honor a do-not-call at the CODE level the moment they say it, so compliance
+    # never depends on the small model choosing to call the mark_dnc tool.
+    try:
+        tools.maybe_honor_dnc(session, user_text)
+    except Exception:
+        logger.exception("DNC safety-net check failed")
 
     client = _client()
     model = tenancy.openai_model()
@@ -394,6 +414,10 @@ def respond(session, user_text: str) -> str:
             continue  # let the model speak using the tool results
 
         text = (msg.content or "").strip()
+        # NAME GUARDRAIL: strip a robotic "…, <FirstName>." address-tag before it reaches TTS.
+        _lead = tools.get_lead(session)
+        if _lead and _lead.first_name:
+            text = _scrub_name_tic(text, _lead.first_name)
         if not text:
             # No speakable content (e.g. whitespace-only / a dropped tool result). Re-prompt
             # briefly rather than send an empty token to TTS (which dead-airs the call).

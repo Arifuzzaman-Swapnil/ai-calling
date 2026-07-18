@@ -472,6 +472,48 @@ def get_lead(session) -> Lead | None:
     return lead
 
 
+def maybe_honor_dnc(session, text) -> bool:
+    """Code-level do-not-call safety net. If the caller clearly asks not to be contacted, suppress
+    the lead immediately (is_dnc + revoked consent + a Consent audit row via revoke_all) so
+    compliance NEVER depends on the model remembering to call the mark_dnc tool. Idempotent;
+    returns whether a request was detected."""
+    from crm.utils.consent import looks_like_dnc, revoke_all
+
+    if not looks_like_dnc(text):
+        return False
+    lead = get_lead(session)
+    if lead is None:
+        return True
+    if not lead.is_dnc:
+        try:
+            revoke_all(lead, source="voice-dnc",
+                       note=f"Caller asked not to be contacted: {str(text).strip()[:160]!r}")
+        except Exception:
+            logger.exception("DNC suppression failed for lead %s", getattr(lead, "id", "?"))
+            return True
+    note = "Caller requested DO NOT CALL — lead suppressed and removed from outreach."
+    session.summary = (f"{getattr(session, 'summary', '')} {note}").strip()[:5000]
+    return True
+
+
+def _coerce_spoken_date(date: str, tenant) -> str:
+    """If the model passed a spoken phrase ("next monday", "day after tomorrow") instead of an ISO
+    date, resolve it to a concrete YYYY-MM-DD in the business timezone. Already-ISO or unresolvable
+    input is returned unchanged (validate_date_string then handles it) — purely a safety net."""
+    import re as _re
+
+    d = (date or "").strip()
+    if not d or _re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+        return date
+    try:
+        from crm.services.datetime_resolver import resolve_datetime
+
+        resolved = resolve_datetime(d, tz=scheduling.business_timezone(tenant))
+        return resolved.get("date") or date
+    except Exception:
+        return date
+
+
 # ─────────────────────────── handlers ───────────────────────────
 
 def _tz_event(lead):
@@ -537,6 +579,7 @@ def _check_availability(session, date="", time="", **_):
     if date:
         from crm.services.datetime_resolver import validate_date_string
 
+        date = _coerce_spoken_date(date, tenant)
         ok, reason = validate_date_string(date, tenant=tenant)
         if not ok:
             return _invalid("invalid_date",
@@ -694,6 +737,7 @@ def _hold_appointment_slot(session, date="", time="", **_):
     if date:
         from crm.services.datetime_resolver import validate_date_string
 
+        date = _coerce_spoken_date(date, tenant)
         ok, reason = validate_date_string(date, tenant=tenant)
         if not ok:
             return _invalid("invalid_date",
@@ -947,6 +991,7 @@ def _schedule_callback(session, date="", time="", **_):
     if date:
         from crm.services.datetime_resolver import validate_date_string
 
+        date = _coerce_spoken_date(date, tenant)
         ok, reason = validate_date_string(date, tenant=tenant)
         if not ok:
             return _invalid("invalid_date",

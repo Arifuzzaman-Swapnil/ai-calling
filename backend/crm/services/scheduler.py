@@ -34,6 +34,11 @@ RETRY_DELAY = timedelta(hours=2)
 RETRY_MAX = 2               # retries AFTER the first attempt (so 3 dials max)
 REMINDER_WINDOW_MIN = 30
 SHEETS_EVERY_TICKS = 5      # ~ every 5 minutes at a 60s tick
+# Calendar reconciliation: repair bookings whose initial Google push failed (empty google_event_id).
+RECONCILE_EVERY_TICKS = 5   # ~ every 5 minutes at a 60s tick
+RECONCILE_CAP = 20          # max Google inserts per pass (protects the API on a persistent failure)
+RECONCILE_WINDOW_DAYS = 14  # only reconcile the near future
+RECONCILE_MIN_AGE_MIN = 3   # settle delay so we don't race the original best-effort push
 
 _tick_count = 0
 
@@ -194,6 +199,44 @@ def _send_30min_reminders(now):
     return sent
 
 
+def _send_24h_reminders(now):
+    """Email (+SMS) day-before reminder for appointments starting in ~24 hours."""
+    from crm.models import Appointment, Message
+    from crm.tasks import send_email_task, send_sms_task
+
+    upcoming = Appointment.objects.filter(
+        status="booked", is_test=False,
+        start_time__gt=now + timedelta(hours=23, minutes=30),
+        start_time__lte=now + timedelta(hours=24),
+    ).select_related("lead")
+
+    sent = 0
+    for appt in upcoming:
+        # Idempotency: one 24h reminder per appointment, ever.
+        if Message.objects.filter(appointment=appt, kind=Message.Kind.REMINDER_24H).exists():
+            continue
+        try:
+            from zoneinfo import ZoneInfo
+            local = appt.start_time.astimezone(ZoneInfo(appt.timezone or "America/New_York"))
+            when = local.strftime("%a %b %d, %I:%M %p").replace(" 0", " ")
+        except Exception:
+            when = appt.start_time.strftime("%a %b %d, %I:%M %p")
+        ctx = {
+            "first_name": appt.lead.first_name,
+            "event_type": appt.get_event_type_display(),
+            "when": when,
+            "manage_url": appt.manage_url,
+            "reschedule_url": appt.manage_url,
+            "meet_link": appt.meet_link or "",
+        }
+        send_email_task.delay(appt.lead_id, "reminder_30m", ctx, appt.id)
+        send_sms_task.delay(appt.lead_id, Message.Kind.REMINDER_24H, ctx, appt.id)
+        sent += 1
+    if sent:
+        logger.info("scheduler: sent %d 24-hour reminder(s)", sent)
+    return sent
+
+
 def _sync_sheets():
     """Poll enabled Google Sheets for new lead rows."""
     from crm.services.sheets_sync import sync_all
@@ -202,6 +245,43 @@ def _sync_sheets():
     if totals.get("created"):
         logger.info("scheduler: sheet sync %s", totals)
     return totals
+
+
+def _reconcile_calendar(now):
+    """Durability sweep: create the Google Calendar event + Meet link for any UPCOMING booked
+    appointment whose initial best-effort push failed (google_event_id still empty). Skips tenants
+    with no Google account connected; bounded to the near future, past a settle delay, with a
+    per-pass cap so a persistent auth failure can't hammer the API or scan the whole table."""
+    from crm.models import Appointment
+    from crm.services import google_calendar
+
+    horizon = now + timedelta(days=RECONCILE_WINDOW_DAYS)
+    settle = now - timedelta(minutes=RECONCILE_MIN_AGE_MIN)
+    pending = (Appointment.objects
+               .filter(status="booked", is_test=False, google_event_id="",
+                       start_time__gt=now, start_time__lte=horizon, created_at__lt=settle)
+               .select_related("tenant", "lead")
+               .order_by("start_time")[:RECONCILE_CAP])
+
+    accounts: dict = {}   # tenant_id -> GoogleAccount|None (resolved once per pass)
+    fixed = 0
+    for appt in pending:
+        tid = appt.tenant_id
+        if tid not in accounts:
+            accounts[tid] = google_calendar.account_for_tenant(appt.tenant)
+        account = accounts[tid]
+        if account is None:
+            continue  # skip non-Google tenants — nothing to reconcile against
+        try:
+            google_calendar.create_meet_event(account, appt)  # sets google_event_id on success
+        except Exception:
+            logger.exception("calendar reconcile failed for appointment %s", appt.id)
+            continue
+        if appt.google_event_id:
+            fixed += 1
+    if fixed:
+        logger.info("scheduler: reconciled %d calendar event(s)", fixed)
+    return fixed
 
 
 # ─────────────────────────── runner ───────────────────────────
@@ -216,6 +296,7 @@ def run_pending(now=None) -> dict:
         ("stale_calls", lambda: _sweep_stale_calls(now)),
         ("retries", lambda: _run_due_retries(now)),
         ("reminders", lambda: _send_30min_reminders(now)),
+        ("reminders_24h", lambda: _send_24h_reminders(now)),
     ):
         try:
             results[name] = job()
@@ -228,6 +309,12 @@ def run_pending(now=None) -> dict:
         except Exception:
             logger.exception("scheduler job sheets failed")
             results["sheets"] = "error"
+    if _tick_count % RECONCILE_EVERY_TICKS == 1:  # first tick too, then every Nth
+        try:
+            results["calendar"] = _reconcile_calendar(now)
+        except Exception:
+            logger.exception("scheduler job calendar failed")
+            results["calendar"] = "error"
     return results
 
 
