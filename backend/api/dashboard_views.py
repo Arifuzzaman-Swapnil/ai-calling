@@ -23,15 +23,16 @@ def live_calls(request):
     
     data = []
     for call in active_calls:
+        lead = call.lead
         data.append({
             "id": call.id,
             "retell_call_id": call.retell_call_id,
             "status": call.status,
             "duration_seconds": call.duration_seconds,
             "transcript_preview": call.transcript[-200:] if call.transcript else "",
-            "lead_id": call.lead.id,
-            "lead_name": call.lead.full_name,
-            "lead_phone": call.lead.phone,
+            "lead_id": lead.id if lead else None,
+            "lead_name": lead.full_name if lead else "Unknown caller",
+            "lead_phone": lead.phone if lead else "",
             "started_at": call.created_at.isoformat()
         })
         
@@ -44,8 +45,8 @@ def funnel_metrics(request):
     """GET /api/metrics/funnel - aggregates lead statuses for conversion funnel."""
     tenant = require_tenant(request)
     
-    total_leads = Lead.objects.filter(tenant=tenant, is_deleted=False).count()
-    contacted = Lead.objects.filter(tenant=tenant, is_deleted=False).exclude(status="new").count()
+    total_leads = Lead.objects.filter(tenant=tenant, is_archived=False).count()
+    contacted = Lead.objects.filter(tenant=tenant, is_archived=False).exclude(status="new").count()
     
     answered = CallLog.objects.filter(
         tenant=tenant,
@@ -54,7 +55,7 @@ def funnel_metrics(request):
     
     qualified = Lead.objects.filter(
         tenant=tenant,
-        is_deleted=False,
+        is_archived=False,
         disposition__in=[
             "qualified_manual_followup",
             "booked_appointment",
@@ -95,7 +96,7 @@ def export_csv(request):
     entity = request.query_params.get("entity", "leads")
     
     if entity == "leads":
-        queryset = Lead.objects.filter(tenant=tenant, is_deleted=False).order_by("-created_at")
+        queryset = Lead.objects.filter(tenant=tenant, is_archived=False).order_by("-created_at")
         headers = ["ID", "Name", "Phone", "Email", "Status", "Disposition", "Score", "Created"]
         
         def iter_items():

@@ -65,6 +65,23 @@ export interface LeadFilters {
   urgency_score?: string;
   search?: string;
   page?: number;
+  archived?: number;
+}
+
+export interface LiveCall {
+  id: number;
+  retell_call_id: string;
+  status: string;
+  duration_seconds: number | null;
+  transcript_preview: string;
+  lead_id: number | null;
+  lead_name: string;
+  lead_phone: string;
+  started_at: string;
+}
+export interface FunnelData {
+  funnel: { total_leads: number; contacted: number; answered: number; qualified: number; booked: number };
+  conversion_rates: { contact_rate: number; answer_rate: number; qualify_rate: number; book_rate: number };
 }
 
 export interface AuthResult {
@@ -424,6 +441,15 @@ export const api = {
   // endpoint requiring typed confirmation and is deliberately not exposed in the UI yet.
   deleteLead: (id: number) => http.delete(`/leads/${id}`).then((r) => r.data),
   restoreLead: (id: number) => http.post(`/leads/${id}/restore`, {}).then((r) => r.data),
+  purgeLead: (id: number) => http.delete(`/leads/${id}/purge`).then((r) => r.data),
+  updateLead: (id: number, p: Partial<LeadDetail>) =>
+    http.patch<LeadDetail>(`/leads/${id}`, p).then((r) => r.data),
+
+  // ── dashboards (Wave 2 restore) ──
+  getLiveCalls: () => http.get<{ live_calls: LiveCall[] }>("/calls/live").then((r) => r.data.live_calls),
+  getFunnel: () => http.get<FunnelData>("/metrics/funnel").then((r) => r.data),
+  exportCsv: (entity: "leads" | "appointments" | "calls" = "leads") =>
+    http.get(`/exports`, { params: { entity }, responseType: "blob" }).then((r) => r.data as Blob),
 
   // ── pre-call AI Q&A script ──
   getLeadScript: (id: number) =>

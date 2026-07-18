@@ -4,9 +4,11 @@ import {
   ExternalLink,
   LayoutDashboard,
   Mic,
+  PhoneCall,
   ScrollText,
   Settings,
   ShieldCheck,
+  Trash2,
   Users,
   type LucideIcon,
 } from "lucide-react";
@@ -24,10 +26,12 @@ interface NavItem {
 const NAV: NavItem[] = [
   { to: "/", label: "Overview", icon: LayoutDashboard, end: true },
   { to: "/leads", label: "Leads", icon: Users },
+  { to: "/calls/live", label: "Live calls", icon: PhoneCall },
   { to: "/appointments", label: "Appointments", icon: CalendarCheck },
   { to: "/calendar", label: "Calendar", icon: CalendarDays },
   { to: "/test-agent", label: "Test agent", icon: Mic },
   { to: "/logs", label: "Logs", icon: ScrollText },
+  { to: "/leads/bin", label: "Bin", icon: Trash2 },
   { to: "/settings", label: "Settings", icon: Settings },
 ];
 

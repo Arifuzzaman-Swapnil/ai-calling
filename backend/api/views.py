@@ -1105,8 +1105,11 @@ class LeadListView(generics.ListAPIView):
         return qs
 
 
-class LeadDetailView(generics.RetrieveDestroyAPIView):
+class LeadDetailView(generics.RetrieveUpdateDestroyAPIView):
     """GET /api/leads/<id> — full record with nested calls/appointments/messages.
+
+    PATCH /api/leads/<id> — edit lead fields inline (name/phone/email/status/disposition/
+    notes…); read-only computed + nested fields are protected by the serializer.
 
     DELETE /api/leads/<id> — ARCHIVES the lead (Part P1.11): it disappears from the
     active list and every automated workflow (retries, callbacks), but its Consent/DNC/

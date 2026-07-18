@@ -3,6 +3,7 @@ import {
   ArrowRight,
   CalendarCheck,
   CalendarClock,
+  Download,
   Flame,
   Phone,
   TrendingUp,
@@ -117,6 +118,8 @@ export default function Overview() {
         <KpiCard label="Contacted" value={m.contacted} icon={<Users className="h-4 w-4" />} />
       </div>
 
+      <ConversionFunnel />
+
       <div className="grid gap-6 lg:grid-cols-3">
         {/* Recent leads */}
         <div className="card lg:col-span-2">
@@ -192,6 +195,70 @@ export default function Overview() {
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+
+function ConversionFunnel() {
+  const { data, isLoading } = useQuery({ queryKey: ["funnel"], queryFn: api.getFunnel });
+
+  async function downloadCsv() {
+    try {
+      const blob = await api.exportCsv("leads");
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "leads_export.csv";
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      /* no-op; a toast provider isn't in scope here */
+    }
+  }
+
+  const stages = [
+    { key: "total_leads", label: "Leads", rate: null },
+    { key: "contacted", label: "Contacted", rate: "contact_rate" },
+    { key: "answered", label: "Answered", rate: "answer_rate" },
+    { key: "qualified", label: "Qualified", rate: "qualify_rate" },
+    { key: "booked", label: "Booked", rate: "book_rate" },
+  ] as const;
+
+  return (
+    <div className="card p-5">
+      <div className="mb-4 flex items-center justify-between">
+        <h2 className="section-title">Conversion funnel</h2>
+        <button className="btn-outline btn-sm" onClick={downloadCsv}>
+          <Download className="h-3.5 w-3.5" /> Export leads CSV
+        </button>
+      </div>
+      {isLoading || !data ? (
+        <div className="skeleton h-24 w-full" />
+      ) : (
+        <div className="space-y-2.5">
+          {stages.map((s) => {
+            const n = data.funnel[s.key];
+            const top = data.funnel.total_leads || 1;
+            const pct = Math.round((n / top) * 100);
+            const conv = s.rate ? data.conversion_rates[s.rate] : null;
+            return (
+              <div key={s.key}>
+                <div className="mb-1 flex items-center justify-between text-xs">
+                  <span className="text-muted">{s.label}</span>
+                  <span className="tabular-nums text-ink">
+                    {n}
+                    {conv != null && <span className="ml-2 text-faint">{conv}% of prev</span>}
+                  </span>
+                </div>
+                <div className="h-2.5 rounded-full bg-raised">
+                  <div className="h-2.5 rounded-full bg-accent-grad" style={{ width: `${Math.max(pct, 2)}%` }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
