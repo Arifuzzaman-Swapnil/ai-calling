@@ -11,6 +11,7 @@ import Leads from "./pages/Leads";
 import LiveCalls from "./pages/LiveCalls";
 import Logs from "./pages/Logs";
 import Login from "./pages/Login";
+import Prompts from "./pages/Prompts";
 import ManageAppointment from "./pages/ManageAppointment";
 import Overview from "./pages/Overview";
 import PublicLeadForm from "./pages/PublicLeadForm";
@@ -44,6 +45,7 @@ export default function App() {
         <Route path="/calendar" element={<Calendar />} />
         <Route path="/test-agent" element={<TestAgent />} />
         <Route path="/logs" element={<Logs />} />
+        <Route path="/prompts" element={<Prompts />} />
         <Route path="/settings" element={<Settings />} />
         <Route path="/admin" element={<Admin />} />
       </Route>

@@ -68,6 +68,29 @@ export interface LeadFilters {
   archived?: number;
 }
 
+export interface AgentPrompt {
+  id: number;
+  name: string;
+  content: string;
+  version: number;
+  is_active: boolean;
+  weight: number;
+  created_at: string;
+  updated_at: string;
+}
+export interface PromptReportRow {
+  prompt_id: number;
+  name: string;
+  version: number;
+  is_active: boolean;
+  weight: number;
+  calls: number | null;
+  booked: number | null;
+  booking_rate: number | null;
+  avg_ai_score: number | null;
+  outcomes_pending?: boolean;
+}
+
 export interface LiveCall {
   id: number;
   retell_call_id: string;
@@ -444,6 +467,18 @@ export const api = {
   purgeLead: (id: number) => http.delete(`/leads/${id}/purge`).then((r) => r.data),
   updateLead: (id: number, p: Partial<LeadDetail>) =>
     http.patch<LeadDetail>(`/leads/${id}`, p).then((r) => r.data),
+
+  // ── prompt governance (Wave 3) ──
+  listPrompts: () => http.get<AgentPrompt[]>("/settings/prompts").then((r) => r.data),
+  createPrompt: (p: { name: string; content: string; weight?: number }) =>
+    http.post<AgentPrompt>("/settings/prompts", p).then((r) => r.data),
+  updatePrompt: (id: number, p: Partial<AgentPrompt>) =>
+    http.patch<AgentPrompt>(`/settings/prompts/${id}`, p).then((r) => r.data),
+  deletePrompt: (id: number) => http.delete(`/settings/prompts/${id}`).then((r) => r.data),
+  activatePrompt: (id: number) => http.post(`/settings/prompts/${id}/activate`, {}).then((r) => r.data),
+  deactivatePrompt: (id: number) => http.post(`/settings/prompts/${id}/deactivate`, {}).then((r) => r.data),
+  promptReport: () =>
+    http.get<{ report: PromptReportRow[]; note?: string }>("/settings/prompts/report").then((r) => r.data),
 
   // ── dashboards (Wave 2 restore) ──
   getLiveCalls: () => http.get<{ live_calls: LiveCall[] }>("/calls/live").then((r) => r.data.live_calls),
