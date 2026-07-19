@@ -188,11 +188,11 @@ class CallDirectionTests(TestCase):
     def test_twiml_carries_direction(self):
         from voice.relay_server import _twiml
 
-        out, _lead_id = _twiml(self.lead.id, self.tenant.id, provider="telnyx")
+        out, _lead_id, _tenant_id = _twiml(self.lead.id, self.tenant.id, provider="telnyx")
         self.assertIn('name="direction" value="outbound"', out)
         # Inbound: no lead_id param — lead resolved (or not) from the caller number.
-        inbound, _lead_id2 = _twiml(None, None, to_number="", provider="telnyx",
-                                    from_number=self.lead.phone)
+        inbound, _lead_id2, _tenant_id2 = _twiml(None, None, to_number="", provider="telnyx",
+                                                 from_number=self.lead.phone)
         self.assertIn('name="direction" value="inbound"', inbound)
 
 
@@ -1447,7 +1447,7 @@ class RelayTwimlInjectionTests(TestCase):
         from voice.relay_server import _twiml
 
         evil = 'twilio"/><Redirect>http://evil</Redirect><Parameter name="x" value="'
-        xml, _ = _twiml(None, None, "", evil, "")
+        xml, _, _ = _twiml(None, None, "", evil, "")
         self.assertNotIn("<Redirect>", xml)
         self.assertNotIn("http://evil", xml)
         root = ET.fromstring(xml)
@@ -1470,7 +1470,7 @@ class RelayTwimlInjectionTests(TestCase):
             tenant=tenant, welcome_greeting='Tom & Jerry <script> "hi"',
         )
         lead = _lead(tenant, 1)
-        xml, _ = _twiml(lead.id, tenant.id)
+        xml, _, _ = _twiml(lead.id, tenant.id)
         root = ET.fromstring(xml)  # must not raise ParseError
         relay = root.find(".//ConversationRelay")
         # Round-trips verbatim as DATA — the right assertion for an escape-based fix.

@@ -119,7 +119,7 @@ class RelayConnectTwimlSafetyTests(TestCase):
         from voice.relay_server import _twiml
 
         evil = 'evil"/><Dial>+15550000000</Dial><Parameter name="x" value="'
-        xml, _ = _twiml(None, None, "", evil, "")
+        xml, _, _ = _twiml(None, None, "", evil, "")
         root = ET.fromstring(xml)  # well-formed despite the payload
         self.assertIsNone(root.find(".//Dial"))
         self.assertNotIn("evil", xml)
@@ -139,7 +139,7 @@ class RelayConnectTwimlSafetyTests(TestCase):
                                        status=Tenant.Status.TRIAL)
         TenantConfig.objects.create(tenant=tenant,
                                     welcome_greeting="Sales & Lettings — hi {name}!")
-        xml, _ = _twiml(None, tenant.id, "", "twilio", "")
+        xml, _, _ = _twiml(None, tenant.id, "", "twilio", "")
         # The serialized markup carries the escaped form and still parses; the greeting
         # round-trips verbatim as attribute DATA — the right assertion for an
         # escape-based fix (a stripping "fix" would fail it).
