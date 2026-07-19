@@ -25,6 +25,13 @@ def save_call(session):
         return
 
     transcript = "\n".join(f"{role}: {text}" for role, text in session.transcript)
+    # Timed turns for click-to-seek in the recording UI (defensive: timestamps are best-effort).
+    _ts = getattr(session, "transcript_ts", None) or []
+    transcript_turns = [
+        {"role": "caller" if role == "user" else "agent", "text": text,
+         "t": _ts[i] if i < len(_ts) else None}
+        for i, (role, text) in enumerate(session.transcript)
+    ]
     booked = session.appointment_id is not None
     disposition = _derive_disposition(session, lead, booked)
     tenant = getattr(lead, "tenant", None)
@@ -61,6 +68,7 @@ def save_call(session):
         "status": "ended",
         "disposition": disposition,
         "transcript": transcript,
+        "transcript_turns": transcript_turns,
         "summary": summary,
         "trace": trace,
         "prompt_version": llm_meta.get("prompt_version", ""),

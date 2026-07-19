@@ -25,7 +25,7 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
@@ -930,19 +930,42 @@ function parseTranscript(text: string): Turn[] {
     });
 }
 
-/** Speaker-labeled chat rendering of a call transcript (Agent vs Caller), with PII masked. */
-function TranscriptChat({ text }: { text: string }) {
-  const turns = parseTranscript(text);
+/** Speaker-labeled chat rendering of a transcript (Agent vs Caller), PII masked. When timed turns
+ * are available, each line shows a timestamp that seeks the recording (click-to-seek). */
+function TranscriptChat({
+  text,
+  turns,
+  onSeek,
+}: {
+  text: string;
+  turns?: CallLog["transcript_turns"];
+  onSeek?: (t: number) => void;
+}) {
+  const rows: { role: "agent" | "caller"; text: string; t: number | null }[] =
+    turns && turns.length
+      ? turns.map((x) => ({ role: x.role === "caller" ? "caller" : "agent", text: x.text, t: x.t }))
+      : parseTranscript(text).map((x) => ({ ...x, t: null }));
   return (
     <div className="max-h-80 space-y-2 overflow-y-auto rounded-lg border border-line bg-base p-3">
-      {turns.map((t, i) => {
+      {rows.map((t, i) => {
         const agent = t.role === "agent";
         return (
           <div key={i} className={`flex ${agent ? "justify-start" : "justify-end"}`}>
             <div className={`max-w-[85%] rounded-lg px-3 py-1.5 text-xs ${
               agent ? "bg-raised text-ink" : "bg-accent/10 text-ink ring-1 ring-inset ring-accent/20"}`}>
-              <div className={`mb-0.5 text-[10px] font-semibold uppercase tracking-wide ${agent ? "text-accent" : "text-muted"}`}>
-                {agent ? "Agent" : "Caller"}
+              <div className="mb-0.5 flex items-center gap-2">
+                <span className={`text-[10px] font-semibold uppercase tracking-wide ${agent ? "text-accent" : "text-muted"}`}>
+                  {agent ? "Agent" : "Caller"}
+                </span>
+                {t.t != null && onSeek && (
+                  <button
+                    onClick={() => onSeek(t.t as number)}
+                    className="text-[10px] tabular-nums text-faint transition hover:text-accent"
+                    title="Play the recording from here"
+                  >
+                    ▶ {fmtDur(t.t)}
+                  </button>
+                )}
               </div>
               {redactPhones(t.text)}
             </div>
@@ -955,6 +978,7 @@ function TranscriptChat({ text }: { text: string }) {
 
 function CallItem({ call }: { call: CallLog }) {
   const [open, setOpen] = useState(false);
+  const seekRef = useRef<((t: number) => void) | null>(null);
   const toast = useToast();
   return (
     <li className="rounded-xl border border-line bg-surface p-4">
@@ -981,7 +1005,7 @@ function CallItem({ call }: { call: CallLog }) {
       </div>
 
       <div className="mt-3">
-        <RecordingBlock call={call} />
+        <RecordingBlock call={call} seekRef={seekRef} />
       </div>
 
       {call.summary && <p className="mt-3 text-sm text-muted">{call.summary}</p>}
@@ -1006,7 +1030,11 @@ function CallItem({ call }: { call: CallLog }) {
           >
             <Copy className="h-3 w-3" /> Copy
           </button>
-          <TranscriptChat text={call.transcript} />
+          <TranscriptChat
+            text={call.transcript}
+            turns={call.transcript_turns}
+            onSeek={(t) => seekRef.current?.(t)}
+          />
         </div>
       )}
     </li>

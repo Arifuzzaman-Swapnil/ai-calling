@@ -47,6 +47,7 @@ export interface CallLog {
   disposition_display: string;
   summary: string;
   transcript: string;
+  transcript_turns?: { role: string; text: string; t: number | null }[];
   recording_url: string;
   has_recording: boolean;
   recording_status: string;

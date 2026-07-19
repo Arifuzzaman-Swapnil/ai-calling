@@ -29,6 +29,8 @@ class Session:
     provider: str = ""   # twilio / telnyx / retell — set at setup; used to match the CallLog row
     messages: list = field(default_factory=list)   # OpenAI chat messages (system + turns)
     transcript: list = field(default_factory=list)  # [(role, text)] for CallLog
+    transcript_ts: list = field(default_factory=list)  # seconds-since-start per transcript turn (aligned)
+    started_at: float = 0.0  # epoch seconds at call setup — the base for per-turn timestamps
     appointment_id: int | None = None
     script: dict = field(default_factory=dict)  # pre-call Q&A script injected into the agent
     direction: str = "outbound"  # outbound (we dialed) / inbound (they called us) — drives the flow

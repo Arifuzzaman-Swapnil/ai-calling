@@ -290,6 +290,8 @@ class CallLog(models.Model):
     disposition = models.CharField(max_length=32, choices=Disposition.choices, blank=True)
 
     transcript = models.TextField(blank=True)
+    # Timed turns for click-to-seek in the recording UI: [{"role","text","t"}] (t = secs from start).
+    transcript_turns = models.JSONField(default=list, blank=True)
     summary = models.TextField(blank=True)
     recording_url = models.URLField(blank=True)  # legacy Retell hot-link
     recording_file = models.FileField(upload_to="recordings/%Y/%m/", blank=True)

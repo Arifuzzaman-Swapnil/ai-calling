@@ -342,10 +342,29 @@ def _resolve_call_script(session, lead) -> dict:
     return {}
 
 
+def _append_turn(session, role, text):
+    """Append a transcript turn + its seconds-since-call-start timestamp (for click-to-seek in the
+    recording UI). Fully defensive — a timing hiccup must never break the live call."""
+    session.transcript.append((role, text))
+    try:
+        import time as _t
+
+        base = getattr(session, "started_at", 0) or 0
+        session.transcript_ts.append(round(_t.time() - base, 1) if base else 0.0)
+    except Exception:
+        pass
+
+
 def init_session(session):
     """Seed the OpenAI message list with the system prompt for this call's lead."""
     import hashlib
+    import time as _t
 
+    if not getattr(session, "started_at", 0):
+        try:
+            session.started_at = _t.time()
+        except Exception:
+            pass
     tenant = tenancy.resolve_tenant(getattr(session, "tenant_id", None))
     lead = tools.get_lead(session)
     script = _resolve_call_script(session, lead)
@@ -403,7 +422,7 @@ def respond(session, user_text: str) -> str:
         init_session(session)
 
     session.messages.append({"role": "user", "content": user_text})
-    session.transcript.append(("user", user_text))
+    _append_turn(session, "user", user_text)
 
     # DNC safety net — honor a do-not-call at the CODE level the moment they say it, so compliance
     # never depends on the small model choosing to call the mark_dnc tool.
@@ -463,11 +482,11 @@ def respond(session, user_text: str) -> str:
             # briefly rather than send an empty token to TTS (which dead-airs the call).
             text = "Sorry, I didn't catch that — could you say that again?"
         session.messages.append({"role": "assistant", "content": text})
-        session.transcript.append(("assistant", text))
+        _append_turn(session, "assistant", text)
         return text
 
     fallback = "Let me have someone from Jahid's team follow up with you. Thanks for your time!"
-    session.transcript.append(("assistant", fallback))
+    _append_turn(session, "assistant", fallback)
     return fallback
 
 

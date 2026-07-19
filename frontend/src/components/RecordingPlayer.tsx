@@ -22,7 +22,9 @@ export interface RecordableCall {
 
 const SPEEDS = [1, 1.5, 2];
 
-export function RecordingPlayer({ callId, duration }: { callId: number; duration?: number | null }) {
+type SeekRef = React.MutableRefObject<((t: number) => void) | null>;
+
+export function RecordingPlayer({ callId, duration, seekRef }: { callId: number; duration?: number | null; seekRef?: SeekRef }) {
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
@@ -33,6 +35,7 @@ export function RecordingPlayer({ callId, duration }: { callId: number; duration
   const containerRef = useRef<HTMLDivElement>(null);
   const wsRef = useRef<WaveSurfer | null>(null);
   const blobUrlRef = useRef<string | null>(null);
+  const pendingSeekRef = useRef<number | null>(null);
   const toast = useToast();
 
   useEffect(() => {
@@ -41,6 +44,18 @@ export function RecordingPlayer({ callId, duration }: { callId: number; duration
       if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
     };
   }, []);
+
+  // Expose a seek() so a transcript line can jump the audio (loads the recording first if needed).
+  useEffect(() => {
+    if (!seekRef) return;
+    seekRef.current = (t: number) => {
+      const ws = wsRef.current;
+      if (ws) { ws.setTime(t); ws.play(); }
+      else { pendingSeekRef.current = t; void load(); }
+    };
+    return () => { if (seekRef) seekRef.current = null; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seekRef]);
 
   async function load() {
     if (loaded || loading || !containerRef.current) return;
@@ -64,6 +79,10 @@ export function RecordingPlayer({ callId, duration }: { callId: number; duration
       ws.on("ready", () => {
         setDur(ws.getDuration());
         setLoaded(true);
+        if (pendingSeekRef.current != null) {
+          ws.setTime(pendingSeekRef.current);
+          pendingSeekRef.current = null;
+        }
         ws.play();
       });
       ws.on("play", () => setPlaying(true));
@@ -159,8 +178,8 @@ export function RecordingPlayer({ callId, duration }: { callId: number; duration
 }
 
 /** The recording area — ALWAYS renders an explicit state so no call ever looks blank. */
-export function RecordingBlock({ call }: { call: RecordableCall }) {
-  if (call.has_recording) return <RecordingPlayer callId={call.id} duration={call.duration_seconds} />;
+export function RecordingBlock({ call, seekRef }: { call: RecordableCall; seekRef?: SeekRef }) {
+  if (call.has_recording) return <RecordingPlayer callId={call.id} duration={call.duration_seconds} seekRef={seekRef} />;
   if (call.recording_status === "pending")
     return (
       <div className="flex items-center gap-2 rounded-lg border border-line bg-raised/30 px-3 py-2 text-xs text-muted">
