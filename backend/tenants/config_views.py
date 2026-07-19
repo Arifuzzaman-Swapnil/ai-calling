@@ -27,6 +27,9 @@ class AgentConfigSerializer(serializers.ModelSerializer):
         fields = [
             "agent_name", "business_name", "agent_prompt", "welcome_greeting",
             "tts_voice", "telnyx_tts_voice",
+            # restored (Wave 3): recording disclosure, onboarding facts, QA-scoring gate, branding
+            "recording_disclosure", "business_facts", "enable_ai_scoring",
+            "logo_url", "primary_color", "email_footer", "custom_domain",
         ]
 
     def validate_tts_voice(self, v):

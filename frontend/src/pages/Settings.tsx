@@ -513,6 +513,37 @@ function AgentCard() {
           onChange={(e) => upd({ agent_prompt: e.target.value })}
         />
       </Labeled>
+
+      <h3 className="section-title pt-1">Business & compliance</h3>
+      <Labeled label="Business facts" hint="Authoritative facts (services, hours, policies) the agent must know and never contradict.">
+        <textarea
+          className="textarea min-h-[100px] text-sm"
+          value={form.business_facts}
+          onChange={(e) => upd({ business_facts: e.target.value })}
+        />
+      </Labeled>
+      <Labeled label="Recording disclosure (optional)" hint="Spoken before the greeting when set, e.g. 'This call may be recorded.'">
+        <input className="input" value={form.recording_disclosure} onChange={(e) => upd({ recording_disclosure: e.target.value })} />
+      </Labeled>
+      <label className="flex items-center gap-2 py-1 text-sm text-muted">
+        <input type="checkbox" className="accent-accent" checked={form.enable_ai_scoring}
+          onChange={(e) => upd({ enable_ai_scoring: e.target.checked })} />
+        Run post-call AI quality scoring + deep lead extraction
+      </label>
+
+      <h3 className="section-title pt-1">Branding</h3>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Labeled label="Logo URL">
+          <input className="input" placeholder="https://…/logo.png" value={form.logo_url} onChange={(e) => upd({ logo_url: e.target.value })} />
+        </Labeled>
+        <Labeled label="Primary color">
+          <input className="input" type="text" placeholder="#2563eb" value={form.primary_color} onChange={(e) => upd({ primary_color: e.target.value })} />
+        </Labeled>
+      </div>
+      <Labeled label="Email footer (optional)">
+        <textarea className="textarea min-h-[70px] text-sm" value={form.email_footer} onChange={(e) => upd({ email_footer: e.target.value })} />
+      </Labeled>
+
       <SaveRow
         pending={mut.isPending}
         onSave={() => mut.mutate(form)}

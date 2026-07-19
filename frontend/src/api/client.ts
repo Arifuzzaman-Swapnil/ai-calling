@@ -125,6 +125,13 @@ export interface AgentSettings {
   welcome_greeting: string;
   tts_voice: string;
   telnyx_tts_voice: string;
+  recording_disclosure: string;
+  business_facts: string;
+  enable_ai_scoring: boolean;
+  logo_url: string;
+  primary_color: string;
+  email_footer: string;
+  custom_domain: string;
 }
 export interface VoiceOption {
   id: string;

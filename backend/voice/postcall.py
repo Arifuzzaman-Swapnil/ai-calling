@@ -113,8 +113,12 @@ def save_call(session):
             from django.db import transaction as db_transaction
 
             from crm.tasks import analyze_call_task
+            from voice import tenancy
 
-            db_transaction.on_commit(lambda: analyze_call_task.delay(call_log.id))
+            # Gate on the tenant's enable_ai_scoring toggle (default on).
+            cfg = tenancy.config_for(getattr(call_log, "tenant", None))
+            if cfg is None or getattr(cfg, "enable_ai_scoring", True):
+                db_transaction.on_commit(lambda: analyze_call_task.delay(call_log.id))
         except Exception:
             logger.exception("analysis dispatch failed for call %s", call_log.id)
     logger.info("Voice call saved for lead %s (disposition=%s)", lead.id, disposition)

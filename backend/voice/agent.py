@@ -280,8 +280,13 @@ def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None,
     subs = _substitutions(lead, tenant)
     base = _render(_base_prompt(tenant), subs)
 
-    ctx = ["", _direction_context(direction), "", _date_context(lead, tenant), "",
-           "## Known caller context (use naturally; phone is the identifier)"]
+    _cfg = tenancy.config_for(tenant)
+    _facts = (getattr(_cfg, "business_facts", "") or "").strip() if _cfg else ""
+
+    ctx = ["", _direction_context(direction), "", _date_context(lead, tenant), ""]
+    if _facts:
+        ctx += ["## Business facts (authoritative — use these; never contradict them)", _facts, ""]
+    ctx += ["## Known caller context (use naturally; phone is the identifier)"]
     if lead:
         ctx.append(f"- name: {lead.full_name or '(unknown — ask for it)'}")
         ctx.append(f"- phone: {lead.phone or '(unknown)'}")
