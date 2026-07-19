@@ -1,6 +1,7 @@
 import { useQuery, keepPreviousData } from "@tanstack/react-query";
 import { Activity, AlertTriangle, PhoneCall, ScrollText } from "lucide-react";
 import { Fragment, useState } from "react";
+import { Link } from "react-router-dom";
 
 import {
   api,
@@ -12,6 +13,7 @@ import {
 import { useAuth } from "../auth/AuthContext";
 import EmptyState from "../components/EmptyState";
 import ErrorState from "../components/ErrorState";
+import { RecordingBlock } from "../components/RecordingPlayer";
 import { TableSkeleton } from "../components/Skeleton";
 
 type Tab = "system" | "activity" | "calls";
@@ -319,6 +321,7 @@ function CallsTable({ params, offset, setOffset }: { params: LogQuery; offset: n
     queryFn: () => api.getCallLogs(params),
     placeholderData: keepPreviousData,
   });
+  const [open, setOpen] = useState<number | null>(null);
   if (isLoading) return <TableSkeleton rows={8} />;
   if (isError) return <ErrorState title="Couldn’t load call log" onRetry={refetch} />;
   if (!data || data.count === 0)
@@ -326,6 +329,7 @@ function CallsTable({ params, offset, setOffset }: { params: LogQuery; offset: n
 
   return (
     <div className="space-y-1">
+      <p className="px-1 text-xs text-faint">Every call across your leads — click a row to play its recording.</p>
       <div className="table-wrap">
         <table className="table">
           <thead>
@@ -335,25 +339,51 @@ function CallsTable({ params, offset, setOffset }: { params: LogQuery; offset: n
               <th className="w-28">Status</th>
               <th className="w-28">Disposition</th>
               <th className="w-20">Dur.</th>
-              <th className="w-44">Time</th>
+              <th className="w-40">Time</th>
+              <th className="w-28">Recording</th>
             </tr>
           </thead>
           <tbody>
             {data.results.map((r: CallLogRow) => (
-              <tr key={r.id}>
-                <td>
-                  <span className="text-ink">{r.lead?.name || "—"}</span>
-                  {r.lead?.phone && <span className="ml-2 text-xs text-faint">{r.lead.phone}</span>}
-                  {r.summary && <div className="truncate text-xs text-muted">{r.summary}</div>}
-                </td>
-                <td className="text-xs text-muted">{r.call_type || "—"}</td>
-                <td>
-                  <Badge text={r.status || "—"} cls={STATUS_CLASS[r.status]} />
-                </td>
-                <td className="text-xs text-muted">{r.disposition || "—"}</td>
-                <td className="text-xs tabular-nums text-muted">{r.duration_seconds ? `${r.duration_seconds}s` : "—"}</td>
-                <td className="whitespace-nowrap text-xs text-faint tabular-nums">{fmt(r.created_at)}</td>
-              </tr>
+              <Fragment key={r.id}>
+                <tr className="cursor-pointer" onClick={() => setOpen(open === r.id ? null : r.id)}>
+                  <td>
+                    <span className="text-ink">{r.lead?.name || "—"}</span>
+                    {r.lead?.phone && <span className="ml-2 text-xs text-faint">{r.lead.phone}</span>}
+                    {r.summary && <div className="truncate text-xs text-muted">{r.summary}</div>}
+                  </td>
+                  <td className="text-xs text-muted">{r.call_type || "—"}</td>
+                  <td>
+                    <Badge text={r.status || "—"} cls={STATUS_CLASS[r.status]} />
+                  </td>
+                  <td className="text-xs text-muted">{r.disposition || "—"}</td>
+                  <td className="text-xs tabular-nums text-muted">{r.duration_seconds ? `${r.duration_seconds}s` : "—"}</td>
+                  <td className="whitespace-nowrap text-xs text-faint tabular-nums">{fmt(r.created_at)}</td>
+                  <td>
+                    {r.has_recording ? (
+                      <span className="badge bg-accent/15 text-accent">▶ audio</span>
+                    ) : r.recording_status === "pending" ? (
+                      <span className="text-xs text-muted">processing…</span>
+                    ) : (
+                      <span className="text-xs text-faint">none</span>
+                    )}
+                  </td>
+                </tr>
+                {open === r.id && (
+                  <tr>
+                    <td colSpan={7} className="bg-raised/30">
+                      <div className="flex flex-col gap-2 p-1">
+                        <RecordingBlock call={r} />
+                        {r.lead && (
+                          <Link to={`/leads/${r.lead.id}`} className="text-xs text-accent hover:text-accent-hover">
+                            Open lead →
+                          </Link>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
             ))}
           </tbody>
         </table>

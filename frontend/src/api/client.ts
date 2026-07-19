@@ -308,6 +308,10 @@ export interface CallLogRow {
   disposition: string;
   duration_seconds: number | null;
   summary: string;
+  direction: string;
+  has_recording: boolean;
+  recording_status: string;
+  recording_url: string;
   lead: { id: number; name: string; phone: string } | null;
   created_at: string;
   tenant: LogTenant | null;

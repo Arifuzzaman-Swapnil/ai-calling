@@ -25,13 +25,14 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
 import EmptyState from "../components/EmptyState";
 import ErrorState from "../components/ErrorState";
 import Modal from "../components/Modal";
+import { fmtDur, RecordingBlock } from "../components/RecordingPlayer";
 import ScoreBadge from "../components/ScoreBadge";
 import { SkeletonText } from "../components/Skeleton";
 import Spinner from "../components/Spinner";
@@ -870,13 +871,6 @@ function MessageItem({ message }: { message: Message }) {
 
 // ── Call history ────────────────────────────────────────────────────────────
 
-function fmtDur(seconds: number | null | undefined): string {
-  if (seconds == null) return "";
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  return `${m}:${s.toString().padStart(2, "0")}`;
-}
-
 const OUTCOME_TONE: Record<string, string> = {
   completed: "bg-success/15 text-success",
   ended: "bg-success/15 text-success",
@@ -892,35 +886,6 @@ const OUTCOME_TONE: Record<string, string> = {
 function OutcomeBadge({ status, disposition }: { status: string; disposition?: string }) {
   const label = disposition || (status || "").replace(/_/g, " ") || "call";
   return <span className={`badge capitalize ${OUTCOME_TONE[status] ?? "bg-raised text-muted"}`}>{label}</span>;
-}
-
-/** The recording area — ALWAYS renders an explicit state so no call ever looks blank. */
-function RecordingBlock({ call }: { call: CallLog }) {
-  if (call.has_recording) return <RecordingPlayer callId={call.id} duration={call.duration_seconds} />;
-  if (call.recording_status === "pending")
-    return (
-      <div className="flex items-center gap-2 rounded-lg border border-line bg-raised/30 px-3 py-2 text-xs text-muted">
-        <Loader2 className="h-3.5 w-3.5 animate-spin" /> Recording is processing — it will appear here shortly.
-      </div>
-    );
-  if (call.recording_status === "failed")
-    return (
-      <div className="flex items-center gap-2 rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger">
-        <AlertTriangle className="h-3.5 w-3.5" /> Recording failed for this call.
-      </div>
-    );
-  if (call.recording_url)
-    return (
-      <a href={call.recording_url} target="_blank" rel="noreferrer"
-        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-raised/40 px-3 py-2 text-xs text-accent hover:text-accent-hover">
-        <Play className="h-3.5 w-3.5" /> Open recording
-      </a>
-    );
-  return (
-    <div className="flex items-center gap-2 rounded-lg border border-dashed border-line px-3 py-2 text-xs text-faint">
-      <MicOff className="h-3.5 w-3.5" /> No recording for this call.
-    </div>
-  );
 }
 
 // Mask anything that looks like a phone number in a displayed transcript (keep the last 2 digits).
@@ -1029,112 +994,6 @@ function CallItem({ call }: { call: CallLog }) {
 
 // Recording audio is served through an authenticated API route (JWT Bearer), so a bare
 // <audio src> can't fetch it directly — pull it as a blob once, then play from an object URL.
-const SPEEDS = [1, 1.5, 2];
-function RecordingPlayer({ callId, duration }: { callId: number; duration?: number | null }) {
-  const [src, setSrc] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [downloading, setDownloading] = useState(false);
-  const [rate, setRate] = useState(1);
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const toast = useToast();
-
-  function setSpeed(r: number) {
-    setRate(r);
-    if (audioRef.current) audioRef.current.playbackRate = r;
-  }
-
-  // Keyboard review shortcuts (when the player is focused): space = play/pause, ←/→ = seek ±5s.
-  function onKey(e: React.KeyboardEvent) {
-    const a = audioRef.current;
-    if (!a) return;
-    if (e.key === " ") { e.preventDefault(); a.paused ? a.play() : a.pause(); }
-    else if (e.key === "ArrowLeft") { e.preventDefault(); a.currentTime = Math.max(0, a.currentTime - 5); }
-    else if (e.key === "ArrowRight") { e.preventDefault(); a.currentTime = Math.min(a.duration || 1e9, a.currentTime + 5); }
-  }
-
-  useEffect(() => {
-    // Revoke the object URL on unmount/callId change to avoid leaking memory across a long
-    // call-history list.
-    return () => { if (src) URL.revokeObjectURL(src); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [src]);
-
-  async function load() {
-    if (src) return;
-    setLoading(true);
-    try {
-      const blob = await api.getCallRecording(callId);
-      setSrc(URL.createObjectURL(blob));
-    } catch {
-      toast.error("Couldn’t load the recording");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function download() {
-    setDownloading(true);
-    try {
-      const blob = await api.getCallRecording(callId);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `call-${callId}.mp3`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch {
-      toast.error("Couldn’t download the recording");
-    } finally {
-      setDownloading(false);
-    }
-  }
-
-  return (
-    <div
-      tabIndex={src ? 0 : -1}
-      onKeyDown={onKey}
-      className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-raised/40 p-2 outline-none focus-within:ring-1 focus-within:ring-accent/40"
-    >
-      {src ? (
-        <audio ref={audioRef} className="h-9 min-w-0 flex-1" controls autoPlay src={src} />
-      ) : (
-        <button
-          onClick={load}
-          disabled={loading}
-          className="btn-primary btn-sm inline-flex items-center gap-1.5"
-        >
-          {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-          {loading ? "Loading…" : "Play recording"}
-        </button>
-      )}
-      {src && (
-        <div className="flex items-center gap-0.5 rounded-md border border-line bg-surface p-0.5" title="Playback speed">
-          {SPEEDS.map((r) => (
-            <button
-              key={r}
-              onClick={() => setSpeed(r)}
-              className={`rounded px-1.5 py-0.5 text-[11px] tabular-nums transition ${
-                rate === r ? "bg-accent text-white" : "text-muted hover:text-ink"}`}
-            >
-              {r}×
-            </button>
-          ))}
-        </div>
-      )}
-      {duration != null && <span className="px-1 text-xs tabular-nums text-faint">{fmtDur(duration)}</span>}
-      <button
-        onClick={download}
-        disabled={downloading}
-        title="Download recording"
-        className="btn-ghost btn-sm inline-flex items-center gap-1.5"
-      >
-        {downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-        <span className="hidden sm:inline">Download</span>
-      </button>
-    </div>
-  );
-}
-
 // ── Shared local UI ─────────────────────────────────────────────────────────
 
 function Panel({
