@@ -22,7 +22,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect  # noqa: E4
 from fastapi.responses import Response  # noqa: E402
 
 from tenants.voices import TELNYX_VALID_IDS, VALID_IDS  # noqa: E402
-from voice import agent, state, tenancy  # noqa: E402
+from voice import agent, state, tenancy, tools  # noqa: E402
 
 logger = logging.getLogger("voice.relay")
 app = FastAPI()
@@ -316,14 +316,59 @@ async def sample_twiml(request: Request):
     return Response(content=sample_twiml_xml(voice, text), media_type="text/xml")
 
 
+# ── Silence / turn-taking watchdog ───────────────────────────────────────────────────────────
+# ConversationRelay emits no "caller went quiet" event, so we race each caller frame against a
+# timeout (their thinking time + the playtime of the line WE last spoke, so we never rush the
+# caller while our own audio is still playing). After one nudge and continued silence, wrap up.
+_SILENCE_NUDGE_S = float(settings.VOICE.get("SILENCE_NUDGE_SECONDS", 9.0))
+_SILENCE_END_S = float(settings.VOICE.get("SILENCE_END_SECONDS", 13.0))
+_SILENCE_NUDGE_LINE = "Are you still there? Take your time — I'm happy to wait."
+_SILENCE_END_LINE = "I'll let you go for now, and have the team follow up. Take care!"
+
+
+def _speech_seconds(text: str) -> float:
+    """Rough spoken duration of a TTS line (~2.5 words/sec) so the silence timer waits for our
+    own line to finish playing before it starts counting the caller's silence."""
+    words = len((text or "").split())
+    return max(2.0, min(10.0, words / 2.5 + 0.6))
+
+
 @app.websocket("/voice/relay")
 async def relay(ws: WebSocket):
     await ws.accept()
     session = None
     partial = ""  # most complete interim transcript while last=false (per-connection buffer)
+    silence_strikes = 0   # 0 = attentive, 1 = nudged once, then wrap up
+    speak_secs = 0.0      # est. playtime of the last line WE sent (not counted as caller silence)
     try:
         while True:
-            msg = await ws.receive_json()
+            # Turn-taking: no caller frame within (our last line's playtime + a silence window)
+            # means they went quiet. First timeout nudges; a second ends the call gracefully.
+            window = _SILENCE_NUDGE_S if silence_strikes == 0 else _SILENCE_END_S
+            try:
+                msg = await asyncio.wait_for(ws.receive_json(), timeout=speak_secs + window)
+            except asyncio.TimeoutError:
+                if session is None:
+                    break  # never set up and nobody's speaking — let the socket close
+                if silence_strikes == 0:
+                    await ws.send_json({"type": "text", "token": _SILENCE_NUDGE_LINE,
+                                        "last": True, "interruptible": True})
+                    silence_strikes = 1
+                    speak_secs = _speech_seconds(_SILENCE_NUDGE_LINE)
+                    continue
+                await ws.send_json({"type": "text", "token": _SILENCE_END_LINE,
+                                    "last": True, "interruptible": False})
+                try:
+                    await asyncio.to_thread(
+                        tools.run_tool, session, "send_notification",
+                        {"summary": "Caller went silent — ended the call; team to follow up."})
+                except Exception:
+                    logger.exception("silence-end notification failed")
+                await asyncio.sleep(_speech_seconds(_SILENCE_END_LINE))
+                break
+            # A frame arrived → the caller is engaged: reset the silence budget.
+            speak_secs = 0.0
+            silence_strikes = 0
             mtype = msg.get("type")
 
             if mtype == "setup":
@@ -343,6 +388,8 @@ async def relay(ws: WebSocket):
                 from voice import recording
 
                 await asyncio.to_thread(recording.start_recording, session)
+                # The caller is now hearing the TeXML welcome greeting — don't count it as silence.
+                speak_secs = 7.0
 
             elif mtype == "prompt":
                 if session is None:
@@ -370,6 +417,8 @@ async def relay(ws: WebSocket):
                 await ws.send_json(
                     {"type": "text", "token": reply, "last": True, "interruptible": True}
                 )
+                # Don't count the caller as silent while our reply is still playing.
+                speak_secs = _speech_seconds(reply)
                 # A tool armed end_call/transfer_call/mark_dnc during this turn: gracefully
                 # end the session AFTER the goodbye above was sent — the carrier then hits
                 # <Connect action> (/voice/action) with this handoff data and gets <Hangup/>
