@@ -7,3 +7,6 @@ dist/
 # emitted by `tsc -b` from the node-config project (source is vite.config.ts)
 vite.config.js
 vite.config.d.ts
+
+# Vite writes transient timestamped copies of the config during build
+vite.config.*.timestamp-*.mjs

@@ -1,33 +1,31 @@
 """
-QUARANTINED (Phase 1C): migrates legacy TenantConfig.agent_prompt text into versioned
-AgentPrompt rows — but the AgentPrompt model is not part of the merged tree yet (it lives
-on the fork branch and is scheduled for the Agent Governance phase).
+Migrates legacy TenantConfig.agent_prompt text into versioned AgentPrompt rows.
 
-Until that model is ported, this command must degrade to a controlled CommandError, not
-crash with a raw ImportError: management commands are imported by manage.py's command
-machinery (e.g. `manage.py help migrate_prompts`), so a module-level model import would
-turn a parked feature into a broken toolchain. Mirrors the lazy-import pattern already
-applied in crm/management/commands/eval_agent.py (_resolve_prompt).
+The AgentPrompt model landed in the merged tree in Wave 3 (crm migration 0017), so this
+command is functional. The lazy import below is kept as defense-in-depth: management
+commands are loaded by manage.py's command machinery (e.g. `manage.py help migrate_prompts`),
+so if this command is ever run against an older tree without AgentPrompt it degrades to a
+controlled CommandError instead of a raw ImportError traceback. Mirrors the lazy-import
+pattern in crm/management/commands/eval_agent.py (_resolve_prompt).
 """
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
 
 class Command(BaseCommand):
-    help = ("Migrates existing TenantConfig.agent_prompt into AgentPrompt objects. "
-            "Quarantined: requires the AgentPrompt model (Agent Governance phase).")
+    help = "Migrates existing TenantConfig.agent_prompt text into versioned AgentPrompt rows."
 
     def handle(self, *args, **options):
-        # Lazy import — see the module docstring. AgentPrompt was intentionally left out
-        # of the merged tree (fork-only, Agent Governance phase); do NOT stub or fake it.
+        # Lazy import (defensive) — AgentPrompt is in-tree since Wave 3; this guard only
+        # matters if the command is run against an older tree that predates migration 0017.
         try:
             from crm.models import AgentPrompt
         except ImportError:
             raise CommandError(
-                "versioned AgentPrompt models are not yet integrated - see "
-                "docs/repository/PARKED_MODULE_INVENTORY and the planned Agent "
-                "Governance phase. Once AgentPrompt is ported, this command will "
-                "migrate legacy TenantConfig.agent_prompt text into versioned rows."
+                "versioned AgentPrompt models are not available on this tree - see "
+                "docs/repository/PARKED_MODULE_INVENTORY. On the current tree AgentPrompt "
+                "landed in Wave 3 (crm/0017); this command migrates legacy "
+                "TenantConfig.agent_prompt text into versioned rows."
             )
 
         from tenants.models import TenantConfig

@@ -392,9 +392,19 @@ LOGGING = {
 # ─── Sentry (optional, enabled when SENTRY_DSN is set) ───
 _SENTRY_DSN = env("SENTRY_DSN", default="")
 if _SENTRY_DSN:
-    import sentry_sdk
-    from sentry_sdk.integrations.django import DjangoIntegration
-    from sentry_sdk.integrations.logging import LoggingIntegration
+    try:
+        import sentry_sdk
+        from sentry_sdk.integrations.django import DjangoIntegration
+        from sentry_sdk.integrations.logging import LoggingIntegration
+    except ImportError as exc:
+        # sentry-sdk is an optional dependency (commented pin in requirements.txt). Setting
+        # SENTRY_DSN without it installed must fail with a clear, actionable message rather
+        # than a raw ImportError deep in settings import.
+        from django.core.exceptions import ImproperlyConfigured
+        raise ImproperlyConfigured(
+            "SENTRY_DSN is set but sentry-sdk is not installed — run `pip install sentry-sdk` "
+            "(or uncomment the pin in requirements.txt), or unset SENTRY_DSN."
+        ) from exc
     import logging as _logging
 
     sentry_sdk.init(
