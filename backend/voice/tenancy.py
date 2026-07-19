@@ -71,10 +71,14 @@ def tts_voice(tenant) -> str:
     return settings.VOICE.get("TTS_VOICE", "")
 
 
-def greeting(tenant, lead) -> str:
+def greeting(tenant, lead, direction: str = "outbound") -> str:
     """The first spoken line. Per-tenant welcome, else a personalized default. When the
     tenant has a recording disclosure configured (Part P2.8) it is spoken FIRST, before
-    any greeting — disclosure that comes after pleasantries isn't disclosure."""
+    any greeting — disclosure that comes after pleasantries isn't disclosure.
+
+    `direction` shapes the DEFAULT greeting only: an inbound caller dialed us, so the
+    outbound "calling on behalf of…" opener is wrong for them. A tenant's custom
+    welcome_greeting is used verbatim for both directions (their wording, their choice)."""
     cfg = config_for(tenant)
     name = f" {lead.first_name}" if lead and getattr(lead, "first_name", "") else ""
     disclosure = ""
@@ -88,6 +92,11 @@ def greeting(tenant, lead) -> str:
         return disclosure + cfg.welcome_greeting.replace("{name}", name.strip())
     agent = (cfg.agent_name if cfg and cfg.agent_name else "Hailey")
     biz = (cfg.business_name if cfg and cfg.business_name else "Jahid Khan with Coldwell Banker")
+    if direction == "inbound":
+        # Receptionist opener — the caller reached us, so thank them for calling and invite
+        # their reason, rather than announcing an outbound call.
+        return (f"{disclosure}Hi{name}, thanks for calling {biz}. This is {agent} — "
+                f"how can I help you today?")
     return (f"{disclosure}Hi{name}, this is {agent} calling on behalf of {biz}. "
             f"Is now a good time for a quick chat?")
 

@@ -102,7 +102,7 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
     # greeting interpolates a lead's first_name (Sheets/inbound imports) and the tenant's
     # free-text welcome_greeting, so an unescaped `&` in a name like "Tom & Jerry" was
     # enough to emit malformed XML and kill that lead's call.
-    greeting = tenancy.greeting(tenant, lead)
+    greeting = tenancy.greeting(tenant, lead, direction)
     params = f'<Parameter name="provider" value={quoteattr(provider)}/>'
     params += f'<Parameter name="direction" value="{direction}"/>'
     if lead_id:
