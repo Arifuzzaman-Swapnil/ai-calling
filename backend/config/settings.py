@@ -178,6 +178,9 @@ DEFAULT_FROM_EMAIL = env(
 # Public dashboard base URL — used to build links in emails (team invites, etc.).
 FRONTEND_URL = env("FRONTEND_URL", default="http://localhost:5173")
 
+# Post-call QA: fire a call.quality_alert below this LLM score (or on a hallucination flag).
+QUALITY_ALERT_MIN_SCORE = env.int("QUALITY_ALERT_MIN_SCORE", default=60)
+
 # Stripe billing (optional — endpoints refuse cleanly when the secret key is blank).
 STRIPE_SECRET_KEY = env("STRIPE_SECRET_KEY", default="")
 STRIPE_WEBHOOK_SECRET = env("STRIPE_WEBHOOK_SECRET", default="")

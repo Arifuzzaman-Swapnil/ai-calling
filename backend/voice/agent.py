@@ -30,9 +30,9 @@ def _default_prompt() -> str:
         return "You are Hailey, a friendly real estate scheduling assistant for Jahid Khan."
 
 
-def _active_prompt_content(tenant):
-    """Weighted A/B selection across a tenant's active AgentPrompt versions (prompt governance);
-    returns None if the tenant has no active versions (falls back to TenantConfig / bundled)."""
+def select_active_prompt(tenant):
+    """Weighted A/B selection across a tenant's active AgentPrompt versions — returns the chosen
+    AgentPrompt object (so the call can be attributed to it), or None if the tenant has none."""
     if tenant is None:
         return None
     try:
@@ -44,18 +44,21 @@ def _active_prompt_content(tenant):
         import random
 
         weights = [max(1, p.weight) for p in actives]
-        return random.choices(actives, weights=weights, k=1)[0].content
+        return random.choices(actives, weights=weights, k=1)[0]
     except Exception:
         logger.exception("active-prompt selection failed for tenant %s", getattr(tenant, "id", "?"))
         return None
 
 
-def _base_prompt(tenant=None) -> str:
-    """Live agent prompt, most-specific first: the tenant's A/B-selected active AgentPrompt →
-    TenantConfig.agent_prompt → the bundled default."""
-    content = _active_prompt_content(tenant)
-    if content:
-        return content
+def _base_prompt(tenant=None, override_content=None) -> str:
+    """Live agent prompt, most-specific first: an already-selected AgentPrompt (override_content,
+    so a call's prompt is chosen once and attributable) → the tenant's A/B-selected active
+    AgentPrompt → TenantConfig.agent_prompt → the bundled default."""
+    if override_content:
+        return override_content
+    ap = select_active_prompt(tenant)
+    if ap:
+        return ap.content
     cfg = tenancy.config_for(tenant)
     if cfg and cfg.agent_prompt:
         return cfg.agent_prompt
@@ -275,10 +278,10 @@ def _direction_context(direction: str) -> str:
 
 
 def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None,
-                  direction: str = "outbound") -> str:
+                  direction: str = "outbound", override_content: str | None = None) -> str:
     """Rendered prompt: placeholders substituted + concrete date context + caller context."""
     subs = _substitutions(lead, tenant)
-    base = _render(_base_prompt(tenant), subs)
+    base = _render(_base_prompt(tenant, override_content), subs)
 
     _cfg = tenancy.config_for(tenant)
     _facts = (getattr(_cfg, "business_facts", "") or "").strip() if _cfg else ""
@@ -348,8 +351,16 @@ def init_session(session):
     script = _resolve_call_script(session, lead)
     if hasattr(session, "script"):
         session.script = script
+    # A/B attribution: pick the tenant's active prompt ONCE so this call is attributable to that
+    # exact version (postcall stamps it onto the CallLog). None → TenantConfig/bundled prompt.
+    ap = select_active_prompt(tenant)
+    try:
+        session.agent_prompt_id = ap.id if ap else None
+    except Exception:
+        pass
     prompt = system_prompt(lead, tenant, script=script,
-                           direction=getattr(session, "direction", "") or "outbound")
+                           direction=getattr(session, "direction", "") or "outbound",
+                           override_content=(ap.content if ap else None))
     session.messages = [{"role": "system", "content": prompt}]
     # Decision trace (Part P2.4): tie the call to the exact prompt text that was live.
     if hasattr(session, "llm_meta"):

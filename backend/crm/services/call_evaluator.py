@@ -167,7 +167,80 @@ def analyze_call(call_log_id: int):
     except Exception:
         logger.exception("LLM analysis layer failed for call %s (deterministic result kept)",
                          call_log_id)
+
+    # Merge-recovery (Wave 4): the LLM QA judgment (ai_score + hallucination + objection handling)
+    # alongside the deterministic score; fires a quality alert on a low score / hallucination.
+    try:
+        qa = _llm_qa(call_log)
+        if qa:
+            analysis.ai_score = qa.get("ai_score")
+            analysis.hallucination_detected = bool(qa.get("hallucination_detected"))
+            analysis.objection_handling_score = qa.get("objection_handling_score")
+            analysis.improvement_suggestions = qa.get("improvement_suggestions") or ""
+            analysis.save(update_fields=["ai_score", "hallucination_detected",
+                                         "objection_handling_score", "improvement_suggestions"])
+            _maybe_quality_alert(call_log, analysis)
+    except Exception:
+        logger.exception("LLM QA scoring failed for call %s (deterministic result kept)", call_log_id)
     return analysis
+
+
+_QA_SYS = (
+    "You are an expert QA evaluator for an AI sales agent. Read the call transcript and evaluate "
+    "the AI's performance. Output strictly JSON: {\"ai_score\": int 1-100, \"hallucination_detected\": "
+    "bool (did the AI state facts not supported by the transcript/script?), \"objection_handling_score\": "
+    "int 1-100 or null, \"improvement_suggestions\": string (1-2 sentences of actionable advice)}"
+)
+
+
+def _llm_qa(call_log) -> dict:
+    """LLM QA judgment: ai_score, hallucination_detected, objection_handling_score,
+    improvement_suggestions. Returns {} when no key is configured or the transcript is too short."""
+    import json as _json
+
+    from voice import tenancy
+
+    key = tenancy.openai_key()
+    transcript = (call_log.transcript or "").strip()
+    if not key or len(transcript) < 20:
+        return {}
+    from openai import OpenAI
+
+    resp = OpenAI(api_key=key).chat.completions.create(
+        model=tenancy.openai_model(),
+        messages=[{"role": "system", "content": _QA_SYS},
+                  {"role": "user", "content": f"CALL TRANSCRIPT:\n{transcript[:8000]}"}],
+        temperature=0.2,
+        response_format={"type": "json_object"},
+        timeout=30,
+    )
+    return _json.loads(resp.choices[0].message.content or "{}")
+
+
+def _maybe_quality_alert(call_log, analysis) -> None:
+    """Fire a call.quality_alert webhook + a WARNING when the QA score is below the floor or a
+    hallucination was flagged (our fork's post-call alerting differentiator). Never raises."""
+    from django.conf import settings
+
+    floor = getattr(settings, "QUALITY_ALERT_MIN_SCORE", 60)
+    low = analysis.ai_score is not None and analysis.ai_score < floor
+    if not (low or analysis.hallucination_detected):
+        return
+    reasons = (([f"low QA score {analysis.ai_score}"] if low else [])
+               + (["possible hallucination"] if analysis.hallucination_detected else []))
+    logger.warning("call.quality_alert for call %s: %s", call_log.id, ", ".join(reasons))
+    try:
+        from tenants.webhooks import fire_webhook
+
+        fire_webhook(call_log.tenant, "call.quality_alert", {
+            "call_id": call_log.id,
+            "lead_id": call_log.lead_id,
+            "ai_score": analysis.ai_score,
+            "hallucination_detected": analysis.hallucination_detected,
+            "reasons": reasons,
+        })
+    except Exception:
+        logger.exception("quality alert webhook failed for call %s", call_log.id)
 
 
 def _llm_layer(call_log) -> dict:

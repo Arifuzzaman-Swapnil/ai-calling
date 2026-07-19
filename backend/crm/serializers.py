@@ -91,7 +91,14 @@ class CallLogSerializer(serializers.ModelSerializer):
         analysis = getattr(obj, "analysis", None)  # reverse OneToOne; None if unscored
         if analysis is None:
             return None
-        return {"score": analysis.score, "flags": analysis.flags or []}
+        return {
+            "score": analysis.score,               # deterministic 0-100 (rule pass ratio)
+            "flags": analysis.flags or [],
+            "ai_score": analysis.ai_score,          # LLM QA judgment (1-100), may be null
+            "hallucination_detected": analysis.hallucination_detected,
+            "objection_handling_score": analysis.objection_handling_score,
+            "improvement_suggestions": analysis.improvement_suggestions or "",
+        }
 
 
 class AppointmentSerializer(serializers.ModelSerializer):

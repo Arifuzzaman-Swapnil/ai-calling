@@ -301,6 +301,9 @@ class CallLog(models.Model):
     # raw server logs. `retell_call_id` ("provider:call_sid") doubles as the trace id.
     trace = models.JSONField(default=dict, blank=True)
     prompt_version = models.CharField(max_length=20, blank=True)  # sha256 prefix of the live prompt
+    # A/B attribution (Wave 4): the AgentPrompt version this call actually ran on (if any).
+    prompt = models.ForeignKey("crm.AgentPrompt", null=True, blank=True,
+                               on_delete=models.SET_NULL, related_name="calls")
     direction = models.CharField(max_length=8, blank=True)  # inbound/outbound
     collected_fields = models.JSONField(default=dict, blank=True)  # raw structured extraction
     script = models.JSONField(default=dict, blank=True)  # pre-call AI Q&A script snapshot
@@ -409,6 +412,11 @@ class CallAnalysis(models.Model):
     score = models.PositiveSmallIntegerField(default=0)  # 0-100 weighted pass ratio
     flags = models.JSONField(default=list, blank=True)   # failed rule names, for filtering
     llm = models.JSONField(default=dict, blank=True)     # optional secondary layer output
+    # Merge-recovery (Wave 4): the LLM QA layer alongside the deterministic rules/score/flags.
+    ai_score = models.PositiveSmallIntegerField(null=True, blank=True)         # 1-100, LLM judgment
+    hallucination_detected = models.BooleanField(default=False)
+    objection_handling_score = models.PositiveSmallIntegerField(null=True, blank=True)
+    improvement_suggestions = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

@@ -888,14 +888,23 @@ function OutcomeBadge({ status, disposition }: { status: string; disposition?: s
   return <span className={`badge capitalize ${OUTCOME_TONE[status] ?? "bg-raised text-muted"}`}>{label}</span>;
 }
 
-function QaBadge({ quality }: { quality: { score: number; flags: string[] } }) {
-  const s = quality.score;
+function QaBadge({ quality }: { quality: NonNullable<CallLog["quality"]> }) {
+  const s = quality.ai_score ?? quality.score; // prefer the LLM QA judgment, else deterministic
   const tone = s >= 80 ? "bg-success/15 text-success" : s >= 50 ? "bg-warning/15 text-warning" : "bg-danger/15 text-danger";
   const n = quality.flags.length;
+  const title = quality.improvement_suggestions || (n ? `Flags: ${quality.flags.join(", ")}` : "No issues flagged");
   return (
-    <span className={`badge ${tone}`} title={n ? `Flags: ${quality.flags.join(", ")}` : "No issues flagged"}>
-      QA {s}{n > 0 && <span className="ml-1 opacity-80">· {n} flag{n > 1 ? "s" : ""}</span>}
-    </span>
+    <>
+      <span className={`badge ${tone}`} title={title}>
+        QA {s}
+        {quality.ai_score != null && <span className="ml-1 opacity-70">AI</span>}
+      </span>
+      {quality.hallucination_detected && (
+        <span className="badge bg-danger/15 text-danger" title="The AI may have stated facts not supported by the call">
+          ⚠ hallucination
+        </span>
+      )}
+    </>
   );
 }
 

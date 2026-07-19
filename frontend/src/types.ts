@@ -56,7 +56,14 @@ export interface CallLog {
   script?: CallScript;
   created_at: string;
   ended_at: string | null;
-  quality?: { score: number; flags: string[] } | null;
+  quality?: {
+    score: number;
+    flags: string[];
+    ai_score: number | null;
+    hallucination_detected: boolean;
+    objection_handling_score: number | null;
+    improvement_suggestions: string;
+  } | null;
 }
 
 export interface Appointment {

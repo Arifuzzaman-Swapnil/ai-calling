@@ -64,6 +64,8 @@ def save_call(session):
         "summary": summary,
         "trace": trace,
         "prompt_version": llm_meta.get("prompt_version", ""),
+        # A/B attribution: the exact AgentPrompt version this call ran on (set in agent.init_session).
+        "prompt_id": getattr(session, "agent_prompt_id", None),
     }
     call_log = (
         CallLog.objects.filter(retell_call_id=key).first()
