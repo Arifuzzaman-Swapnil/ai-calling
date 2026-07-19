@@ -44,11 +44,49 @@ http.interceptors.request.use((config) => {
   return config;
 });
 
-// On 401, clear the session and bounce to /login (except for already-public calls).
+// On 401, try to renew the access token with the stored 14-day refresh token and replay the
+// request ONCE; only if that fails do we clear the session and bounce to /login. Previously a 401
+// logged the user out immediately, so an expired 12-hour access token blanked the whole app even
+// though a valid refresh token was sitting unused in localStorage.
+let refreshPromise: Promise<string | null> | null = null;
+
+async function refreshAccessToken(): Promise<string | null> {
+  const refresh = localStorage.getItem(REFRESH_KEY);
+  if (!refresh) return null;
+  try {
+    // Bare axios (no interceptors) so a failing refresh can never recurse into this handler.
+    const r = await axios.post(`${baseURL}/auth/refresh`, { refresh });
+    const access = (r.data as { access?: string })?.access;
+    if (access) {
+      localStorage.setItem(ACCESS_KEY, access);
+      return access;
+    }
+  } catch {
+    /* fall through to logout */
+  }
+  return null;
+}
+
 http.interceptors.response.use(
   (r) => r,
-  (error) => {
-    if (error?.response?.status === 401) {
+  async (error) => {
+    const original = error?.config;
+    const status = error?.response?.status;
+    const isAuthCall = typeof original?.url === "string" && original.url.includes("/auth/");
+
+    if (status === 401 && original && !original._retry && !isAuthCall) {
+      original._retry = true;
+      refreshPromise = refreshPromise ?? refreshAccessToken();
+      const access = await refreshPromise;
+      refreshPromise = null;
+      if (access) {
+        original.headers = original.headers ?? {};
+        original.headers.Authorization = `Bearer ${access}`;
+        return http(original); // replay the original request with the fresh token
+      }
+    }
+
+    if (status === 401 && !isAuthCall) {
       tokenStore.clear();
       const path = window.location.pathname;
       if (!["/login", "/signup", "/apply"].some((p) => path.startsWith(p))) {
