@@ -105,6 +105,7 @@ export interface LeadDetail extends LeadListItem {
   budget_max: number | null;
   timeline: string;
   financing_status: string;
+  qualification_notes: string;
   email_consent: boolean;
   callback_datetime: string | null;
   next_retry_at: string | null;

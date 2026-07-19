@@ -155,6 +155,9 @@ class Lead(models.Model):
     budget_max = models.PositiveIntegerField(null=True, blank=True)
     timeline = models.CharField(max_length=120, blank=True)
     financing_status = models.CharField(max_length=120, blank=True)
+    # Freeform qualification detail with no dedicated column — beds/baths, motivation, current
+    # situation (renting/owning), must-haves — captured by the voice agent's update_lead_details tool.
+    qualification_notes = models.TextField(blank=True)
 
     # consent — spec §17, TCPA
     voice_consent = models.BooleanField(default=False)

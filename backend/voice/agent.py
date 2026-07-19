@@ -416,6 +416,14 @@ def _scrub_name_tic(text: str, first_name: str) -> str:
     return pat.sub("", text)
 
 
+_DELIVERY_SIMPLIFY = (
+    "[DELIVERY] The caller has signalled more than once that they didn't catch something. Slow the "
+    "conversation right down from here: use very short sentences (about eight words), ONE idea per "
+    "turn, and plain, simple words. Say dates, times and numbers slowly and clearly, one piece at a "
+    "time (\"that's one, P M\", \"July twenty-first\"). Confirm each small step before moving on, and "
+    "offer to repeat anything. Never bundle several points into one reply."
+)
+
 _FILLER_BY_TOOL = {
     "lookup_info": "Sure, let me look that up for you.",
     "lookup_current_info": "Let me find the latest on that for you.",
@@ -456,6 +464,18 @@ def respond(session, user_text: str, on_tool_start=None) -> str:
         tools.maybe_honor_dnc(session, user_text)
     except Exception:
         logger.exception("DNC safety-net check failed")
+
+    # Adaptive delivery — Telnyx TTS speed can't change, so when the caller signals confusion more
+    # than once we tell the model to simplify: short, one-idea-at-a-time, spelled-out replies. That
+    # phrasing shift IS the "slow down". Injected once, then it steers every later turn.
+    try:
+        tools.note_confusion(session, user_text)
+        if (getattr(session, "confusion_count", 0) >= 2
+                and not getattr(session, "delivery_simplified", False)):
+            session.delivery_simplified = True
+            session.messages.append({"role": "system", "content": _DELIVERY_SIMPLIFY})
+    except Exception:
+        logger.exception("confusion-adaptation check failed")
 
     client = _client()
     model = tenancy.openai_model()

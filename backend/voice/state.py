@@ -78,6 +78,13 @@ class Session:
     # to a time (finalize_appointment) or the topic changes (clear_scheduling_preference).
     hesitation_count: int = 0
 
+    # Adaptive-delivery signal: bumped by note_confusion when the CALLER says they didn't
+    # understand / to repeat / to slow down. Telnyx TTS speed is fixed, so once this crosses
+    # the threshold the agent shifts to very short, simple, spelled-out replies (the real
+    # "slow down"). Persists across turns so a second signal is remembered.
+    confusion_count: int = 0
+    delivery_simplified: bool = False   # guard so the [DELIVERY] directive is injected once
+
     def to_json(self) -> str:
         return json.dumps(asdict(self))
 

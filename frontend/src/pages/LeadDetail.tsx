@@ -257,6 +257,7 @@ export default function LeadDetail() {
             <Field label="Budget" value={budgetRange(lead.budget_min, lead.budget_max)} />
             <Field label="Timeline" value={lead.timeline} />
             <Field label="Financing" value={lead.financing_status} />
+            <Field label="Notes" value={lead.qualification_notes} />
             <Field label="Next action" value={lead.next_action} />
           </Panel>
           <Panel title="Source">

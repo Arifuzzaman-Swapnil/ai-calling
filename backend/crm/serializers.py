@@ -141,7 +141,7 @@ class LeadDetailSerializer(serializers.ModelSerializer):
             "service_interest", "service_interest_display", "message",
             "lead_source", "source_page", "property_id", "listing_url",
             "target_locations", "property_type", "budget_min", "budget_max",
-            "timeline", "financing_status",
+            "timeline", "financing_status", "qualification_notes",
             "voice_consent", "sms_consent", "email_consent", "is_dnc",
             "status", "status_display", "urgency_score", "disposition",
             "next_action", "callback_datetime", "timezone", "call_attempts",

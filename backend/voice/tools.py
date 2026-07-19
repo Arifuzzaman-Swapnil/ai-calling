@@ -124,6 +124,30 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "update_lead_details",
+            "description": "Save a qualification detail the caller just volunteered onto their record. "
+                           "Call this the MOMENT you learn something — what they want to do, where, "
+                           "budget, timeline, property type, financing. One call can carry one field "
+                           "or several; call it again as more comes up. Only pass the field(s) they "
+                           "actually mentioned. Never interrogate — capture what surfaces naturally.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "service_interest": {"type": "string", "description": "What they want: buy, sell, rent, invest, mortgage, or foreclosure."},
+                    "target_locations": {"type": "string", "description": "Area(s) of interest, e.g. 'Fresh Meadows, Queens'."},
+                    "property_type": {"type": "string", "description": "Property type, e.g. 'single-family house', 'condo', '2-bed apartment'."},
+                    "budget_min": {"type": "string", "description": "Bottom of their budget as a number or phrase, e.g. '500000' or '500k'."},
+                    "budget_max": {"type": "string", "description": "Top of their budget, e.g. '750000' or '750k'."},
+                    "timeline": {"type": "string", "description": "When they want to act, e.g. 'in 3 months', 'ASAP', 'just browsing'."},
+                    "financing_status": {"type": "string", "description": "Financing / pre-approval status, e.g. 'pre-approved', 'paying cash', 'needs a lender'."},
+                    "notes": {"type": "string", "description": "Any other useful detail with no field of its own — bedrooms/bathrooms, motivation, current situation (renting/owning), must-haves."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "clear_scheduling_preference",
             "description": "Remove a previously recorded scheduling constraint when the caller changes "
                            "their mind, e.g. 'actually Monday works now'.",
@@ -350,6 +374,17 @@ class _UpdateSchedulingPreferencesArgs(_ToolArgs):
     caller_timezone: str = ""
 
 
+class _UpdateLeadDetailsArgs(_ToolArgs):
+    service_interest: str = ""   # buy / sell / rent / invest / mortgage / foreclosure / ...
+    target_locations: str = ""
+    property_type: str = ""
+    budget_min: str = ""
+    budget_max: str = ""
+    timeline: str = ""
+    financing_status: str = ""
+    notes: str = ""              # freeform extras: beds/baths, motivation, situation, must-haves
+
+
 class _ClearSchedulingPreferenceArgs(_ToolArgs):
     field: str = ""
 
@@ -415,6 +450,7 @@ class _CreateHumanFollowupArgs(_ToolArgs):
 _ARG_SCHEMAS = {
     "check_availability": _CheckAvailabilityArgs,
     "update_scheduling_preferences": _UpdateSchedulingPreferencesArgs,
+    "update_lead_details": _UpdateLeadDetailsArgs,
     "clear_scheduling_preference": _ClearSchedulingPreferenceArgs,
     "hold_appointment_slot": _HoldAppointmentSlotArgs,
     "finalize_appointment": _FinalizeAppointmentArgs,
@@ -494,6 +530,116 @@ def maybe_honor_dnc(session, text) -> bool:
     note = "Caller requested DO NOT CALL — lead suppressed and removed from outreach."
     session.summary = (f"{getattr(session, 'summary', '')} {note}").strip()[:5000]
     return True
+
+
+import re as _re_confusion  # noqa: E402
+
+_CONFUSION_RE = _re_confusion.compile(
+    r"\b("
+    r"(did\s?n[o']?t|do\s?n[o']?t|not) understand"
+    r"|say that again|come again|repeat that|repeat again|(can|could) you repeat|please repeat"
+    r"|once more|one more time|did\s?n[o']?t (catch|get) that|what did you say|what was that"
+    r"|slow down|too fast|speak slower|slower please|bit slower"
+    r"|can\s?n[o']?t hear|hard to hear|breaking up|bad connection|pardon"
+    r")\b",
+    _re_confusion.IGNORECASE,
+)
+
+
+def note_confusion(session, text) -> bool:
+    """Adaptive-delivery signal (code-level, deterministic). If the CALLER signals they didn't
+    understand / asks to repeat / asks to slow down, bump session.confusion_count. Telnyx TTS speed
+    is fixed, so agent.respond() uses this count to switch the agent to shorter, simpler, spelled-out
+    replies — the real "slow down". Returns whether a confusion cue was detected."""
+    if not text or not _CONFUSION_RE.search(str(text)):
+        return False
+    try:
+        session.confusion_count = getattr(session, "confusion_count", 0) + 1
+    except Exception:
+        pass
+    return True
+
+
+_SI_SYNONYMS = {
+    "buy": "buying", "buyer": "buying", "purchase": "buying", "buying": "buying",
+    "sell": "selling", "seller": "selling", "selling": "selling",
+    "rent": "rental", "renter": "rental", "rental": "rental", "lease": "rental",
+    "invest": "investor", "investor": "investor", "investment": "investor", "investing": "investor",
+    "mortgage": "mortgage", "refinance": "mortgage", "foreclosure": "foreclosure", "career": "career",
+}
+
+
+def _parse_money(s):
+    """Best-effort parse of a spoken budget ('500k', '$1.2M', '750,000') into an int; None if unclear."""
+    if s in (None, ""):
+        return None
+    t = str(s).strip().lower().replace("$", "").replace(",", "").replace(" ", "")
+    mult = 1
+    if t.endswith("k"):
+        mult, t = 1000, t[:-1]
+    elif t.endswith("m"):
+        mult, t = 1_000_000, t[:-1]
+    try:
+        return int(float(t) * mult)
+    except (ValueError, TypeError):
+        return None
+
+
+def _update_lead_details(session, service_interest="", target_locations="", property_type="",
+                         budget_min="", budget_max="", timeline="", financing_status="", notes="", **_):
+    """Save qualification details the caller volunteered onto the Lead (merge — only what's provided,
+    callable repeatedly as details emerge). Structured fields map to their Lead columns; anything
+    without a column (beds/baths, motivation, current situation, must-haves) is appended to
+    qualification_notes. Never raises out; a missing lead (unknown inbound caller) is folded into the
+    call summary so nothing is lost."""
+    from crm.models import ServiceInterest
+
+    lead = get_lead(session)
+    if lead is None:
+        extras = " | ".join(x.strip() for x in
+                            [service_interest, target_locations, property_type, timeline,
+                             financing_status, notes] if x and x.strip())
+        if extras:
+            session.summary = (f"{getattr(session, 'summary', '')} Details: {extras}").strip()[:5000]
+        return _success("update_lead_details", "Noted.", saved=False)
+
+    valid_si = {c[0] for c in ServiceInterest.choices}
+    si = (service_interest or "").strip().lower()
+    si_norm = _SI_SYNONYMS.get(si, si if si in valid_si else "")
+
+    fields = []
+    if si_norm:
+        lead.service_interest = si_norm
+        fields.append("service_interest")
+    if target_locations.strip():
+        lead.target_locations = target_locations.strip()[:255]
+        fields.append("target_locations")
+    if property_type.strip():
+        lead.property_type = property_type.strip()[:120]
+        fields.append("property_type")
+    bmin = _parse_money(budget_min)
+    if bmin is not None:
+        lead.budget_min = bmin
+        fields.append("budget_min")
+    bmax = _parse_money(budget_max)
+    if bmax is not None:
+        lead.budget_max = bmax
+        fields.append("budget_max")
+    if timeline.strip():
+        lead.timeline = timeline.strip()[:120]
+        fields.append("timeline")
+    if financing_status.strip():
+        lead.financing_status = financing_status.strip()[:120]
+        fields.append("financing_status")
+    if notes.strip():
+        existing = (lead.qualification_notes or "").strip()
+        lead.qualification_notes = (f"{existing}\n{notes.strip()}".strip() if existing
+                                    else notes.strip())[:2000]
+        fields.append("qualification_notes")
+    if fields:
+        fields.append("updated_at")
+        lead.save(update_fields=fields)
+    return _success("update_lead_details", "Got it, noted.", saved=bool(fields))
 
 
 def _coerce_spoken_date(date: str, tenant) -> str:
@@ -1088,6 +1234,7 @@ def _create_human_followup(session, summary="", urgency="normal", **_):
 _HANDLERS = {
     "check_availability": _check_availability,
     "update_scheduling_preferences": _update_scheduling_preferences,
+    "update_lead_details": _update_lead_details,
     "clear_scheduling_preference": _clear_scheduling_preference,
     "hold_appointment_slot": _hold_appointment_slot,
     "finalize_appointment": _finalize_appointment,
