@@ -437,7 +437,22 @@ async def relay(ws: WebSocket):
                 partial = ""
                 if not user_text:
                     continue
-                reply = await asyncio.to_thread(agent.respond, session, user_text)
+
+                # Filler hook: if this turn triggers a tool round-trip (e.g. lookup_info at ~3s),
+                # speak an instant line so it isn't dead air. agent.respond runs in a worker
+                # thread, so the callback schedules the async send back onto this event loop. The
+                # filler is preemptible — the real reply below stops it the moment it's ready.
+                loop = asyncio.get_running_loop()
+
+                def _on_tool_start(names):
+                    line = agent.filler_for_tools(names)
+                    asyncio.run_coroutine_threadsafe(
+                        ws.send_json({"type": "text", "token": line, "last": True,
+                                      "interruptible": True, "preemptible": True}),
+                        loop,
+                    )
+
+                reply = await asyncio.to_thread(agent.respond, session, user_text, _on_tool_start)
                 await asyncio.to_thread(state.save, session)
                 # interruptible=True lets the caller barge in over this reply (TwiML default,
                 # set per-message too so it holds regardless of provider defaults).

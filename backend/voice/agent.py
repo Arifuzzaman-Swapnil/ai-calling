@@ -416,8 +416,34 @@ def _scrub_name_tic(text: str, first_name: str) -> str:
     return pat.sub("", text)
 
 
-def respond(session, user_text: str) -> str:
-    """One conversational turn: feed user text, run any tool calls, return assistant speech."""
+_FILLER_BY_TOOL = {
+    "lookup_info": "Sure, let me look that up for you.",
+    "lookup_current_info": "Let me find the latest on that for you.",
+    "check_availability": "Let me check the calendar for you.",
+    "hold_appointment_slot": "Great — let me get that set up for you.",
+    "finalize_appointment": "Perfect, let me lock that in.",
+    "reschedule_appointment": "No problem, let me move that for you.",
+    "cancel_appointment": "Okay, let me take care of that for you.",
+    "schedule_callback": "Sure, let me get that scheduled.",
+}
+_FILLER_DEFAULT = "One moment while I check that for you."
+
+
+def filler_for_tools(names) -> str:
+    """A short, natural line to speak while a tool round-trip runs, so the caller doesn't hear
+    dead air. Prefers a tool-specific line; falls back to a generic one."""
+    for n in (names or []):
+        if n in _FILLER_BY_TOOL:
+            return _FILLER_BY_TOOL[n]
+    return _FILLER_DEFAULT
+
+
+def respond(session, user_text: str, on_tool_start=None) -> str:
+    """One conversational turn: feed user text, run any tool calls, return assistant speech.
+
+    `on_tool_start(names)` — optional callback fired the first time the model decides to call a
+    tool, BEFORE the (potentially slow) tool + follow-up LLM hop runs. The relay uses it to speak
+    an instant filler line so a tool round-trip isn't dead air. Never allowed to break the turn."""
     if not session.messages:
         init_session(session)
 
@@ -455,6 +481,14 @@ def respond(session, user_text: str) -> str:
         msg = resp.choices[0].message
 
         if msg.tool_calls:
+            # Fire the filler hook ONCE, the moment we know a tool round-trip is coming — before
+            # the tool + follow-up LLM call (the dead-air window the caller was hearing).
+            if on_tool_start is not None:
+                try:
+                    on_tool_start([tc.function.name for tc in msg.tool_calls])
+                except Exception:
+                    logger.exception("on_tool_start callback failed")
+                on_tool_start = None  # at most one filler per turn
             # Record the assistant's tool-call turn, then run each tool.
             session.messages.append({
                 "role": "assistant",

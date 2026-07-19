@@ -287,7 +287,10 @@ TELNYX = {
     # get it is the `AccountSid` form field Telnyx sends when it POSTs to fetch your TeXML.
     "ACCOUNT_SID": env("TELNYX_ACCOUNT_SID", default=""),
     # ConversationRelay TTS voice + STT engine (Telnyx-flavored; NOT Twilio voice ids).
-    "TTS_VOICE": env("TELNYX_TTS_VOICE", default="Telnyx.Natural.abbie"),
+    # NaturalHD is Telnyx's premium tier — clearer diction + more natural pacing than Natural.
+    # NOTE: Telnyx CR has no speech-rate control — its TTS reads SSML (<prosody>/<break>) aloud
+    # (verified live), so pace is governed by the voice choice, not a rate knob.
+    "TTS_VOICE": env("TELNYX_TTS_VOICE", default="Telnyx.NaturalHD.astra"),
     "TRANSCRIPTION_PROVIDER": env("TELNYX_TRANSCRIPTION_PROVIDER", default="deepgram"),
     # Deepgram model for ConversationRelay STT — nova-3 is Telnyx's recommended
     # highest-accuracy English model (default without this is a legacy model).
