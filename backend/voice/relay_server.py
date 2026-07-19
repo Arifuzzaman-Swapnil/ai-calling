@@ -168,7 +168,7 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
     )
     # lead_id is returned too (inbound resolves it from caller-ID above) so the caller can
     # tag the call recording with it for CallLog reconciliation.
-    return xml, lead_id
+    return xml, lead_id, (tenant.id if tenant is not None else None)
 
 
 @app.api_route("/voice/twiml", methods=["GET", "POST"])
@@ -192,7 +192,7 @@ async def twiml(request: Request):
             account_sid = account_sid or form.get("AccountSid", "") or ""
         except Exception:
             pass
-    xml, resolved_lead_id = await asyncio.to_thread(
+    xml, resolved_lead_id, resolved_tenant_id = await asyncio.to_thread(
         _twiml, lead_id, tenant_id, to_number, provider, from_number
     )
     # Start call recording HERE, not at websocket setup: this TeXML fetch carries the
@@ -200,14 +200,38 @@ async def twiml(request: Request):
     # it rejects (422, confirmed live). Covers inbound and outbound alike. Dispatched to a
     # Celery worker (not a bare thread) so the TwiML response is never delayed AND the work
     # survives a relay-process restart.
-    if provider == "telnyx" and call_sid:
-        from voice.recording import start_telnyx_recording_task
+    if provider == "telnyx" and not call_sid and resolved_lead_id:
+        # Telnyx does NOT send CallSid on the outbound TeXML fetch (confirmed live: the fetch
+        # carries only our lead_id/tenant_id/provider). But the dial already persisted the v3
+        # call_control_id on the CallLog — derive it so recording still starts. Timing is right:
+        # the fetch fires when the call is answered, exactly when the Recordings API can record.
+        from voice.recording import resolve_telnyx_call_sid
 
-        await asyncio.to_thread(
-            start_telnyx_recording_task.apply_async,
-            args=(call_sid, resolved_lead_id, tenant_id, account_sid),
-            task_id=f"start-recording:telnyx:{call_sid}",
-        )
+        call_sid = await asyncio.to_thread(resolve_telnyx_call_sid, resolved_lead_id)
+    if provider == "telnyx" and not call_sid:
+        # Recording can ONLY start with a CallSid. Telnyx didn't send one and none was derivable
+        # from the lead (e.g. inbound, or the CallLog wasn't stored yet) — make that observable.
+        logger.warning("REC-DBG twiml NO-CallSid — recording cannot start; Telnyx sent no CallSid "
+                       "and none derivable from lead=%s. tenant_resolved=%s allparams=%s",
+                       resolved_lead_id, resolved_tenant_id, dict(request.query_params))
+    elif provider == "telnyx" and call_sid:
+        # A recording failure must never break the call itself: enqueue best-effort and always
+        # return the TwiML below, even if dispatch raises (e.g. broker down when not eager).
+        try:
+            from voice.recording import start_telnyx_recording_task
+
+            # REC-DBG (temporary): surface exactly what the TeXML fetch carried, into SystemLog.
+            logger.warning("REC-DBG twiml call_sid=%s tenant_q=%s tenant_resolved=%s account_sid=%r lead=%s "
+                           "allparams=%s",
+                           call_sid, tenant_id, resolved_tenant_id, account_sid, resolved_lead_id,
+                           dict(request.query_params))
+            await asyncio.to_thread(
+                start_telnyx_recording_task.apply_async,
+                args=(call_sid, resolved_lead_id, resolved_tenant_id, account_sid),
+                task_id=f"start-recording:telnyx:{call_sid}",
+            )
+        except Exception:
+            logger.exception("recording dispatch failed for call %s (call proceeds)", call_sid)
     return Response(content=xml, media_type="text/xml")
 
 
@@ -260,13 +284,16 @@ async def recording_callback(request: Request):
     call_sid = request.query_params.get("call_sid", "")
     lead_id = request.query_params.get("lead_id") or None
     if call_sid:
-        from voice.recording import fetch_telnyx_recording_task
+        try:
+            from voice.recording import fetch_telnyx_recording_task
 
-        await asyncio.to_thread(
-            fetch_telnyx_recording_task.apply_async,
-            args=(call_sid, lead_id),
-            task_id=f"fetch-recording:telnyx:{call_sid}",
-        )
+            await asyncio.to_thread(
+                fetch_telnyx_recording_task.apply_async,
+                args=(call_sid, lead_id),
+                task_id=f"fetch-recording:telnyx:{call_sid}",
+            )
+        except Exception:
+            logger.exception("recording fetch-dispatch failed for call %s", call_sid)
     return {"received": True}
 
 

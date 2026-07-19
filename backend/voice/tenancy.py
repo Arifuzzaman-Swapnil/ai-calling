@@ -123,15 +123,19 @@ def telnyx_creds(tenant):
 def telnyx_recording_creds(tenant, account_sid_hint: str = ""):
     """(api_key, account_sid) for Telnyx call recording, resolved per-tenant with fallbacks:
     api_key   = tenant's telnyx_api_key → global TELNYX API_KEY
-    account_sid = tenant's telnyx_account_sid → the AccountSid Telnyx sent on the TeXML fetch
-                  (account_sid_hint) → global TELNYX ACCOUNT_SID.
+    account_sid = the AccountSid Telnyx sent on THIS call's TeXML fetch (account_sid_hint) →
+                  tenant's saved telnyx_account_sid → global TELNYX ACCOUNT_SID.
+    The live hint wins: it is the exact account id the compat Recordings URL for this specific
+    call expects, and it is authoritative even if a stale/wrong value was hand-entered in
+    Settings. We fall back to the saved/global value only when the fetch didn't carry one.
     The TeXML Recordings API needs the ACCOUNT sid; Telnyx supplies it on every TeXML request,
     so a tenant that configured only its API key still records."""
     cfg = config_for(tenant)
     t = settings.TELNYX
     api_key = (getattr(cfg, "telnyx_api_key", "") if cfg else "") or t.get("API_KEY", "")
-    account_sid = ((getattr(cfg, "telnyx_account_sid", "") if cfg else "")
-                   or account_sid_hint or t.get("ACCOUNT_SID", ""))
+    account_sid = (account_sid_hint
+                   or (getattr(cfg, "telnyx_account_sid", "") if cfg else "")
+                   or t.get("ACCOUNT_SID", ""))
     return api_key, account_sid
 
 

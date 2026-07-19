@@ -476,6 +476,8 @@ def call_recording(request, pk):
     if not call or not call.recording_file:
         return Response({"error": "no recording available"}, status=status.HTTP_404_NOT_FOUND)
 
+    # Content-type follows the stored format — Telnyx auto-recordings are .wav; others .mp3.
+    ctype = "audio/wav" if call.recording_file.name.lower().endswith(".wav") else "audio/mpeg"
     size = call.recording_file.size
     range_match = re.fullmatch(r"bytes=(\d*)-(\d*)", request.META.get("HTTP_RANGE", "").strip())
     if range_match and range_match.group(1):
@@ -489,13 +491,13 @@ def call_recording(request, pk):
         fh.seek(start)
         data = fh.read(end - start + 1)
         fh.close()
-        resp = HttpResponse(data, status=206, content_type="audio/mpeg")
+        resp = HttpResponse(data, status=206, content_type=ctype)
         resp["Content-Range"] = f"bytes {start}-{end}/{size}"
         resp["Content-Length"] = str(len(data))
         resp["Accept-Ranges"] = "bytes"
         return resp
 
-    resp = FileResponse(call.recording_file.open("rb"), content_type="audio/mpeg")
+    resp = FileResponse(call.recording_file.open("rb"), content_type=ctype)
     resp["Accept-Ranges"] = "bytes"
     return resp
 
