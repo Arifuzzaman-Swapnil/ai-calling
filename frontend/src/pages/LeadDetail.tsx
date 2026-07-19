@@ -25,7 +25,7 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api } from "../api/client";
@@ -923,6 +923,51 @@ function RecordingBlock({ call }: { call: CallLog }) {
   );
 }
 
+// Mask anything that looks like a phone number in a displayed transcript (keep the last 2 digits).
+function redactPhones(text: string): string {
+  return text.replace(/\+?\d[\d\s().-]{7,}\d/g, (m) => {
+    const digits = m.replace(/\D/g, "");
+    return digits.length >= 9 ? `•••-•••-${digits.slice(-2)}` : m;
+  });
+}
+
+type Turn = { role: "agent" | "caller"; text: string };
+function parseTranscript(text: string): Turn[] {
+  return (text || "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const m = line.match(/^(user|caller|assistant|agent|bot)\s*:\s*(.*)$/i);
+      if (!m) return { role: "agent" as const, text: line };
+      const r = m[1].toLowerCase();
+      return { role: r === "user" || r === "caller" ? "caller" : "agent", text: m[2] };
+    });
+}
+
+/** Speaker-labeled chat rendering of a call transcript (Agent vs Caller), with PII masked. */
+function TranscriptChat({ text }: { text: string }) {
+  const turns = parseTranscript(text);
+  return (
+    <div className="max-h-80 space-y-2 overflow-y-auto rounded-lg border border-line bg-base p-3">
+      {turns.map((t, i) => {
+        const agent = t.role === "agent";
+        return (
+          <div key={i} className={`flex ${agent ? "justify-start" : "justify-end"}`}>
+            <div className={`max-w-[85%] rounded-lg px-3 py-1.5 text-xs ${
+              agent ? "bg-raised text-ink" : "bg-accent/10 text-ink ring-1 ring-inset ring-accent/20"}`}>
+              <div className={`mb-0.5 text-[10px] font-semibold uppercase tracking-wide ${agent ? "text-accent" : "text-muted"}`}>
+                {agent ? "Agent" : "Caller"}
+              </div>
+              {redactPhones(t.text)}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function CallItem({ call }: { call: CallLog }) {
   const [open, setOpen] = useState(false);
   const toast = useToast();
@@ -975,9 +1020,7 @@ function CallItem({ call }: { call: CallLog }) {
           >
             <Copy className="h-3 w-3" /> Copy
           </button>
-          <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-base p-3 pr-16 text-xs text-muted">
-            {call.transcript}
-          </pre>
+          <TranscriptChat text={call.transcript} />
         </div>
       )}
     </li>
@@ -986,11 +1029,28 @@ function CallItem({ call }: { call: CallLog }) {
 
 // Recording audio is served through an authenticated API route (JWT Bearer), so a bare
 // <audio src> can't fetch it directly — pull it as a blob once, then play from an object URL.
+const SPEEDS = [1, 1.5, 2];
 function RecordingPlayer({ callId, duration }: { callId: number; duration?: number | null }) {
   const [src, setSrc] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [rate, setRate] = useState(1);
+  const audioRef = useRef<HTMLAudioElement>(null);
   const toast = useToast();
+
+  function setSpeed(r: number) {
+    setRate(r);
+    if (audioRef.current) audioRef.current.playbackRate = r;
+  }
+
+  // Keyboard review shortcuts (when the player is focused): space = play/pause, ←/→ = seek ±5s.
+  function onKey(e: React.KeyboardEvent) {
+    const a = audioRef.current;
+    if (!a) return;
+    if (e.key === " ") { e.preventDefault(); a.paused ? a.play() : a.pause(); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); a.currentTime = Math.max(0, a.currentTime - 5); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); a.currentTime = Math.min(a.duration || 1e9, a.currentTime + 5); }
+  }
 
   useEffect(() => {
     // Revoke the object URL on unmount/callId change to avoid leaking memory across a long
@@ -1030,9 +1090,13 @@ function RecordingPlayer({ callId, duration }: { callId: number; duration?: numb
   }
 
   return (
-    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-raised/40 p-2">
+    <div
+      tabIndex={src ? 0 : -1}
+      onKeyDown={onKey}
+      className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-raised/40 p-2 outline-none focus-within:ring-1 focus-within:ring-accent/40"
+    >
       {src ? (
-        <audio className="h-9 min-w-0 flex-1" controls autoPlay src={src} />
+        <audio ref={audioRef} className="h-9 min-w-0 flex-1" controls autoPlay src={src} />
       ) : (
         <button
           onClick={load}
@@ -1042,6 +1106,20 @@ function RecordingPlayer({ callId, duration }: { callId: number; duration?: numb
           {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
           {loading ? "Loading…" : "Play recording"}
         </button>
+      )}
+      {src && (
+        <div className="flex items-center gap-0.5 rounded-md border border-line bg-surface p-0.5" title="Playback speed">
+          {SPEEDS.map((r) => (
+            <button
+              key={r}
+              onClick={() => setSpeed(r)}
+              className={`rounded px-1.5 py-0.5 text-[11px] tabular-nums transition ${
+                rate === r ? "bg-accent text-white" : "text-muted hover:text-ink"}`}
+            >
+              {r}×
+            </button>
+          ))}
+        </div>
       )}
       {duration != null && <span className="px-1 text-xs tabular-nums text-faint">{fmtDur(duration)}</span>}
       <button
