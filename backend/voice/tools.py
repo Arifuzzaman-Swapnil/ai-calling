@@ -124,6 +124,25 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "switch_language",
+            "description": "Switch the language you SPEAK on the call. Call this once the caller has "
+                           "agreed to continue in another language (you offered it). Pass the language "
+                           "as 'es' (Spanish), 'fr' (French), 'zh' (Chinese), or 'en' to go back to "
+                           "English. After it succeeds, speak ONLY in that language for the rest of the "
+                           "call. If it reports the language is unavailable, do NOT switch — offer a "
+                           "callback from a team member who speaks it instead.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "language": {"type": "string", "description": "Language to switch to: es, fr, zh, or en (a code or the name)."},
+                },
+                "required": ["language"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "update_lead_details",
             "description": "Save a qualification detail the caller just volunteered onto their record. "
                            "Call this the MOMENT you learn something — what they want to do, where, "
@@ -374,6 +393,10 @@ class _UpdateSchedulingPreferencesArgs(_ToolArgs):
     caller_timezone: str = ""
 
 
+class _SwitchLanguageArgs(_ToolArgs):
+    language: str = ""
+
+
 class _UpdateLeadDetailsArgs(_ToolArgs):
     service_interest: str = ""   # buy / sell / rent / invest / mortgage / foreclosure / ...
     target_locations: str = ""
@@ -451,6 +474,7 @@ _ARG_SCHEMAS = {
     "check_availability": _CheckAvailabilityArgs,
     "update_scheduling_preferences": _UpdateSchedulingPreferencesArgs,
     "update_lead_details": _UpdateLeadDetailsArgs,
+    "switch_language": _SwitchLanguageArgs,
     "clear_scheduling_preference": _ClearSchedulingPreferenceArgs,
     "hold_appointment_slot": _HoldAppointmentSlotArgs,
     "finalize_appointment": _FinalizeAppointmentArgs,
@@ -583,6 +607,26 @@ def _parse_money(s):
         return int(float(t) * mult)
     except (ValueError, TypeError):
         return None
+
+
+def _switch_language(session, language="", **_):
+    """Switch the call's spoken language. Sets session.pending_language; the relay drains it and
+    sends ConversationRelay a {"type":"language"} message to change STT + TTS. Only languages with a
+    real voice actually switch — an unsupported one tells the model to offer a human callback instead
+    of speaking a language we can't voice."""
+    from voice import languages as L
+
+    lang = L.resolve_lang(language)
+    if not lang or not L.is_known(lang):
+        return _invalid("unknown_language",
+                        "I'm not set up for that language — offer to continue in English or arrange a callback.")
+    if not L.is_supported(lang):
+        return _invalid("language_unsupported",
+                        f"I can't speak {L.label_for(lang)} on the call. Do NOT switch — offer a callback "
+                        f"from a {L.label_for(lang)}-speaking team member (use create_human_followup).")
+    session.language = lang
+    session.pending_language = lang
+    return _success("switch_language", f"Switching to {L.label_for(lang)}.", language=lang)
 
 
 def _update_lead_details(session, service_interest="", target_locations="", property_type="",
@@ -1235,6 +1279,7 @@ _HANDLERS = {
     "check_availability": _check_availability,
     "update_scheduling_preferences": _update_scheduling_preferences,
     "update_lead_details": _update_lead_details,
+    "switch_language": _switch_language,
     "clear_scheduling_preference": _clear_scheduling_preference,
     "hold_appointment_slot": _hold_appointment_slot,
     "finalize_appointment": _finalize_appointment,

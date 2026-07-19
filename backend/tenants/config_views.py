@@ -26,7 +26,7 @@ class AgentConfigSerializer(serializers.ModelSerializer):
         model = TenantConfig
         fields = [
             "agent_name", "business_name", "agent_prompt", "welcome_greeting",
-            "tts_voice", "telnyx_tts_voice",
+            "tts_voice", "telnyx_tts_voice", "enabled_languages",
             # restored (Wave 3): recording disclosure, onboarding facts, QA-scoring gate, branding
             "recording_disclosure", "business_facts", "enable_ai_scoring",
             "logo_url", "primary_color", "email_footer", "custom_domain",
@@ -40,6 +40,16 @@ class AgentConfigSerializer(serializers.ModelSerializer):
     def validate_telnyx_tts_voice(self, v):
         if v and v not in TELNYX_VALID_IDS:
             raise serializers.ValidationError("Unknown voice id.")
+        return v
+
+    def validate_enabled_languages(self, v):
+        from voice.languages import is_known
+
+        if not isinstance(v, list):
+            raise serializers.ValidationError("Must be a list of language codes, e.g. ['en','es'].")
+        bad = [x for x in v if not is_known(x)]
+        if bad:
+            raise serializers.ValidationError(f"Unknown language code(s): {bad}")
         return v
 
 

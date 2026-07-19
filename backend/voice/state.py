@@ -85,6 +85,15 @@ class Session:
     confusion_count: int = 0
     delivery_simplified: bool = False   # guard so the [DELIVERY] directive is injected once
 
+    # Multilingual: `language` is the ACTIVE spoken language (starts English); `likely_language` is
+    # the guess from the caller's phone country (what the agent may proactively offer);
+    # `pending_language` is set by the switch_language tool and drained by the relay, which then
+    # sends ConversationRelay a {"type":"language",...} message to switch STT+TTS.
+    language: str = "en"
+    likely_language: str = "en"
+    pending_language: str = ""
+    lang_directive_for: str = "en"   # the language the [LANGUAGE] directive was last injected for
+
     def to_json(self) -> str:
         return json.dumps(asdict(self))
 

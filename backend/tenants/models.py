@@ -91,6 +91,9 @@ class TenantConfig(models.Model):
     tts_voice = models.CharField(max_length=80, default="en-US-Journey-O")
     # Voice (Telnyx ConversationRelay voice id) — used when the tenant's active provider is Telnyx.
     telnyx_tts_voice = models.CharField(max_length=80, blank=True, default="Telnyx.NaturalHD.astra")
+    # Languages the agent may offer/switch into (voice/languages.py keys, e.g. ["en","es","fr","zh"]).
+    # Empty = the default set. Supported languages are spoken; the rest fall back to a human callback.
+    enabled_languages = models.JSONField(default=list, blank=True)
 
     # Telephony (per-tenant Twilio — encrypted at rest)
     twilio_account_sid = EncryptedTextField(blank=True, default="")

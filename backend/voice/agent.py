@@ -278,7 +278,8 @@ def _direction_context(direction: str) -> str:
 
 
 def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None,
-                  direction: str = "outbound", override_content: str | None = None) -> str:
+                  direction: str = "outbound", override_content: str | None = None,
+                  likely_language: str = "en") -> str:
     """Rendered prompt: placeholders substituted + concrete date context + caller context."""
     subs = _substitutions(lead, tenant)
     base = _render(_base_prompt(tenant, override_content), subs)
@@ -319,6 +320,21 @@ def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None,
     ctx.append("For factual questions, answer from the Approved facts above. If something isn't "
                "covered there, call `lookup_info` and answer only from what it returns. Give NO "
                "legal, tax, mortgage, valuation, or price advice; offer to have the team confirm.")
+    if likely_language and likely_language != "en":
+        from voice import languages as _langs
+
+        _label = _langs.label_for(likely_language)
+        ctx.append("")
+        if _langs.is_supported(likely_language):
+            ctx.append(f"## Language\nThis caller is likely a {_label} speaker (from their phone "
+                       f"country). Start in English, but if they seem more comfortable in {_label} or "
+                       f"answer in it, warmly OFFER to continue in {_label}. If they agree, call "
+                       f"`switch_language('{likely_language}')`, then speak ONLY in {_label}.")
+        else:
+            ctx.append(f"## Language\nThis caller is likely a {_label} speaker (from their phone "
+                       f"country) — a language we can't speak on the call. If they struggle in "
+                       f"English, warmly offer a callback from a {_label}-speaking team member "
+                       f"(`create_human_followup`). Do NOT attempt {_label} yourself.")
     return base + "\n" + "\n".join(ctx)
 
 
@@ -379,7 +395,8 @@ def init_session(session):
         pass
     prompt = system_prompt(lead, tenant, script=script,
                            direction=getattr(session, "direction", "") or "outbound",
-                           override_content=(ap.content if ap else None))
+                           override_content=(ap.content if ap else None),
+                           likely_language=getattr(session, "likely_language", "en") or "en")
     session.messages = [{"role": "system", "content": prompt}]
     # Decision trace (Part P2.4): tie the call to the exact prompt text that was live.
     if hasattr(session, "llm_meta"):
@@ -476,6 +493,24 @@ def respond(session, user_text: str, on_tool_start=None) -> str:
             session.messages.append({"role": "system", "content": _DELIVERY_SIMPLIFY})
     except Exception:
         logger.exception("confusion-adaptation check failed")
+
+    # Multilingual: once switch_language changed the active language, keep the model speaking it on
+    # every subsequent turn (injected once per change; the switch turn itself is steered by the
+    # tool result + prompt). System messages may sit anywhere, so this never breaks tool ordering.
+    try:
+        _active = getattr(session, "language", "en")
+        if _active != getattr(session, "lang_directive_for", "en"):
+            session.lang_directive_for = _active
+            from voice import languages as _langs
+            if _active != "en":
+                session.messages.append({"role": "system", "content":
+                    f"[LANGUAGE] Speak ONLY in {_langs.label_for(_active)} from now on — every reply, "
+                    f"including numbers, dates and confirmations — until told otherwise."})
+            else:
+                session.messages.append({"role": "system",
+                                         "content": "[LANGUAGE] Speak in English from now on."})
+    except Exception:
+        logger.exception("language-directive injection failed")
 
     client = _client()
     model = tenancy.openai_model()

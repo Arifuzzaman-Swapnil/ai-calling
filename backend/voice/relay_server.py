@@ -131,14 +131,22 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
             f' interruptible="{cfg.get("INTERRUPTIBLE", "any")}"'
             f' welcomeGreetingInterruptible="{cfg.get("WELCOME_INTERRUPTIBLE", "any")}"'
         )
-        # speechModel is only configurable via a nested <Language> element (not a top-level
-        # attribute) — pin Deepgram nova-3 for markedly better accented-English accuracy.
-        language_el = (
-            f'<Language code="{tcfg.get("LANGUAGE", "en")}"'
-            f' transcriptionProvider="{tcfg.get("TRANSCRIPTION_PROVIDER", "deepgram")}"'
-            f' speechModel="{tcfg.get("SPEECH_MODEL", "nova-3")}"'
-            f'{voice_attr}/>'
-        )
+        # One <Language> per language the session may use — English (active, tenant voice) plus each
+        # additional supported language the tenant enabled, so the agent can switch STT+TTS into them
+        # mid-call via a {"type":"language"} message. speechModel is only configurable here (nested),
+        # not as a top-level attribute — pin Deepgram nova-3 for accented-English accuracy.
+        from voice import languages as _langs
+
+        _tp = tcfg.get("TRANSCRIPTION_PROVIDER", "deepgram")
+        _sm = tcfg.get("SPEECH_MODEL", "nova-3")
+        _en_code = tcfg.get("LANGUAGE", "en")
+        _els = [f'<Language code="{_en_code}" transcriptionProvider="{_tp}" speechModel="{_sm}"{voice_attr}/>']
+        for _lk in _langs.twiml_languages(tenant):
+            if _lk == "en":
+                continue
+            _els.append(f'<Language code="{_langs.code_for(_lk)}" transcriptionProvider="{_tp}"'
+                        f' speechModel="{_sm}" voice={quoteattr(_langs.voice_for(_lk))}/>')
+        language_el = "".join(_els)
     else:
         # Twilio TwiML: Twilio/Google voice ids + barge-in sensitivity tuning.
         voice = tenancy.tts_voice(tenant)
@@ -408,6 +416,11 @@ async def relay(ws: WebSocket):
                     provider=params.get("provider") or settings.VOICE.get("PROVIDER", "twilio"),
                     direction=params.get("direction") or "outbound",
                 )
+                # Guess the caller's language from their phone country so the agent can proactively
+                # offer it (e.g. Spanish for a +34/+52 caller). Active language still starts English.
+                from voice import languages as _langs
+
+                session.likely_language = _langs.detect_language(session.phone or "")
                 await asyncio.to_thread(agent.init_session, session)
                 await asyncio.to_thread(state.save, session)
                 # Best-effort call recording — one hook covers both inbound and outbound
@@ -454,6 +467,15 @@ async def relay(ws: WebSocket):
 
                 reply = await asyncio.to_thread(agent.respond, session, user_text, _on_tool_start)
                 await asyncio.to_thread(state.save, session)
+                # If switch_language ran this turn, tell ConversationRelay to change STT+TTS BEFORE
+                # the (now non-English) reply is spoken. Mirrors the pending_end handling below.
+                if getattr(session, "pending_language", ""):
+                    from voice import languages as _langs
+
+                    _code = _langs.code_for(session.pending_language)
+                    session.pending_language = ""
+                    await ws.send_json({"type": "language", "ttsLanguage": _code,
+                                        "transcriptionLanguage": _code})
                 # interruptible=True lets the caller barge in over this reply (TwiML default,
                 # set per-message too so it holds regardless of provider defaults).
                 await ws.send_json(
