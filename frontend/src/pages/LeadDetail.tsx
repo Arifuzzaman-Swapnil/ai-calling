@@ -6,10 +6,13 @@ import {
   Check,
   ChevronDown,
   Clock,
+  Copy,
+  Download,
   FileText,
   Loader2,
   Mail,
   MessageSquare,
+  MicOff,
   Pencil,
   Phone,
   PhoneCall,
@@ -47,6 +50,15 @@ export default function LeadDetail() {
     queryKey: ["lead", id],
     queryFn: () => api.getLead(id!),
     enabled: !!id,
+    // While a call is live or a recording is still processing, poll so the transcript,
+    // outcome, and the recording player appear on their own — no manual refresh.
+    refetchInterval: (query) => {
+      const calls = query.state.data?.calls ?? [];
+      const active = calls.some(
+        (c) => c.recording_status === "pending" || ["ongoing", "registered", "calling"].includes(c.status),
+      );
+      return active ? 8000 : false;
+    },
   });
 
   const refresh = () => {
@@ -858,35 +870,90 @@ function MessageItem({ message }: { message: Message }) {
 
 // ── Call history ────────────────────────────────────────────────────────────
 
+function fmtDur(seconds: number | null | undefined): string {
+  if (seconds == null) return "";
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+const OUTCOME_TONE: Record<string, string> = {
+  completed: "bg-success/15 text-success",
+  ended: "bg-success/15 text-success",
+  ongoing: "bg-accent/15 text-accent",
+  registered: "bg-accent/15 text-accent",
+  calling: "bg-accent/15 text-accent",
+  failed: "bg-danger/15 text-danger",
+  no_answer: "bg-warning/15 text-warning",
+  busy: "bg-warning/15 text-warning",
+  dnc: "bg-danger/15 text-danger",
+};
+
+function OutcomeBadge({ status, disposition }: { status: string; disposition?: string }) {
+  const label = disposition || (status || "").replace(/_/g, " ") || "call";
+  return <span className={`badge capitalize ${OUTCOME_TONE[status] ?? "bg-raised text-muted"}`}>{label}</span>;
+}
+
+/** The recording area — ALWAYS renders an explicit state so no call ever looks blank. */
+function RecordingBlock({ call }: { call: CallLog }) {
+  if (call.has_recording) return <RecordingPlayer callId={call.id} duration={call.duration_seconds} />;
+  if (call.recording_status === "pending")
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-line bg-raised/30 px-3 py-2 text-xs text-muted">
+        <Loader2 className="h-3.5 w-3.5 animate-spin" /> Recording is processing — it will appear here shortly.
+      </div>
+    );
+  if (call.recording_status === "failed")
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger">
+        <AlertTriangle className="h-3.5 w-3.5" /> Recording failed for this call.
+      </div>
+    );
+  if (call.recording_url)
+    return (
+      <a href={call.recording_url} target="_blank" rel="noreferrer"
+        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-raised/40 px-3 py-2 text-xs text-accent hover:text-accent-hover">
+        <Play className="h-3.5 w-3.5" /> Open recording
+      </a>
+    );
+  return (
+    <div className="flex items-center gap-2 rounded-lg border border-dashed border-line px-3 py-2 text-xs text-faint">
+      <MicOff className="h-3.5 w-3.5" /> No recording for this call.
+    </div>
+  );
+}
+
 function CallItem({ call }: { call: CallLog }) {
   const [open, setOpen] = useState(false);
-  // Only trust the explicit backend status — an ended call with no recording_status simply
-  // never had recording started (e.g. pre-feature calls) and should show nothing.
-  const stillProcessing = !call.has_recording && call.recording_status === "pending";
+  const toast = useToast();
   return (
-    <li className="rounded-lg border border-line p-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Phone className="h-4 w-4 text-faint" />
-          <span className="text-sm font-medium text-ink">{call.call_type}</span>
-          {call.direction && <span className="chip capitalize">{call.direction}</span>}
-          {call.disposition_display && <span className="chip">{call.disposition_display}</span>}
+    <li className="rounded-xl border border-line bg-surface p-4">
+      <div className="flex items-center gap-3">
+        <div className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-raised">
+          <Phone className="h-4 w-4 text-muted" />
         </div>
-        <span className="text-xs text-faint">{formatDate(call.created_at)}</span>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium capitalize text-ink">
+              {(call.call_type || "call").replace(/[-_]/g, " ")}
+            </span>
+            <OutcomeBadge status={call.status} disposition={call.disposition_display} />
+          </div>
+          <div className="mt-0.5 text-xs text-faint">
+            {call.direction && <span className="capitalize">{call.direction}</span>}
+            {call.duration_seconds != null && <> · <span className="tabular-nums">{fmtDur(call.duration_seconds)}</span></>}
+            {" · "}
+            <span title={new Date(call.created_at).toLocaleString()}>{formatDate(call.created_at)}</span>
+            {call.provider && <> · <span className="capitalize">{call.provider}</span></>}
+          </div>
+        </div>
       </div>
-      {call.summary && <p className="mt-2 text-sm text-muted">{call.summary}</p>}
 
-      {call.has_recording ? (
-        <RecordingPlayer callId={call.id} />
-      ) : stillProcessing ? (
-        <p className="mt-2 flex items-center gap-1.5 text-xs text-faint">
-          <Loader2 className="h-3.5 w-3.5 animate-spin" /> Recording processing…
-        </p>
-      ) : call.recording_url ? (
-        <a href={call.recording_url} target="_blank" rel="noreferrer" className="link mt-2 inline-flex items-center gap-1 text-xs">
-          <Play className="h-3.5 w-3.5" /> Recording
-        </a>
-      ) : null}
+      <div className="mt-3">
+        <RecordingBlock call={call} />
+      </div>
+
+      {call.summary && <p className="mt-3 text-sm text-muted">{call.summary}</p>}
 
       <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
         {call.transcript && (
@@ -901,9 +968,17 @@ function CallItem({ call }: { call: CallLog }) {
         {call.sentiment && <span className="text-faint">Sentiment: {call.sentiment}</span>}
       </div>
       {open && call.transcript && (
-        <pre className="mt-3 max-h-60 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-base p-3 text-xs text-muted">
-          {call.transcript}
-        </pre>
+        <div className="relative mt-3">
+          <button
+            onClick={() => { navigator.clipboard?.writeText(call.transcript); toast.success("Transcript copied"); }}
+            className="absolute right-2 top-2 z-10 inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-1 text-[11px] text-muted transition hover:text-ink"
+          >
+            <Copy className="h-3 w-3" /> Copy
+          </button>
+          <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-base p-3 pr-16 text-xs text-muted">
+            {call.transcript}
+          </pre>
+        </div>
       )}
     </li>
   );
@@ -911,9 +986,10 @@ function CallItem({ call }: { call: CallLog }) {
 
 // Recording audio is served through an authenticated API route (JWT Bearer), so a bare
 // <audio src> can't fetch it directly — pull it as a blob once, then play from an object URL.
-function RecordingPlayer({ callId }: { callId: number }) {
+function RecordingPlayer({ callId, duration }: { callId: number; duration?: number | null }) {
   const [src, setSrc] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const toast = useToast();
 
   useEffect(() => {
@@ -924,6 +1000,7 @@ function RecordingPlayer({ callId }: { callId: number }) {
   }, [src]);
 
   async function load() {
+    if (src) return;
     setLoading(true);
     try {
       const blob = await api.getCallRecording(callId);
@@ -935,18 +1012,48 @@ function RecordingPlayer({ callId }: { callId: number }) {
     }
   }
 
-  if (src) {
-    return <audio className="mt-2 h-9 w-full max-w-sm" controls autoPlay src={src} />;
+  async function download() {
+    setDownloading(true);
+    try {
+      const blob = await api.getCallRecording(callId);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `call-${callId}.mp3`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      toast.error("Couldn’t download the recording");
+    } finally {
+      setDownloading(false);
+    }
   }
+
   return (
-    <button
-      onClick={load}
-      disabled={loading}
-      className="btn-outline btn-sm mt-2 inline-flex items-center gap-1.5"
-    >
-      {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-      {loading ? "Loading…" : "Play recording"}
-    </button>
+    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-raised/40 p-2">
+      {src ? (
+        <audio className="h-9 min-w-0 flex-1" controls autoPlay src={src} />
+      ) : (
+        <button
+          onClick={load}
+          disabled={loading}
+          className="btn-primary btn-sm inline-flex items-center gap-1.5"
+        >
+          {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+          {loading ? "Loading…" : "Play recording"}
+        </button>
+      )}
+      {duration != null && <span className="px-1 text-xs tabular-nums text-faint">{fmtDur(duration)}</span>}
+      <button
+        onClick={download}
+        disabled={downloading}
+        title="Download recording"
+        className="btn-ghost btn-sm inline-flex items-center gap-1.5"
+      >
+        {downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+        <span className="hidden sm:inline">Download</span>
+      </button>
+    </div>
   );
 }
 
