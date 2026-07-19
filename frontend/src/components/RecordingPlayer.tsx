@@ -1,5 +1,6 @@
-import { AlertTriangle, Download, Loader2, MicOff, Play } from "lucide-react";
+import { AlertTriangle, Download, Loader2, MicOff, Pause, Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import WaveSurfer from "wavesurfer.js";
 
 import { api } from "../api/client";
 import { useToast } from "./Toast";
@@ -22,43 +23,71 @@ export interface RecordableCall {
 const SPEEDS = [1, 1.5, 2];
 
 export function RecordingPlayer({ callId, duration }: { callId: number; duration?: number | null }) {
-  const [src, setSrc] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [playing, setPlaying] = useState(false);
   const [rate, setRate] = useState(1);
-  const audioRef = useRef<HTMLAudioElement>(null);
+  const [cur, setCur] = useState(0);
+  const [dur, setDur] = useState<number | null>(duration ?? null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const wsRef = useRef<WaveSurfer | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
   const toast = useToast();
 
   useEffect(() => {
-    return () => { if (src) URL.revokeObjectURL(src); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [src]);
-
-  function setSpeed(r: number) {
-    setRate(r);
-    if (audioRef.current) audioRef.current.playbackRate = r;
-  }
-
-  // Keyboard review shortcuts (when focused): space = play/pause, ←/→ = seek ±5s.
-  function onKey(e: React.KeyboardEvent) {
-    const a = audioRef.current;
-    if (!a) return;
-    if (e.key === " ") { e.preventDefault(); a.paused ? a.play() : a.pause(); }
-    else if (e.key === "ArrowLeft") { e.preventDefault(); a.currentTime = Math.max(0, a.currentTime - 5); }
-    else if (e.key === "ArrowRight") { e.preventDefault(); a.currentTime = Math.min(a.duration || 1e9, a.currentTime + 5); }
-  }
+    return () => {
+      wsRef.current?.destroy();
+      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
+    };
+  }, []);
 
   async function load() {
-    if (src) return;
+    if (loaded || loading || !containerRef.current) return;
     setLoading(true);
     try {
       const blob = await api.getCallRecording(callId);
-      setSrc(URL.createObjectURL(blob));
+      const url = URL.createObjectURL(blob);
+      blobUrlRef.current = url;
+      const ws = WaveSurfer.create({
+        container: containerRef.current,
+        url,
+        height: 36,
+        waveColor: "rgba(140,140,150,0.45)",
+        progressColor: "#3b82f6",
+        cursorColor: "#3b82f6",
+        barWidth: 2,
+        barGap: 1,
+        barRadius: 2,
+      });
+      wsRef.current = ws;
+      ws.on("ready", () => {
+        setDur(ws.getDuration());
+        setLoaded(true);
+        ws.play();
+      });
+      ws.on("play", () => setPlaying(true));
+      ws.on("pause", () => setPlaying(false));
+      ws.on("finish", () => setPlaying(false));
+      ws.on("timeupdate", (t: number) => setCur(t));
     } catch {
       toast.error("Couldn’t load the recording");
     } finally {
       setLoading(false);
     }
+  }
+
+  function setSpeed(r: number) {
+    setRate(r);
+    wsRef.current?.setPlaybackRate(r);
+  }
+
+  function onKey(e: React.KeyboardEvent) {
+    const ws = wsRef.current;
+    if (!ws) return;
+    if (e.key === " ") { e.preventDefault(); ws.playPause(); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); ws.setTime(Math.max(0, ws.getCurrentTime() - 5)); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); ws.setTime(Math.min(ws.getDuration(), ws.getCurrentTime() + 5)); }
   }
 
   async function download() {
@@ -80,41 +109,50 @@ export function RecordingPlayer({ callId, duration }: { callId: number; duration
 
   return (
     <div
-      tabIndex={src ? 0 : -1}
+      tabIndex={loaded ? 0 : -1}
       onKeyDown={onKey}
-      className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-raised/40 p-2 outline-none focus-within:ring-1 focus-within:ring-accent/40"
+      className="flex items-center gap-2 rounded-lg border border-line bg-raised/40 p-2 outline-none focus-within:ring-1 focus-within:ring-accent/40"
     >
-      {src ? (
-        <audio ref={audioRef} className="h-9 min-w-0 flex-1" controls autoPlay src={src} />
+      {loaded ? (
+        <button onClick={() => wsRef.current?.playPause()} className="btn-ghost btn-sm shrink-0" title={playing ? "Pause" : "Play"}>
+          {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+        </button>
       ) : (
-        <button onClick={load} disabled={loading} className="btn-primary btn-sm inline-flex items-center gap-1.5">
+        <button onClick={load} disabled={loading} className="btn-primary btn-sm inline-flex shrink-0 items-center gap-1.5">
           {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-          {loading ? "Loading…" : "Play recording"}
+          {loading ? "Loading…" : "Play"}
         </button>
       )}
-      {src && (
-        <div className="flex items-center gap-0.5 rounded-md border border-line bg-surface p-0.5" title="Playback speed">
+
+      {/* Waveform (click to seek) — always mounted so wavesurfer has a container; hidden until ready. */}
+      <div ref={containerRef} className={`min-w-0 flex-1 ${loaded ? "" : "hidden"}`} />
+      {!loaded && <span className="flex-1 truncate text-xs text-muted">Recording</span>}
+
+      <span className="shrink-0 px-1 text-xs tabular-nums text-faint">
+        {loaded ? `${fmtDur(cur)} / ${fmtDur(dur)}` : fmtDur(dur)}
+      </span>
+
+      {loaded && (
+        <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-line bg-surface p-0.5" title="Playback speed">
           {SPEEDS.map((r) => (
             <button
               key={r}
               onClick={() => setSpeed(r)}
-              className={`rounded px-1.5 py-0.5 text-[11px] tabular-nums transition ${
-                rate === r ? "bg-accent text-white" : "text-muted hover:text-ink"}`}
+              className={`rounded px-1.5 py-0.5 text-[11px] tabular-nums transition ${rate === r ? "bg-accent text-white" : "text-muted hover:text-ink"}`}
             >
               {r}×
             </button>
           ))}
         </div>
       )}
-      {duration != null && <span className="px-1 text-xs tabular-nums text-faint">{fmtDur(duration)}</span>}
+
       <button
         onClick={download}
         disabled={downloading}
         title="Download recording"
-        className="btn-ghost btn-sm inline-flex items-center gap-1.5"
+        className="btn-ghost btn-sm inline-flex shrink-0 items-center gap-1.5"
       >
         {downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-        <span className="hidden sm:inline">Download</span>
       </button>
     </div>
   );
