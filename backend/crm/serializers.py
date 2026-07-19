@@ -72,6 +72,7 @@ class LeadListSerializer(serializers.ModelSerializer):
 class CallLogSerializer(serializers.ModelSerializer):
     disposition_display = serializers.CharField(source="get_disposition_display", read_only=True)
     has_recording = serializers.SerializerMethodField()
+    quality = serializers.SerializerMethodField()
 
     class Meta:
         model = CallLog
@@ -79,11 +80,18 @@ class CallLogSerializer(serializers.ModelSerializer):
             "id", "retell_call_id", "provider", "call_type", "status", "disposition",
             "disposition_display", "summary", "transcript", "recording_url",
             "has_recording", "recording_status", "direction",
-            "sentiment", "duration_seconds", "script", "created_at", "ended_at",
+            "sentiment", "duration_seconds", "script", "created_at", "ended_at", "quality",
         )
 
     def get_has_recording(self, obj):
         return bool(obj.recording_file)
+
+    def get_quality(self, obj):
+        # Post-call QA evaluation (crm.services.call_evaluator) — null until a call is scored.
+        analysis = getattr(obj, "analysis", None)  # reverse OneToOne; None if unscored
+        if analysis is None:
+            return None
+        return {"score": analysis.score, "flags": analysis.flags or []}
 
 
 class AppointmentSerializer(serializers.ModelSerializer):

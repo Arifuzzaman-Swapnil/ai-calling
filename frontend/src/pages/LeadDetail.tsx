@@ -888,6 +888,17 @@ function OutcomeBadge({ status, disposition }: { status: string; disposition?: s
   return <span className={`badge capitalize ${OUTCOME_TONE[status] ?? "bg-raised text-muted"}`}>{label}</span>;
 }
 
+function QaBadge({ quality }: { quality: { score: number; flags: string[] } }) {
+  const s = quality.score;
+  const tone = s >= 80 ? "bg-success/15 text-success" : s >= 50 ? "bg-warning/15 text-warning" : "bg-danger/15 text-danger";
+  const n = quality.flags.length;
+  return (
+    <span className={`badge ${tone}`} title={n ? `Flags: ${quality.flags.join(", ")}` : "No issues flagged"}>
+      QA {s}{n > 0 && <span className="ml-1 opacity-80">· {n} flag{n > 1 ? "s" : ""}</span>}
+    </span>
+  );
+}
+
 // Mask anything that looks like a phone number in a displayed transcript (keep the last 2 digits).
 function redactPhones(text: string): string {
   return text.replace(/\+?\d[\d\s().-]{7,}\d/g, (m) => {
@@ -948,6 +959,7 @@ function CallItem({ call }: { call: CallLog }) {
               {(call.call_type || "call").replace(/[-_]/g, " ")}
             </span>
             <OutcomeBadge status={call.status} disposition={call.disposition_display} />
+            {call.quality && <QaBadge quality={call.quality} />}
           </div>
           <div className="mt-0.5 text-xs text-faint">
             {call.direction && <span className="capitalize">{call.direction}</span>}
