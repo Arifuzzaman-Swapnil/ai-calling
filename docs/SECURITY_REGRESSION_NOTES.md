@@ -1,6 +1,6 @@
 # Security Regression Notes — the behavior floor (Phase 1H)
 
-- **As of:** 2026-07-18, `integrate/phase1b-merge` @ `fc72893`.
+- **As of:** 2026-07-19, `integrate/phase1b-merge` @ `cdd134b`.
 - **Purpose:** pin the security guarantees of the live-audit bugfix commit **`fe015b3`**
   ("Fix 4 API bugs found by a live curl audit") and the platform's standing safety
   invariants as **regression-blocking**: a change that weakens any behavior in this file
@@ -115,7 +115,8 @@ ORM unguarded and surfaced as HTTP 500s.
 | SlotHold confirmation — hold → read-back → finalize gate before booking; expiry; one active hold per lead | `crm/services/booking.py`, `voice/tools.py` | `SlotHoldConfirmationGateTests` |
 | Double-book prevention — transactional `select_for_update` conflict re-check inside `create_booking` (the reason CI runs Postgres); Google-synced busy times also block slots | `crm/services/booking.py`, `crm/services/scheduling.py` (`_google_intervals`) | `Scenario04TwoCallersOneSlotTests`, `RaceSafeRescheduleTests`, `api/tests/test_scheduling_google.py` |
 | Carrier webhook signatures — Twilio HMAC, Telnyx Ed25519, Retell SDK; fail-closed in production | `backend/api/auth.py` | pipeline/webhook tests (`SmsStatusWebhookTests`, `TelnyxSmsStatusWebhookTests`) |
-| SSRF guard on tenant-supplied KB URLs | `voice/url_guard.py` | KB ingestion tests |
+| SSRF guard on tenant-supplied URLs — KB-ingestion fetches AND outbound tenant-webhook POSTs (`fire_webhook`) both pass through the same public-URL check | `voice/url_guard.py` (`is_safe_public_url`), `tenants/webhooks.py` | KB ingestion tests |
+| Tenant-scoped recording access + safe storage — the `/api/calls/<pk>/recording` stream resolves the CallLog by `require_tenant` + `pk` (no user streams another tenant's audio); `store_recording` is dedup-guarded, size-capped and content-type-checked; HTTP Range is bounded (416 on an out-of-range start) | `api/views.py` (`call_recording`), `voice/recording.py` (`store_recording`) | `RecordingHardeningTests`, `test_duplicate_recording_webhook_one_file` (+ the tenant-isolation pack for the `require_tenant` scoping) |
 
 ## 5. Rules for future changes
 
@@ -131,8 +132,11 @@ ORM unguarded and surfaced as HTTP 500s.
    signatures, SSRF guard) are preserve-at-all-costs; parked modules must gain the same
    gates *before* they are ever routed (see
    [repository/PARKED_MODULE_INVENTORY.md](repository/PARKED_MODULE_INVENTORY.md) for
-   the recorded preconditions, e.g. `template_views`' missing DNC gate and
-   `tenants/webhooks.py`'s missing SSRF guard).
+   the recorded preconditions for the still-parked `campaign_views`, which stays unrouted
+   while its `Campaign`/`CampaignStep`/`LeadEnrollment` models are absent). Note:
+   `tenants/webhooks.py` was reconciled onto the trunk **with** the SSRF
+   guard already in place (it reuses `voice/url_guard.is_safe_public_url` before every
+   outbound POST) — the exemplar of doing this correctly.
 5. The named test modules are the floor, not the ceiling: extend them with any new
    attack shape you find; weakening or deleting them requires the same scrutiny as
    changing the code they guard.

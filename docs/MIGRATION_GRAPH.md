@@ -1,7 +1,7 @@
 # Migration Graph & Reconciliation — `crm` / `tenants`
 
 **Branch:** `integrate/phase1b-merge` (authoritative — see `docs/adr/ADR-001-authoritative-branch.md`)
-**Verified:** 2026-07-18 against tip `fc72893` with
+**Verified:** 2026-07-19 against tip `cdd134b` with
 `backend/venv/Scripts/python.exe manage.py makemigrations --check --dry-run` → *No changes detected* (exit 0).
 
 Only two apps own migrations: **`crm`** and **`tenants`**. `api` and `voice` define no
@@ -11,10 +11,10 @@ models and have no `migrations/` directory.
 
 ## 1. Current graph (single lineage, two leaves)
 
-**Leaves: `crm/0016` and `tenants/0006`.** Each app is one linear chain — there are no
+**Leaves: `crm/0019` and `tenants/0009`.** Each app is one linear chain — there are no
 branch points, no merge migrations, and `makemigrations --check` is clean.
 
-### `crm` chain (0001 → 0016)
+### `crm` chain (0001 → 0019)
 
 | Migration | What it does |
 |---|---|
@@ -33,9 +33,12 @@ branch points, no merge migrations, and `makemigrations --check` is clean.
 | `0013_slothold` | `SlotHold` (confirmation gate before booking) |
 | `0014_calllog_recording_sha256_lead_archived_at_and_more` | Recording checksum; **Lead archive fields (`is_archived`/`archived_at`)**; `SuppressedNumber` |
 | `0015_alter_message_kind` | Message kind choices (again) |
-| `0016_calllog_prompt_version_calllog_trace_callanalysis` | **LEAF** — `CallLog.prompt_version`, `CallLog.trace`, `CallAnalysis` (rules/score/flags/llm) |
+| `0016_calllog_prompt_version_calllog_trace_callanalysis` | `CallLog.prompt_version`, `CallLog.trace`, `CallAnalysis` (rules/score/flags/llm) |
+| `0017_agentprompt_evalrun_evalresult_messagetemplate` | `AgentPrompt` (versioned per-tenant prompts for A/B routing), `MessageTemplate`, `EvalRun`, `EvalResult` (eval-harness persistence). **Cross-app dep on `tenants/0009`** (see §2) |
+| `0018_callanalysis_ai_score_and_more` | **Wave 4 reconciliation** — adds the AI-QA fields onto the single `CallAnalysis` (`ai_score`, `hallucination_detected`, `objection_handling_score`, `improvement_suggestions`) + `CallLog.prompt` FK → `AgentPrompt` (`SET_NULL`, for A/B attribution) |
+| `0019_calllog_transcript_turns` | **LEAF** — `CallLog.transcript_turns` (speaker-tagged transcript `JSONField`) |
 
-### `tenants` chain (0001 → 0006)
+### `tenants` chain (0001 → 0009)
 
 | Migration | What it does |
 |---|---|
@@ -44,7 +47,10 @@ branch points, no merge migrations, and `makemigrations --check` is clean.
 | `0003_tenantconfig_google_client_id_and_more` | Per-tenant Google OAuth client fields |
 | `0004_voicesample_tenantconfig_telnyx_tts_voice_and_more` | `TenantConfig.telnyx_tts_voice` (default `Telnyx.NaturalHD.astra`) + `VoiceSample` cache |
 | `0005_tenantconfig_buffer_minutes_and_more` | Scheduling overrides: `buffer_minutes`, `event_durations`, `holidays`, `max_booking_window_days`, `min_lead_days`, `slot_step_minutes`, `workdays` |
-| `0006_tenantconfig_recording_disclosure` | **LEAF** — per-tenant recording-disclosure line |
+| `0006_tenantconfig_recording_disclosure` | Per-tenant recording-disclosure line |
+| `0007_systemlog` | `SystemLog` (structured app-log rows; nullable `tenant` FK, `SET_NULL`, indexed on `level`/`-created_at`) |
+| `0008_tenantconfig_telnyx_account_sid_and_more` | Per-tenant Telnyx credentials on `TenantConfig`: `telnyx_account_sid`, `telnyx_api_key` (`EncryptedTextField`), `telnyx_from_number`, `telnyx_texml_app_id` |
+| `0009_knowledgesource_content_tenant_is_agency_and_more` | **LEAF** — `KnowledgeSource.content` (pasted-text KB) + `kind` choices (adds `text`/`screenshot`); `Tenant.is_agency` + `Tenant.parent_agency` self-FK; `TenantConfig` white-label/branding fields (`business_facts`, `custom_domain`, `email_footer`, `enable_ai_scoring`, `logo_url`, `primary_color`); `TenantInvite`, `TenantWebhook` |
 
 ---
 
@@ -61,9 +67,10 @@ The two chains interleave — neither app can be migrated fully before the other
 | `crm/0013` | `tenants/0005` | `SlotHold.tenant` FK against post-scheduling-fields state |
 | `crm/0014` | `tenants/0005` | `SuppressedNumber.tenant` FK |
 | `crm/0016` | `tenants/0005` | `CallAnalysis.tenant` FK |
+| `crm/0017` | `tenants/0009` | `AgentPrompt.tenant` / `MessageTemplate.tenant` FKs against the post-agency-fields `tenants.Tenant` state (makemigrations pinned the current tenants leaf) |
 
 Effective apply order on a fresh database (see `manage.py migrate --plan`):
-`tenants/0001` → `crm/0001..0005` → `tenants/0002` → `crm/0006..0007` → … → `tenants/0005` → `crm/0013..0016` → `tenants/0006` (Django resolves the exact interleaving; there is no cycle at the node level).
+`tenants/0001` → `crm/0001..0005` → `tenants/0002` → `crm/0006..0007` → … → `tenants/0005` → `crm/0013..0016` → `tenants/0006..0009` → `crm/0017..0019` (Django resolves the exact interleaving; there is no cycle at the node level). Because `crm/0017` now depends on the `tenants/0009` leaf, the entire `tenants` chain applies before the final `crm/0017..0019` block.
 
 ---
 
@@ -75,29 +82,40 @@ backend/*/migrations` is empty — and dropped all 15 fork-only migration files.
 were re-ported at the *code* level instead (eval harness, google-busy), never by keeping
 fork schema files.
 
+> **Note (Waves 1–4, after the reconciliation merge):** several features listed below as
+> "deferred" or "not in the merged tree" have **since been re-implemented as brand-new
+> migrations on the kept lineage** — not by resurrecting the fork files. `AgentPrompt`,
+> `MessageTemplate`, `EvalRun`, `EvalResult` landed in **`crm/0017`**; the `CallAnalysis`
+> AI-QA fields + `CallLog.prompt` FK in **`crm/0018`** (Wave 4 reconciliation);
+> `SystemLog` in **`tenants/0007`**; per-tenant Telnyx credentials in **`tenants/0008`**;
+> `KnowledgeSource.content`, `TenantConfig.business_facts`, `enable_ai_scoring`, and the
+> agency/white-label fields in **`tenants/0009`**. The "where it went" columns below
+> record the state **at merge `f9e95bd`**; the current-tree home of each feature is noted
+> inline.
+
 ### Removed from `crm` (3 files)
 
 | Fork migration | Contained | Why removed / where it went |
 |---|---|---|
-| `0010_alter_calllog_provider_agentprompt_calllog_prompt_and_more` | `AgentPrompt` model, `CallLog.prompt` FK, the fork's `CallAnalysis` (`ai_score`, `hallucination_detected`, `objection_handling_score`, `improvement_suggestions`) | `AgentPrompt` is **deferred to Phase 2 (Agent Governance)** — the merged `models.py` does not define it, and the wired eval harness deliberately runs without it. The fork `CallAnalysis` **collides by name and table (`crm_callanalysis`) with swapnil's incompatible `CallAnalysis`** in kept `crm/0016` (rules/score/flags/llm). Field-level diff lives in `docs/repository/CALL_ANALYSIS_RECONCILIATION.md`. |
+| `0010_alter_calllog_provider_agentprompt_calllog_prompt_and_more` | `AgentPrompt` model, `CallLog.prompt` FK, the fork's `CallAnalysis` (`ai_score`, `hallucination_detected`, `objection_handling_score`, `improvement_suggestions`) | At merge time the fork file collided by name and table (`crm_callanalysis`) with swapnil's incompatible `CallAnalysis` in kept `crm/0016` (rules/score/flags/llm), so it was dropped. **Since re-added cleanly (Wave 3/4): `AgentPrompt` in `crm/0017`; `CallLog.prompt` FK and the four AI-QA fields onto the single reconciled `CallAnalysis` in `crm/0018`** — the merge happened, there is no parked model. Field-level diff in `docs/repository/CALL_ANALYSIS_RECONCILIATION.md`. |
 | `0011_lead_deleted_at_lead_deleted_by_lead_is_deleted` | Fork soft-delete triple on `Lead` | Superseded by swapnil's archive design: `Lead.is_archived`/`archived_at` (kept `crm/0014`) + the `SuppressedNumber` purge path |
-| `0012_evalrun_evalresult` | `EvalRun`/`EvalResult` persistence for the eval harness | Deferred to Phase 2 with `AgentPrompt`; the ported harness (`voice/eval/*`, `manage.py eval_agent`) degrades gracefully without these models |
+| `0012_evalrun_evalresult` | `EvalRun`/`EvalResult` persistence for the eval harness | Fork file dropped at merge; **`EvalRun`/`EvalResult` since re-added in `crm/0017`** (Wave 3). The ported harness (`voice/eval/*`, `manage.py eval_agent`) also still degrades gracefully when the rows are absent. |
 
 ### Removed from `tenants` (12 files)
 
 | Fork migration | Why removed / where it went |
 |---|---|
-| `0004_tenantconfig_telnyx_fields` | Per-tenant `telnyx_api_key`/`telnyx_from_number`/`telnyx_texml_app_id`/**`telnyx_tts_voice`**. Collides with kept `tenants/0004` (see §4). Telnyx credentials are env-level in the merged code (`settings.TELNYX`: `TELNYX_API_KEY`, `TELNYX_FROM_NUMBER`, `TELNYX_TEXML_APP_ID`, `TELNYX_ACCOUNT_SID`, …); only `telnyx_tts_voice` survives per-tenant, via the kept `0004`. |
+| `0004_tenantconfig_telnyx_fields` | Per-tenant `telnyx_api_key`/`telnyx_from_number`/`telnyx_texml_app_id`/**`telnyx_tts_voice`**. Collided with kept `tenants/0004` (see §4), so the fork file was dropped; `telnyx_tts_voice` shipped via the kept `0004`. **The three per-tenant Telnyx credentials were since re-added cleanly in `tenants/0008`** (plus `telnyx_account_sid`), so per-tenant creds now coexist with the env-level `settings.TELNYX` fallbacks (`TELNYX_API_KEY`, `TELNYX_FROM_NUMBER`, `TELNYX_TEXML_APP_ID`, `TELNYX_ACCOUNT_SID`, …). |
 | `0005_subscription_monthly_email_and_more` | Built on fork `Subscription` state; the kept billing model is swapnil's `Subscription` (`tenants/0002`) with `PLAN_LIMITS` |
 | `0006_tenantconfig_voice_mode` | Speech-to-speech mode toggle — the option was removed from Settings on this branch (`4c8d2c5`); field absent from merged models |
 | `0007_tenantconfig_vad_silence_ms` | Turn-taking/VAD tuning — the fbnayem turn-taking work is a *later-phase* port; field absent from merged models |
-| `0008_tenantconfig_telnyx_account_sid` | Per-tenant Telnyx SID → env `TELNYX_ACCOUNT_SID` |
-| `0009_systemlog` | Fork `SystemLog`; kept equivalent is `AuditLog` (`tenants/0002`) |
+| `0008_tenantconfig_telnyx_account_sid` | Per-tenant Telnyx SID. Dropped at merge (then covered by env `TELNYX_ACCOUNT_SID`); **`telnyx_account_sid` since re-added per-tenant in kept `tenants/0008`** |
+| `0009_systemlog` | Fork `SystemLog`; dropped at merge (kept audit trail was `AuditLog`, `tenants/0002`). **`SystemLog` since re-added in kept `tenants/0007`** (Wave 3), alongside `AuditLog` |
 | `0010_platformsetting_gemini_api_key_and_more` / `0011_remove_platformsetting_gemini_api_key_and_more` | Add-then-remove Gemini-key experiment (net no-op pair); merged `PlatformSetting` has no such field |
 | `0012_alter_tenantconfig_agent_name` | Alter on fork field state |
-| `0013_tenantconfig_business_facts` | Fork "business facts" KB field; merged KB path is `KnowledgeSource` + `crm.KnowledgeChunk` RAG |
-| `0014_knowledgesource_content_alter_knowledgesource_kind` | Adds a `content` field the merged `KnowledgeSource` does not have |
-| `0015_enable_ai_scoring_default_on` | Data migration flipping a fork-only scoring flag |
+| `0013_tenantconfig_business_facts` | Fork "business facts" KB field; dropped at merge (KB path was `KnowledgeSource` + `crm.KnowledgeChunk` RAG). **`TenantConfig.business_facts` since re-added in kept `tenants/0009`** |
+| `0014_knowledgesource_content_alter_knowledgesource_kind` | Adds a `content` field + `kind` choices the merged `KnowledgeSource` lacked at merge time. **`KnowledgeSource.content` (and the `text`/`screenshot` `kind` choices) since re-added in kept `tenants/0009`** (pasted-text KB, Wave 3) |
+| `0015_enable_ai_scoring_default_on` | Data migration flipping a fork-only scoring flag; dropped at merge. **`TenantConfig.enable_ai_scoring` (default `True`) since re-added as a real field in kept `tenants/0009`** |
 
 ---
 
@@ -126,7 +144,13 @@ the merged `TenantConfig.telnyx_tts_voice` matches the kept migration (default
 The same collision pattern existed in `crm`: fork `crm/0010` and swapnil's `crm/0016`
 **both `CreateModel("CallAnalysis")`** — same table name `crm_callanalysis`, incompatible
 schemas — which would fail with "table already exists" (or leave whichever schema ran
-first, silently wrong for the other code path).
+first, silently wrong for the other code path). This was resolved by keeping swapnil's
+`CallAnalysis` and later **reconciling the two designs into a single model (Wave 4)**:
+`crm/0018` `AddField`s the fork's four AI-QA columns (`ai_score`,
+`hallucination_detected`, `objection_handling_score`, `improvement_suggestions`) onto the
+kept `crm_callanalysis` table, so one `CallAnalysis` now carries both the deterministic
+`rules`/`score`/`flags`/`llm` fields and the AI-QA fields (populated by
+`crm/services/call_evaluator._llm_qa`). No second table, no pending future merge.
 
 ---
 
@@ -143,15 +167,19 @@ nodes"* and suggest `--merge` — but accepting that suggestion would have produ
    swapnil `crm/0016` both create `crm_callanalysis` (§4). The merge node happily orders
    them; the database then rejects the second operation. Every fresh environment and CI
    run breaks.
-2. **Migration state ≠ `models.py`** — the fork migrations materialize `AgentPrompt`,
-   `EvalRun`, `EvalResult`, `SystemLog`, and fork-only `TenantConfig` fields that the
-   merged `models.py` deliberately does not define. The very next `makemigrations` would
-   emit destructive `RemoveField`/`DeleteModel` drift, and
-   `makemigrations --check` (our CI gate) would fail permanently.
+2. **Migration state ≠ `models.py`** — at reconciliation the fork migrations materialized
+   `AgentPrompt`, `EvalRun`, `EvalResult`, `SystemLog`, and fork-only `TenantConfig` fields
+   that the merged `models.py` did **not** define at that point. Auto-merging them would
+   have made the very next `makemigrations` emit destructive `RemoveField`/`DeleteModel`
+   drift and broken `makemigrations --check` (our CI gate). (Those models/fields have since
+   been added back **deliberately**, as clean new migrations authored against the merged
+   `models.py` — `crm/0017`, `tenants/0007..0009` — not by keeping the fork files, so the
+   tree stays drift-free.)
 3. **Irreconcilable same-name models** — two different `CallAnalysis` definitions cannot
    coexist in one app regardless of graph order; that is a *design* conflict `--merge`
-   has no vocabulary for. It required a human decision (swapnil's rules/score/flags
-   design kept; fork design recorded in `CALL_ANALYSIS_RECONCILIATION.md` for Phase 2).
+   has no vocabulary for. It required a human decision (swapnil's rules/score/flags design
+   kept; the fork's AI-QA fields folded into that same model later, in Wave 4 via
+   `crm/0018` — see §4 — with the field-level diff in `CALL_ANALYSIS_RECONCILIATION.md`).
 4. **Same-number files** (two `0004/0005/0006` in `tenants`, two `0010/0011/0012` in
    `crm`) would persist forever in the tree, breaking the numbering convention and every
    "migrate to `0005`"-style operator instruction.
@@ -163,7 +191,7 @@ features as code on top of the kept schema.
 ### Operational consequence
 
 - Databases on the **kept lineage** (swapnil trunk / this branch) upgrade in place:
-  `manage.py migrate` applies `crm 0001→0016`, `tenants 0001→0006` cleanly.
+  `manage.py migrate` applies `crm 0001→0019`, `tenants 0001→0009` cleanly.
 - Databases that ever applied the **fork chain** (dev SQLite files) are **not upgradable
   in place** — their `django_migrations` rows name files that no longer exist and their
   schema contains fork-only columns/tables. Recreate them (`migrate` into a fresh DB).
@@ -172,7 +200,7 @@ features as code on top of the kept schema.
 
 ## 6. Nullable tenant-FK state (current, deliberate)
 
-Every tenant FK on the 14 business models is **nullable** (`null=True, blank=True`,
+Every tenant FK on the 16 `crm` business models is **nullable** (`null=True, blank=True`,
 `on_delete=CASCADE`, indexed) — via `crm.models._tenant_fk()` or the equivalent explicit
 FK on `Lead`:
 
@@ -183,6 +211,7 @@ FK on `Lead`:
 | `crm/0013` | `SlotHold` |
 | `crm/0014` | `SuppressedNumber` |
 | `crm/0016` | `CallAnalysis` |
+| `crm/0017` | `AgentPrompt`, `MessageTemplate` |
 
 Why it stays nullable **for now**:
 
@@ -218,4 +247,4 @@ venv/Scripts/python.exe manage.py audit_tenant_integrity --strict    # data-leve
 
 Reference SHAs: `main=874e637` (Phase 0) · `swapnil/v1.2=81327dc` · fork tip
 `ac73cd0` (`feat/voice-agent-phase1b-complete`) · reconciliation merge `f9e95bd` ·
-`origin/merge/phase1b=fe015b3` · branch tip at time of writing `fc72893`.
+`origin/merge/phase1b=fe015b3` · branch tip at time of writing `cdd134b`.

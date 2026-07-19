@@ -1,11 +1,14 @@
 # Route Inventory (Phase 1C)
 
-Every HTTP/WebSocket entry point on `integrate/phase1b-merge` @ `fc72893`, from the four route
+Every HTTP/WebSocket entry point on `integrate/phase1b-merge` @ `cdd134b`, from the four route
 sources: `backend/config/urls.py`, `backend/api/urls.py`, `backend/tenants/urls.py` (Django, all
 mounted under `/api/` except the admin), and `backend/voice/relay_server.py` (FastAPI relay,
-served separately by uvicorn on port 8001 behind `VOICE_PUBLIC_BASE`). Parked view modules
-(`tenants/prompt_views.py`, `tenants/team_views.py`, `api/billing.py`, `api/dashboard_views.py`,
-etc.) are **not routed anywhere** — see `docs/repository/PARKED_MODULE_INVENTORY`.
+served separately by uvicorn on port 8001 behind `VOICE_PUBLIC_BASE`). The merge-recovery waves
+**routed the formerly-parked view modules**: `api/billing.py`, `api/dashboard_views.py`,
+`api/log_views.py` (wired in `backend/api/urls.py`) and `tenants/prompt_views.py`,
+`tenants/template_views.py`, `tenants/team_views.py`, `tenants/onboarding_views.py` (wired in
+`backend/tenants/urls.py`) — all are enumerated below, so this inventory is the current source of
+truth over any lingering "parked" note in `docs/repository/PARKED_MODULE_INVENTORY`.
 
 For each **public / webhook / fn_** route the table records: auth type, signature/token check,
 tenant resolution, rate limit, idempotency, side effects. Authenticated dashboard routes are
@@ -63,8 +66,22 @@ Rate limit: anon 60/min per IP (DRF default).
 | `/api/webhooks/sms-status/twilio` | `X-Twilio-Signature` (`RequestValidator`) | none — `Message` by `provider_sid` | terminal-status overwrite; unknown sid logged, never 500 | `Message.status` update |
 | `/api/webhooks/sms-status/telnyx` | Ed25519 (as above) | none — `Message` by payload `id` | same | `Message.status` update |
 | `/api/webhooks/recording/twilio` | `X-Twilio-Signature` | via `CallLog` found by **our own** `call_sid`/`lead_id` query params (stamped on the callback URL at recording start — carrier ids are not trusted for reconciliation) | skips when no CallLog match; storage no-ops if already stored | downloads `RecordingUrl` + stores on the CallLog (tenant Twilio creds for auth) |
-| `/api/webhooks/recording/telnyx` | Ed25519 | same own-params scheme | Celery `task_id="fetch-recording:telnyx:{call_sid}"` dedupes concurrent fetches; whichever of webhook/relay-backstop runs first wins, the other no-ops on `recording_file` | enqueues `fetch_telnyx_recording_task` (15s poll on a worker — keeps the webhook response prompt) |
+| `/api/webhooks/recording/telnyx` | Ed25519 | same own-params scheme | Celery `task_id="fetch-recording:telnyx:{call_sid}"` dedupes concurrent fetches; whichever of webhook/relay-backstop runs first wins, the other no-ops on `recording_file` | enqueues `fetch_telnyx_recording_task`, which pulls the finished audio from **Telnyx's native recordings API** (`GET /v2/recordings` filtered by `call_session_id`) on a worker. Telnyx auto-records at the TeXML-application level, so the relay-hangup backstop (§6 `_finalize`) is the primary Telnyx fetch path; this route is the redundant webhook trigger |
 | `/api/messages/send` | `X-Twilio-Signature` (**inbound Twilio SMS webhook**, despite the generic name) | none — `Lead` by `lead_id` (lookup unscoped; the signature is the gate — see §6) | STOP is naturally idempotent; send path enqueues a fresh SMS per call | `STOP/STOPALL/UNSUBSCRIBE/CANCEL` → `revoke_all` (all consents + DNC); otherwise `send_sms_task` |
+
+### Billing webhook (Stripe)
+
+Same public-but-signed shape as the carrier webhooks; `api/billing.py`, `AllowAny` as the DRF
+permission with the Stripe signature as the real gate.
+
+| Route | Signature check | Tenant resolution | Idempotency | Side effects |
+|---|---|---|---|---|
+| `/api/webhooks/stripe` | `Stripe-Signature` via `stripe.Webhook.construct_event` + `STRIPE_WEBHOOK_SECRET` (**400** on bad/missing signature). **No secret configured → 200 no-op** (never 500s) | `checkout.session.completed` → `Subscription` by `client_reference_id` (tenant id); `customer.subscription.updated\|deleted` → `Subscription` by `stripe_subscription_id` | replays reapply the same state (get + field write); unknown subscription/tenant → silently ignored, still 200 | stores the Stripe customer/subscription ids; on a status change maps the price id → plan and calls `Subscription.apply_plan` (`starter`/`pro`/`free`) |
+
+Note: **outbound** tenant webhooks (`TenantWebhook`, fired by `tenants.webhooks.fire_webhook` — e.g.
+the `call.quality_alert` from post-call QA) are HTTP calls **we make to the tenant**, not entry
+points, so they are out of scope for this inventory. There is no inbound tenant-webhook management
+route in `backend/tenants/urls.py`.
 
 ## 3. Mid-call function endpoints (`fn_*`) — the preserved security bugfix
 
@@ -97,7 +114,10 @@ Six routes, all `POST`. Shared wiring (regression-tested by
 Uniform pattern: `IsAuthenticated` (JWT) + `require_tenant(request)` (owner-or-membership; no
 tenant → 403 "No tenant for this account") with **every queryset explicitly filtered by that
 tenant**. Rate limit: user 600/min. No signatures. Mutations are ordinary CRUD; noteworthy
-guards/side effects called out.
+guards/side effects called out. Two deviations from the base pattern are noted per-row: some routes
+raise the bar to **`IsTenantAdmin`** (all prompt routes; team invites + members), and a few resolve
+the tenant via `request.user.memberships.first().tenant` (billing, team, onboarding) rather than
+`require_tenant`.
 
 | Group | Routes | Notes |
 |---|---|---|
@@ -107,10 +127,17 @@ guards/side effects called out.
 | Appointments | `GET/POST /api/appointments` | create books via `scheduling.create_booking` (same double-book guard) + confirmation messaging; 409 on conflict |
 | Availability | `GET /api/availability` | `_int_param` bounded-int guard (`days`≤365, `limit`≤100) — the OverflowError fix; part of the preserved bugfix set |
 | Metrics / Calendar | `GET /api/metrics`, `GET /api/calendar` | read-only aggregates; `_parse_range_param` guards range input |
+| Dashboards | `GET /api/calls/live`, `GET /api/metrics/funnel`, `GET /api/exports` | `dashboard_views`; `require_tenant`-scoped read-only. `calls/live` = active (`registered`/`ongoing`) calls; `metrics/funnel` = lead-stage funnel + conversion rates; `exports` streams a tenant-scoped CSV (`?entity=leads\|appointments\|calls`) |
+| Logs | `GET /api/logs/system`, `GET /api/logs/activity`, `GET /api/logs/calls` | `log_views`; tenant-scoped via `tenant_for_user`. A **staff** user may pass `?scope=all` (optionally `?tenant_id=`) for cross-tenant rows; `logs/system` returns raw tracebacks to staff only. Bounded `?since_hours`/`?limit` guards |
+| Billing | `POST /api/billing/checkout`, `POST /api/billing/portal` | `api/billing.py`; tenant via `memberships.first()`. Both **503** when `STRIPE_SECRET_KEY` is unset; create a Stripe Checkout / customer-portal session (Stripe API side effect, no local writes). Stripe's inbound webhook is in §2 |
 | Tasks / TimeOff | `GET/POST /api/tasks`, `GET/PATCH/DELETE /api/tasks/<pk>`, same for `/api/timeoff` | tenant-scoped CRUD |
 | Google | `GET .../google/status`, `POST .../connect`, `POST .../sync`, `POST .../disconnect` | per-user+tenant `GoogleAccount`; sync imports busy events (feeds the no-double-book port) |
 | Settings | `GET/PATCH /api/settings/agent\|telephony\|scheduling\|google`, `GET /api/settings/voices`, `GET .../voices/<provider>/<voice_id>/sample`, `GET/POST/DELETE(+sync) /api/settings/sheets*`, `GET/POST/DELETE(+rebuild) /api/settings/knowledge*` | voice ids validated against the catalog on write (render-time allowlist still applies as backstop); secrets masked on read |
-| Sandbox agent | `POST /api/agent/test/start\|turn\|end` (`tenants/test_views.py`) | in-browser test agent; sessions flagged `is_test` — test bookings are saved but **never block real availability**, and test sessions are excluded from post-call analysis |
+| Prompts (A/B) | `GET/POST /api/settings/prompts`, `GET /api/settings/prompts/report`, `GET/PUT/PATCH/DELETE /api/settings/prompts/<pk>`, `POST .../activate`, `POST .../deactivate` | `prompt_views`; **`IsTenantAdmin`**; per-tenant `AgentPrompt` versions. New versions start inactive; `activate` is exclusive by default (or a weighted A/B pool with `{"exclusive": false}`); `report` aggregates live per-version outcomes over `CallLog.prompt` — booking rate + `analysis__ai_score`/objection/hallucination |
+| Templates | `GET/POST /api/settings/templates`, `GET/PUT/PATCH/DELETE /api/settings/templates/<pk>`, `POST .../preview`, `POST .../test` | `template_views`; `require_tenant`-scoped `MessageTemplate` CRUD. `preview` renders the Django-template body with dummy context; `test` sends a real SMS via the tenant's Twilio creds and **refuses a suppressed/DNC number (409)** |
+| Team | `POST /api/team/invites`, `POST /api/team/invites/accept`, `GET /api/team/members` | `team_views`; tenant via `memberships.first()`. `invites` + `members` are **`IsTenantAdmin`**, `accept` is `IsAuthenticated`. Invite creates a 7-day `TenantInvite` + emails the link; accept consumes the token → `TenantMembership` (rejects a user who already belongs to a tenant) |
+| Onboarding | `POST /api/onboarding/wizard` | `onboarding_views`; tenant via `memberships.first()`. Writes `TenantConfig` (business/agent profile + industry-flavored prompt) and best-effort ingests the entered business facts into the knowledge base (chunk + embed) so the agent is informed from day one |
+| Sandbox agent | `POST /api/agent/test/start\|turn\|end` (`tenants/sandbox_views.py`, renamed from `test_views.py` to dodge Django's `test*.py` discovery glob) | in-browser test agent; sessions flagged `is_test` — test bookings are saved but **never block real availability**, and test sessions are excluded from post-call analysis |
 | Auth | `GET /api/auth/me` | current user + tenant |
 
 ## 5. Platform admin (staff only)
@@ -130,10 +157,10 @@ sheet polling.
 
 | Route | Method | Auth | Tenant resolution | Idempotency | Side effects |
 |---|---|---|---|---|---|
-| `/voice/twiml` | GET/POST | none (carrier fetch) | `tenant_id` param → lead's tenant → dialed number (`TenantPhoneNumber.e164`); inbound lead by caller-ID within that tenant | re-fetch renders the same XML; Telnyx recording start deduped by Celery `task_id="start-recording:telnyx:{call_sid}"` | Renders `<Connect><ConversationRelay>` markup. Guards (preserved bugfix set): `provider` allowlisted (`twilio`/`telnyx` else configured default) **before** interpolation; voice id allowlisted against the catalog (fallback + log — a live call never dies on a bad config value); `quoteattr()` on greeting/params (the `&`-in-name XML bug); Telnyx → enqueue recording-start task |
+| `/voice/twiml` | GET/POST | none (carrier fetch) | `tenant_id` param → lead's tenant → dialed number (`TenantPhoneNumber.e164`); inbound lead by caller-ID within that tenant | re-fetch renders the same XML; Telnyx recording start deduped by Celery `task_id="start-recording:telnyx:{call_sid}"` | Renders `<Connect><ConversationRelay>` markup. Guards (preserved bugfix set): `provider` allowlisted (`twilio`/`telnyx` else configured default) **before** interpolation; voice id allowlisted against the catalog (fallback + log — a live call never dies on a bad config value); `quoteattr()` on greeting/params (the `&`-in-name XML bug); Telnyx → enqueue the recording-start task, which now only marks the `CallLog` `pending` (Telnyx **auto-records** at the TeXML-application level, so no start-API call is issued — the audio is pulled at hangup, see `_finalize` / `/voice/recording-callback` below) |
 | `/voice/health` | GET | none | none | read-only | none |
 | `/voice/action` | GET/POST | none | none | pure render | `<Connect action>` target: HandoffData `transfer` → `<Dial>` with the number sanitized to `[+0-9]` only; anything else/unparseable → `<Hangup/>` (a broken payload must never leave dead air) |
-| `/voice/recording-callback` | GET/POST | none | via our own `call_sid`/`lead_id` query params (carrier payload shape deliberately ignored) | Celery `task_id="fetch-recording:telnyx:{call_sid}"` | enqueues the verified pull of the Telnyx recording |
+| `/voice/recording-callback` | GET/POST | none | via our own `call_sid`/`lead_id` query params (carrier payload shape deliberately ignored) | Celery `task_id="fetch-recording:telnyx:{call_sid}"` | enqueues `fetch_telnyx_recording_task` — the verified pull of the recording from Telnyx's native recordings API (`GET /v2/recordings` by `call_session_id`) |
 | `/voice/sample-twiml` | GET/POST | none | none | re-fetch re-arms recording (best-effort) | Twin of the Django route (§1): `twiml_safe.is_known_voice` allowlist **before** the Telnyx recording side effect; unknown → `SAFE_HANGUP` |
 | `/voice/relay` | WebSocket | none (URL issued in our own TwiML; carrier connects) | from the `setup` message's `customParameters` (`lead_id`, `tenant_id`, `provider`, `direction`) | session keyed by callSid; `_finalize` guarded by `session.ended` (runs once) | The live call: agent turns (OpenAI), tool side effects — SlotHold **hold → read-back → finalize** confirmation gate with the transactional double-book guard (`crm/services/booking.py`), DNC marking, transfer/end arming — recording start, per-turn state persistence, and on disconnect `_finalize` → `voice/postcall.save_call` (CallLog + transcript, lead re-score with DNC/callback statuses protected from being stomped, post-call SMS, analysis dispatch, Telnyx recording backstop fetch) |
 

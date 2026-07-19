@@ -31,20 +31,31 @@ We then built **`integrate/phase1b-merge`**: starting from the fork tip
 `origin/merge/phase1b` at `23bd30d` — resolving the tree to swapnil's content
 plus a 13-line CHANGELOG entry — and ported two fork differentiators on top:
 Google-Calendar-aware scheduling (`7440035`) and the wired offline eval harness
-(`fc72893`, the current tip). This branch joins both histories and carries the
-best verified state of the project: 199/200 tests (the single error is a
-Python-3.14/Django template `Context.__copy__` environment issue, not code),
-`manage.py check` clean, migration leaves `crm/0016` + `tenants/0006`.
+(`fc72893`). That `fc72893` state was the Phase 1 **starting baseline**; it
+joined both histories and carried the best verified state at the time
+(`manage.py check` clean, migration leaves `crm/0016` + `tenants/0006`, 199/200
+tests with the single error being a Python-3.14/Django template
+`Context.__copy__` environment issue, not code).
+
+Phase 1 stabilization then ran on this branch (workstreams 1A–1I,
+`13701e3`..`0c7fece`) and was **certified at `0c7fece`** by
+`PHASE_1_STABILIZATION_COMPLETION_REPORT.md` (report commit `ae09d91`), decision
+`PASS_WITH_DOCUMENTED_DEFERRED_RISKS`. Post-certification, feature-restoration
+work (Waves 1–4 + a recording-pipeline rewrite, `de74b91`..`cdd134b`) landed on
+the **same** branch, so the tip has advanced past the original certification
+point and the branch is being **re-baselined** toward promotion. As of HEAD
+`cdd134b` the migration leaves are `crm/0019` + `tenants/0009` (see
+`BRANCH_TOPOLOGY.md`, and the CI run for exact test/coverage figures).
 
 Multiple branches now claim to be "the project". A single declared source of
 truth is required before any further stabilization work.
 
 ## Decision
 
-**`integrate/phase1b-merge` (currently `fc72893`, pushed to
+**`integrate/phase1b-merge` (currently `cdd134b`, pushed to
 `new_origin/integrate/phase1b-merge`) is the authoritative branch.** All Phase 1
-work lands here. Every other branch is frozen input, historical record, or a
-promotion target.
+work — and the post-certification restoration waves that followed — lands here.
+Every other branch is frozen input, historical record, or a promotion target.
 
 Relation of every other branch to the authoritative branch:
 
@@ -87,6 +98,14 @@ Relation of every other branch to the authoritative branch:
   cherry-picked partial promotions.
 - Until that promotion, anything deployed or demonstrated is built from
   `integrate/phase1b-merge` at an identified SHA, never "latest `main`".
+- **Re-baseline note (2026-07-19):** Phase 1J certification has occurred
+  (`PASS_WITH_DOCUMENTED_DEFERRED_RISKS` at `0c7fece`, report `ae09d91`), but
+  feature-restoration Waves 1–4 + the recording rewrite (`de74b91`..`cdd134b`)
+  then landed on `integrate/phase1b-merge` **after** that point. `main` has
+  therefore **not** been promoted: the branch advanced past the certified SHA
+  and is being re-baselined (re-verified against the same floor) before
+  promotion. The promotion rule itself is unchanged — `main` moves only from a
+  certified SHA of this branch.
 
 ### Hotfix policy
 
@@ -104,8 +123,11 @@ Relation of every other branch to the authoritative branch:
 
 - One branch answers "what is the project's state": `integrate/phase1b-merge`.
   Docs, CI, and reports reference its SHAs explicitly (no vague "latest").
-- `main` remains stale (Phase 0) until 1J certification; consumers of `main`
-  must not treat it as current until then. This is deliberate.
+- `main` remains stale (Phase 0) until the re-baselined
+  `integrate/phase1b-merge` is promoted (1J certification has passed at
+  `0c7fece`, but restoration waves landed after it — see Release policy);
+  consumers of `main` must not treat it as current until then. This is
+  deliberate.
 - The fork's removed/parked material stays recoverable forever through the
   archived `ac73cd0`; nothing is lost by freezing the fork branches.
 - Re-merging from the frozen donors is prohibited, which prevents the

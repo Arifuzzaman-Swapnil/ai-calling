@@ -1,6 +1,6 @@
 # Architecture — Current State (Phase 1H)
 
-- **As of:** 2026-07-18, branch `integrate/phase1b-merge` @ `fc72893` (the authoritative
+- **As of:** 2026-07-19, branch `integrate/phase1b-merge` @ `cdd134b` (the authoritative
   branch per [ADR-001](adr/ADR-001-authoritative-branch.md)).
 - **What this is:** the single up-to-date description of every subsystem and its real
   status on this tree. Where an older document disagrees with this one, this one wins
@@ -59,6 +59,11 @@ Django and the relay share **one database and one ORM**: the relay calls
     [SECURITY_REGRESSION_NOTES.md](SECURITY_REGRESSION_NOTES.md)).
 - Django admin remains a full back-office CRM (color-coded statuses, inline call
   logs/appointments/messages).
+- Operator log capture: a `DBLogHandler` (`tenants/log_handler.py`, wired into
+  `settings.LOGGING` at WARNING+) persists application errors/warnings — including those
+  raised on the relay's asyncio thread, offloaded to a worker so the sync ORM is safe — to
+  the `SystemLog` table (`tenants/0007`), snapshotting tenant context per record and
+  surfaced read-only via `/api/logs/*` (`api/log_views.py`).
 
 ### 2. FastAPI voice relay (`backend/voice/relay_server.py`) — WORKING
 
@@ -71,7 +76,12 @@ Django and the relay share **one database and one ORM**: the relay calls
 - The live call runs over the `/voice/relay` WebSocket: buffered interim transcripts,
   final-utterance turns, barge-in/interrupt repair (text mode), tool side effects, per-turn
   state persistence, and a single guarded `_finalize` → `voice/postcall.save_call`
-  (CallLog + transcript, protected re-score, post-call SMS, analysis dispatch).
+  (CallLog + transcript, protected re-score, post-call SMS, analysis dispatch) plus — for
+  Telnyx — a post-hangup pull of the auto-recording (§13).
+- **Silence / turn-taking watchdog:** if no caller frame arrives within a window past the
+  estimated playtime of our own last line, the relay nudges once
+  (`SILENCE_NUDGE_SECONDS`, ~9s) and, on continued silence, wraps the call up
+  (`SILENCE_END_SECONDS`, ~13s) — dead air never leaves a live call hanging.
 - Safe rendering is centralized: provider allowlist before interpolation, voice-id
   allowlist, `quoteattr()` on every interpolated attribute, and the shared
   `voice/twiml_safe.py` renderer for sample TwiML (see
@@ -89,11 +99,17 @@ Django and the relay share **one database and one ORM**: the relay calls
 
 AMD (answering-machine detection) drops voicemail pickups on the self-hosted paths.
 
+Carrier credentials resolve **per-tenant first, global env as fallback**: `voice/tenancy.py`
+(`twilio_creds`, `telnyx_creds`, `telnyx_recording_creds`) reads the tenant's own
+SID/key/from-number/account-sid off `TenantConfig` (`tenants/0008` added
+`telnyx_account_sid`), so each tenant dials, records, and texts on its own carrier account.
+
 ### 4. OpenAI reasoning (`backend/voice/agent.py`, `backend/voice/tools.py`) — WORKING
 
 - Chat-completions **tool-calling loop** (sync, driven from the async relay via a
   threadpool), max 5 tool hops per turn.
-- Prompt: per-tenant `TenantConfig.agent_prompt`, else the bundled
+- Prompt, most-specific first: the call's A/B-selected active `AgentPrompt`
+  (`select_active_prompt`, §16) → per-tenant `TenantConfig.agent_prompt` → the bundled
   `backend/knowledge/agent_prompt_realestate.md`.
 - Structured tool contract: `ToolResult {status, code, user_message, data}`, pydantic arg
   schemas, per-`tool_call_id` replay cache, latency logged into the per-call decision
@@ -160,7 +176,7 @@ AMD (answering-machine detection) drops voicemail pickups on the self-hosted pat
 
 - SQLite by default in dev; `DATABASE_URL` switches to **Postgres** (what production and
   CI use — `postgres:16` service in `.github/workflows/ci.yml`).
-- Migration state: leaves `crm/0016` + `tenants/0006`, `makemigrations --check` clean —
+- Migration state: leaves `crm/0019` + `tenants/0009`, `makemigrations --check` clean —
   full DAG and the fork-migration removals in [MIGRATION_GRAPH.md](MIGRATION_GRAPH.md).
 - Redis (`REDIS_URL`, `rediss://` supported): voice-session store + Celery broker;
   in-memory fallbacks keep dev credential-free.
@@ -198,41 +214,68 @@ AMD (answering-machine detection) drops voicemail pickups on the self-hosted pat
 
 ### 13. Call recording (`backend/voice/recording.py`) — WORKING
 
-- Dedup guard, size/MIME caps, sha256 integrity, daily retention purge (beat task),
-  HTTP Range playback, per-tenant recording disclosure (`tenants/0006`).
-- S3 storage backend: config exists env-gated (`RECORDINGS_S3_*`) but is
-  **live-unverified** against a real bucket — treat as PARTIALLY IMPLEMENTED until a
-  bucket test passes.
+- **Telnyx: native recordings API.** Telnyx auto-records every call (enabled at the
+  TeXML-application level), so finished audio always lands in `GET /v2/recordings` keyed by
+  `call_session_id`. The relay's `_finalize` fires `fetch_for_session` →
+  `fetch_telnyx_recording`, which polls that endpoint (needs only the tenant's api_key —
+  no account_sid, no call-control-id), downloads the media, and stores it. `start_telnyx_recording`
+  only marks the CallLog "pending" for the UI. (The old TeXML-compat `Recordings.json` POST
+  was the wrong surface for a `<Connect><ConversationRelay>` call and is gone.)
+- **Twilio:** `start_recording` still arms recording via the Twilio REST API at call setup,
+  with the finished file delivered to the `webhooks/recording/twilio` callback.
+- `store_recording` is shared by both paths: dedup guard (idempotent when a webhook
+  redelivery races the post-hangup poll — one file), size cap (`RECORDING_MAX_MB`) +
+  content-type sanity check (a wrong/hostile URL can't store an HTML error page or fill the
+  disk), sha256 integrity on `CallLog.recording_sha256`, daily retention purge (beat task),
+  tenant-scoped HTTP Range playback (see
+  [SECURITY_REGRESSION_NOTES.md](SECURITY_REGRESSION_NOTES.md)), per-tenant recording
+  disclosure (`tenants/0006`).
+- S3-compatible object storage for all media (recordings/KB/voice samples): config exists
+  env-gated (`RECORDINGS_S3_BUCKET`, local disk by default) but is **live-unverified**
+  against a real bucket — treat that backend as PARTIALLY IMPLEMENTED until a bucket test
+  passes.
 
 ### 14. Call-quality evaluation (`backend/crm/services/call_evaluator.py` + `CallAnalysis`) — WORKING
 
 - Post-call scoring per call: 7 deterministic rules (each failure cites evidence),
-  weighted score, optional LLM layer that skips cleanly without a key; persisted on
+  weighted score, optional LLM colour layer that skips cleanly without a key; persisted on
   `CallAnalysis` (one-to-one with `CallLog`, from `crm/0016`); idempotent
   `update_or_create`.
-- **Two designs exist historically.** The fork's alternative
-  (`ai_score`/`hallucination_detected`/… written by `crm/tasks_analysis.py`) is
-  **PARKED (REFERENCE_ONLY)** on this tree; earlier claims that "`CallAnalysis` never
-  existed" were true only of swapnil's pre-merge repo. The reconciliation plan — one
-  model, one table, merge the fork's fields deliberately in Phase 2 — is
+- **The two CallAnalysis designs are now RECONCILED (Wave 4).** The single
+  `crm.models.CallAnalysis` carries BOTH the deterministic fields
+  (`rules`/`score`/`flags`/`llm`) AND the fork's LLM-QA fields — `ai_score`,
+  `hallucination_detected`, `objection_handling_score`, `improvement_suggestions` (added in
+  `crm/0018`). `call_evaluator._llm_qa` produces the QA judgment and `_maybe_quality_alert`
+  fires a `call.quality_alert` webhook + WARNING on a low score or a flagged hallucination.
+  There is no separate/parked model and no pending "future merge" — the merge HAPPENED. See
   [repository/CALL_ANALYSIS_RECONCILIATION.md](repository/CALL_ANALYSIS_RECONCILIATION.md).
 
-### 15. Offline eval harness (`backend/voice/eval/*`, `manage.py eval_agent`) — PARTIALLY IMPLEMENTED (runnable now; DB persistence deferred)
+### 15. Offline eval harness (`backend/voice/eval/*`, `manage.py eval_agent`) — WORKING (non-routed developer CLI)
 
 - A non-routed **developer CLI**: runs scripted caller scenarios against the *real*
   agent brain (`voice.agent.respond`) with no telephony, inside one rolled-back
   transaction; scores with a deterministic layer + a skeptical LLM judge; writes JSON
   scorecards to `backend/eval_results/` (a baseline is committed).
-- Deferred to Phase 2 (Agent Governance): `--prompt-id/--prompt-name` pinning raises a
-  controlled `CommandError` (needs the `AgentPrompt` model), and `EvalRun`/`EvalResult`
-  DB persistence degrades gracefully to JSON-only.
+- **DB persistence and prompt-pinning now work** (Wave 3 landed the models in `crm/0017`):
+  `report.persist_run` writes `EvalRun` + `EvalResult` rows *outside* the rolled-back
+  fixtures so a prompt version's score history is retained, and `--prompt-id/--prompt-name`
+  pins a stored `AgentPrompt` to eval a specific version. (The lazy `AgentPrompt` import in
+  `eval_agent._resolve_prompt` now resolves instead of raising `CommandError`.)
 
-### 16. Prompt versioning / A/B management — PLANNED (Phase 2)
+### 16. Prompt versioning / A/B management — WORKING
 
-- The models (`AgentPrompt`, `EvalRun`, `EvalResult`) do **not** exist on this tree.
-- Fork artifacts are parked awaiting them: `tenants/prompt_views.py` and
-  `crm/management/commands/migrate_prompts.py` (QUARANTINE — import-fail on the missing
-  model), plus the removed `Prompts.tsx` frontend page (recoverable at `ac73cd0`).
+- The models exist on this tree (Wave 3, `crm/0017`): `AgentPrompt`, `EvalRun`,
+  `EvalResult` (+ `MessageTemplate`).
+- Live A/B attribution: `agent.init_session` picks an active version via weighted
+  `select_active_prompt(tenant)`, the call is stamped with `CallLog.prompt` (FK, `crm/0018`),
+  and `tenants/prompt_views.prompt_report` aggregates real-call outcomes per version (call
+  volume, booking rate, avg AI-QA score, hallucination rate).
+- Routed CRUD (`backend/tenants/urls.py` → `settings/prompts*`):
+  list/create/detail/activate/deactivate + the report.
+- `manage.py migrate_prompts` is now **functional** (folds legacy
+  `TenantConfig.agent_prompt` text into versioned rows); it keeps a defensive lazy-import
+  guard only. The `Prompts.tsx` frontend page is still out-of-tree (recoverable at
+  `ac73cd0`; see §18).
 
 ### 17. Web-search router (`backend/crm/services/web_search.py`) — PARTIALLY IMPLEMENTED
 
@@ -251,14 +294,21 @@ AMD (answering-machine detection) drops voicemail pickups on the self-hosted pat
   LiveCalls, Logs, Prompts (see
   [repository/PARKED_MODULE_INVENTORY.md](repository/PARKED_MODULE_INVENTORY.md)).
 
-### 19. Parked multi-tenant business views — PARKED
+### 19. Multi-tenant business views — MOSTLY ROUTED (one still parked)
 
-- In-tree, unrouted, some import-broken on missing models (`Campaign*`, `TenantInvite`,
-  `MessageTemplate`, `SystemLog`, `TenantWebhook`): `tenants/{campaign,team,template,
-  onboarding}_views.py`, `api/{log_views,dashboard_views,billing}.py`,
-  `tenants/webhooks.py`, plus support modules.
-- None of it affects runtime (`manage.py check` is clean; nothing routed imports them).
-  Human summary: [PARKED_MODULES.md](PARKED_MODULES.md); authoritative per-file record:
+- **Now routed/adopted** (Wave 3; their models landed in `crm/0017` + `tenants/0007-0009`):
+  `api/{log_views,dashboard_views,billing}.py` (wired in `backend/api/urls.py` → `logs/*`,
+  `calls/live`, `metrics/funnel`, `exports`, `billing/*`, `webhooks/stripe`) and
+  `tenants/{prompt,template,team,onboarding}_views.py` (wired in `backend/tenants/urls.py`).
+  `TenantInvite`, `MessageTemplate`, `SystemLog`, `TenantWebhook`, `VoiceSample` all exist
+  now, so the old "import-broken on missing models" note no longer applies to these.
+- `tenants/webhooks.py` is wired as an **outbound** dispatcher (`fire_webhook`, called from
+  the quality-alert path in §14) and carries its own SSRF guard (reuses `voice/url_guard`);
+  it has no routed webhook-management endpoint yet.
+- **Still PARKED:** `tenants/campaign_views.py` — genuinely import-broken, it imports
+  `crm.models.Campaign`/`CampaignStep`/`LeadEnrollment`, which do **not** exist on this
+  tree. Nothing routed imports it, so `manage.py check` stays clean. Human summary:
+  [PARKED_MODULES.md](PARKED_MODULES.md); authoritative per-file record:
   [repository/PARKED_MODULE_INVENTORY.yaml](repository/PARKED_MODULE_INVENTORY.yaml).
 
 ### 20. Deployment artifacts (`backend/Dockerfile`, `docker-compose.yml`, `nginx/nginx.conf`) — PARKED
@@ -279,7 +329,7 @@ AMD (answering-machine detection) drops voicemail pickups on the self-hosted pat
 | Stale claim (where) | Truth on this tree |
 |---|---|
 | "No Realtime code exists in this repository / it lives in a separate repo" (`docs/FEATURE_MATRIX.md`, `PROJECT_PROGRESS_REPORT_FULL.md`) | `voice/realtime.py` is in-tree and PARKED. The "separate repo" was the fbnayem fork, merged at `f9e95bd`. |
-| "`CallAnalysis`/`tasks_analysis.py` never existed (built fresh in Phase 5)" | True only of swapnil's pre-merge repo. The fork's design existed and is parked here as REFERENCE_ONLY; the shipped model is `crm/0016`'s. See [repository/CALL_ANALYSIS_RECONCILIATION.md](repository/CALL_ANALYSIS_RECONCILIATION.md). |
+| "`CallAnalysis`/`tasks_analysis.py` never existed (built fresh in Phase 5)" | True only of swapnil's pre-merge repo. The two designs are now **reconciled** (Wave 4): one `crm.models.CallAnalysis` holds the deterministic fields AND the fork's `ai_score`/`hallucination_detected`/`objection_handling_score`/`improvement_suggestions` (`crm/0018`). See [repository/CALL_ANALYSIS_RECONCILIATION.md](repository/CALL_ANALYSIS_RECONCILIATION.md). |
 | Hardcoded counts ("19 backend tests", "171 tests", "13 pages", "21 models") | Snapshots of their dates. For current numbers **see the latest CI run** and `git`/`manage.py` output, not a document. |
 
 ## Document map

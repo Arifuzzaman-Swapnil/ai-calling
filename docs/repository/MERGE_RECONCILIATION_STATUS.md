@@ -1,6 +1,8 @@
 # Merge reconciliation status
 
-- **As of:** 2026-07-18, `integrate/phase1b-merge` @ `fc72893`
+- **As of:** the `fc72893` baseline; branch now at `cdd134b` (2026-07-19). This
+  document records the **reconciliation event** (the two merges and what they
+  adopted/parked/removed) at the `fc72893` Phase 1 starting baseline.
 - **Scope:** what the fork reconciliation adopted, parked, and removed; the two
   merges involved; our two ports on top. Exact SHAs and filenames only — see
   `BRANCH_TOPOLOGY.md` for the full graph and `docs/adr/ADR-001-authoritative-branch.md`
@@ -8,6 +10,20 @@
 - Per-file dispositions (adopt/quarantine/reference-only, risks, target phases)
   are workstream 1B's `PARKED_MODULE_INVENTORY.yaml`/`.md`; this document
   records the factual state the inventory classifies.
+
+> **⚠ Post-certification update (2026-07-19).** Phase 1 was certified at
+> `0c7fece` (report `ae09d91`, `PASS_WITH_DOCUMENTED_DEFERRED_RISKS`), then
+> feature-restoration **Waves 1–4 + a recording rewrite** (`de74b91`..`cdd134b`)
+> landed on the same branch. **Much of what is listed below as "parked",
+> "removed", or "not delivered yet" has since been restored, routed, or
+> reconciled** — the fork-only models were re-introduced under swapnil's
+> migration numbering (`crm/0017`, `tenants/0007`–`0009`), the parked API/tenant
+> views were routed (Wave 3), and `CallAnalysis` was reconciled into one model
+> (Wave 4). Sections below are annotated **[SUPERSEDED …]** where the `fc72893`
+> statement no longer holds at `cdd134b`; the current-state truth lives in
+> `PARKED_MODULE_INVENTORY.md`, `ROUTE_INVENTORY.md`, and
+> `CALL_ANALYSIS_RECONCILIATION.md`. The reconciliation history itself (the two
+> merges) is retained as an accurate record of how the tree got here.
 
 ## The two merges
 
@@ -60,19 +76,28 @@ resolutions.
   - `511ce49` — CI: Postgres 16 service, whole-project test discovery,
     `--shuffle`, coverage over `api,crm,tenants,voice` with a 68% gate.
 
-## Parked (in-tree, from the fork, not routed)
+## Parked (in-tree, from the fork, not routed) — at the `fc72893` baseline
 
-54 files, +7575 insertions, all introduced by `f9e95bd`. None is imported by
-runtime code or reachable from any URL route, with the single exception noted
-under "Our two ports" (the eval harness is now a runnable *dev tool*, still not
-routed).
+> **[SUPERSEDED at `cdd134b`]** This inventory describes the parked state at
+> `fc72893`. Restoration Wave 3 (`b82edec`..`381ae60`) has since **routed and
+> adopted** several of these: `api/billing.py`, `api/dashboard_views.py`,
+> `api/log_views.py` (wired in `backend/api/urls.py`) and
+> `tenants/prompt_views.py`, `tenants/onboarding_views.py` (wired in
+> `backend/tenants/urls.py`), plus `migrate_prompts` (now functional). See
+> `ROUTE_INVENTORY.md`/`PARKED_MODULE_INVENTORY.md` for the current per-file
+> disposition. The list below is retained as the merge-time record.
+
+54 files, +7575 insertions, all introduced by `f9e95bd`. At the `fc72893`
+baseline, none was imported by runtime code or reachable from any URL route,
+with the single exception noted under "Our two ports" (the eval harness is now a
+runnable *dev tool*, still not routed at `fc72893`).
 
 **Backend source (33 files):**
 
 | Area | Files |
 |---|---|
-| Parked API views | `backend/api/billing.py`, `backend/api/dashboard_views.py`, `backend/api/log_views.py` |
-| Parked tenant views | `backend/tenants/{campaign,onboarding,prompt,team,template}_views.py` |
+| Parked API views | `backend/api/billing.py`, `backend/api/dashboard_views.py`, `backend/api/log_views.py` — **all ROUTED since Wave 3** (`api/urls.py`) |
+| Parked tenant views | `backend/tenants/{campaign,onboarding,prompt,team,template}_views.py` — `onboarding_views`, `prompt_views`, `team_views`, `template_views` **ROUTED since Wave 3** (`tenants/urls.py`) |
 | Tenant support modules | `backend/tenants/{fixtures,log_handler,logctx,permissions,webhooks}.py` |
 | Tenant commands | `backend/tenants/management/commands/{purge_system_logs,seed_demo_tenants}.py` |
 | CRM analysis/support | `backend/crm/tasks_analysis.py`, `backend/crm/services/extract.py`, `backend/crm/utils/tzfmt.py` |
@@ -91,15 +116,23 @@ routed).
 `docs/runbooks.md`, `docs/task.md`, `docs/walkthrough.md`, and
 `docs/business/{customer_onboarding_checklist,help_center,pricing_and_packaging,sales_deck,sales_offer,support_playbook}.md`.
 
-**Known constraints on the parked code** (why it is parked, not routed):
-`voice/realtime.py` imports `from voice import agent, state, tenancy, tools` —
-those modules are now v1.2's implementations, so it needs a real port;
-`tenants/prompt_views.py` and `crm/management/commands/migrate_prompts.py` need
-the fork's `AgentPrompt` model, whose migration was removed (below); the fork's
-`CallAnalysis` design (ai_score/hallucination fields, `crm/tasks_analysis.py`)
-differs from the adopted `crm/0016` `CallAnalysis` (rules/score/flags) and must
-be reconciled before adoption. Do not route parked views and do not create
-stand-in models to satisfy their imports.
+**Known constraints on the parked code, at the `fc72893` baseline** (why it was
+parked, not routed): `voice/realtime.py` imports
+`from voice import agent, state, tenancy, tools` — those modules are now v1.2's
+implementations, so it needs a real port; `tenants/prompt_views.py` and
+`crm/management/commands/migrate_prompts.py` need the fork's `AgentPrompt` model,
+whose migration was removed (below); the fork's `CallAnalysis` design
+(ai_score/hallucination fields, `crm/tasks_analysis.py`) differs from the adopted
+`crm/0016` `CallAnalysis` (rules/score/flags) and must be reconciled before
+adoption.
+
+> **[SUPERSEDED at `cdd134b`]** Most of these constraints have been resolved:
+> `AgentPrompt` was re-introduced under `crm/0017` (Wave 3), so `prompt_views.py`
+> is routed and `migrate_prompts` is functional; `CallAnalysis` was **reconciled
+> into a single model** carrying both the deterministic fields *and*
+> ai_score/hallucination_detected/objection_handling_score/improvement_suggestions
+> (`crm/0018`, Wave 4 — `e026109`), populated by `call_evaluator._llm_qa`. Only
+> `voice/realtime.py` remains parked/unrouted (Phase 3, intent-dependent).
 
 ## Removed by the reconciliation (all recoverable from `ac73cd0`)
 
@@ -110,10 +143,17 @@ the common ancestor `3545168`), then each added its own continuations. Applying
 both sets is impossible — **both forks' `tenants/0004` add
 `telnyx_tts_voice` to `tenantconfig`**, and `makemigrations --merge` cannot fix
 a duplicate-column collision. The fork's continuations were therefore removed;
-swapnil's numbering is canonical, and the sole leaves are
-`crm/0016_calllog_prompt_version_calllog_trace_callanalysis` +
-`tenants/0006_tenantconfig_recording_disclosure` (verified against the working
-tree).
+swapnil's numbering is canonical, and at the `fc72893` baseline the sole leaves
+were `crm/0016_calllog_prompt_version_calllog_trace_callanalysis` +
+`tenants/0006_tenantconfig_recording_disclosure`.
+
+> **[SUPERSEDED at `cdd134b`]** Wave 3 re-introduced the fork-only models as
+> **new** migrations under swapnil's canonical numbering, so the leaves have
+> since advanced to `crm/0019_calllog_transcript_turns` +
+> `tenants/0009_knowledgesource_content_tenant_is_agency_and_more` (new:
+> `crm/0017`–`0019`, `tenants/0007`–`0009`). The duplicate-column collision that
+> forced the removal does **not** recur, because these are fresh forward
+> migrations, not the fork's removed files.
 
 Removed from `backend/crm/migrations/` (3):
 
@@ -140,11 +180,19 @@ Removed from `backend/tenants/migrations/` (12):
 0015_enable_ai_scoring_default_on.py
 ```
 
-Consequence: the fork-only models these migrations created (`AgentPrompt`,
-`EvalRun`, `EvalResult`, `SystemLog`, lead soft-delete fields, `voice_mode`,
-etc.) **do not exist in the authoritative schema**. Parked code that imports
-them stays parked until a future phase re-introduces the models deliberately
-(Phase 2 per the Phase 1 plan).
+Consequence (at `fc72893`): the fork-only models these migrations created
+(`AgentPrompt`, `EvalRun`, `EvalResult`, `SystemLog`, lead soft-delete fields,
+`voice_mode`, etc.) did **not** exist in the authoritative schema, and parked
+code that imported them stayed parked.
+
+> **[SUPERSEDED at `cdd134b`]** Wave 3 (`b82edec`, `c999504`) **re-introduced**
+> these models deliberately — `AgentPrompt`, `MessageTemplate`, `EvalRun`,
+> `EvalResult` (`crm/0017`) and `SystemLog`, `TenantInvite`, `TenantWebhook`,
+> `VoiceSample`, plus `TenantConfig.telnyx_account_sid` and
+> `KnowledgeSource.content` (`tenants/0007`–`0009`) — so they now exist in the
+> authoritative schema and the dependent views/commands are routed and
+> functional. This was the "Phase 2 / future phase" work referenced here,
+> brought forward into the post-certification restoration waves.
 
 ### Fork test packages (3)
 
@@ -194,29 +242,47 @@ git show ac73cd0 --stat            # full list of what the fork contained
    AgentPrompt model, which isn't present on this branch yet") instead of
    crashing on import. Results persist to `backend/eval_results/` JSON, not the
    DB. Full harness adoption (models, `--prompt-id` A/B pinning, DB-persisted
-   runs) is deferred to Phase 2.
+   runs) is deferred to Phase 2. **[SUPERSEDED at `cdd134b`]** — `AgentPrompt`,
+   `EvalRun`, and `EvalResult` were re-introduced in Wave 3 (`crm/0017`), so the
+   pin path no longer degrades to a `CommandError`; A/B prompt selection is wired
+   in `voice/agent.select_active_prompt` with per-version outcome reporting via
+   `tenants/prompt_views.prompt_report`.
 
-## Not delivered yet (deliberately deferred, with owners in the Phase 1 plan)
+## Deferred at `fc72893` — now mostly delivered post-certification
 
-- **Realtime voice** (`voice/realtime.py`): parked, unrouted, needs porting to
-  v1.2's `voice.agent/state/tools` — Phase 3, after revisiting intent.
-- **`AgentPrompt`/`EvalRun`/`EvalResult` models**: absent; `prompt_views.py`,
-  `migrate_prompts.py`, and `--prompt-id` pinning are non-functional until
-  Phase 2.
-- **CallAnalysis reconciliation**: one model exists (v1.2's, from `crm/0016`);
-  the field/behavior diff against the fork design is workstream 1C's
-  `CALL_ANALYSIS_RECONCILIATION.md`. No second model will be created.
+The list below was "not delivered yet" at the `fc72893` baseline. Status as of
+`cdd134b` (Waves 1–4) is marked inline:
+
+- **Realtime voice** (`voice/realtime.py`): **still deferred.** Parked, unrouted,
+  needs porting to v1.2's `voice.agent/state/tools` — Phase 3, after revisiting
+  intent (the speech-to-speech Settings option remains removed).
+- **`AgentPrompt`/`EvalRun`/`EvalResult` models**: **DELIVERED (Wave 3,
+  `crm/0017`).** The models exist; `prompt_views.py` is routed, `migrate_prompts`
+  is functional, and A/B prompt selection is wired
+  (`voice/agent.select_active_prompt` + `CallLog.prompt` FK).
+- **CallAnalysis reconciliation**: **DELIVERED (Wave 4, `crm/0018`,
+  `e026109`).** The single `crm.models.CallAnalysis` now carries **both** the
+  deterministic fields (rules/score/flags/llm) and
+  ai_score/hallucination_detected/objection_handling_score/improvement_suggestions,
+  populated by `call_evaluator._llm_qa`. No second model exists — the merge
+  happened (see `CALL_ANALYSIS_RECONCILIATION.md`).
 - **Doc drift repair** (e.g. `docs/FEATURE_MATRIX.md`'s claims that
   CallAnalysis/`tasks_analysis.py` "never existed" and that Realtime "lives in a
-  separate repo" — both existed in the fork, which *is* that repo): workstream 1H.
+  separate repo" — both existed in the fork, which *is* that repo):
+  **DELIVERED (workstream 1H, `eceae17`).**
 
-## Verification snapshot at `fc72893`
+## Verification snapshot at `cdd134b`
 
 - `git status` clean; branch pushed (`new_origin/integrate/phase1b-merge` =
-  `fc72893`, live-verified 2026-07-18).
-- Migration leaves: `crm/0016`, `tenants/0006`; `makemigrations --check` clean.
-- Tests: **199/200** — the single error is a Python-3.14/Django template
-  `Context.__copy__` environment issue, not a code defect (workstream 1E
-  records the Python-version pin decision).
-- Security behavior floor from `fe015b3` intact (its regression tests are part
-  of the 199 passing).
+  `cdd134b`, verified 2026-07-19).
+- Migration leaves: `crm/0019_calllog_transcript_turns`,
+  `tenants/0009_knowledgesource_content_tenant_is_agency_and_more` (were
+  `crm/0016` / `tenants/0006` at the `fc72893` baseline).
+- Tests: green on the CI gate (68% coverage floor). At the `0c7fece`
+  certification baseline the completion report recorded 244/245 passing — the
+  single non-pass is the Python-3.14/Django template `Context.__copy__`
+  environment issue, not a code defect (passes on 3.12/3.13). Restoration waves
+  added further tests; see the CI run for the exact count at `cdd134b`.
+- Security behavior floor from `fe015b3` intact (strengthened by workstream 1G's
+  `fn_appointment_booking` idempotency + fail-closed tenant resolution); its
+  regression tests remain part of the passing suite.
