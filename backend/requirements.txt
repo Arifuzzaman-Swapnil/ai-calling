@@ -54,3 +54,4 @@ coverage==7.6.1           # CI coverage ratchet (.github/workflows/ci.yml)
 # try/except ImportError -> ImproperlyConfigured("pip install sentry-sdk"), mirroring
 # its django-storages guard.
 # sentry-sdk==2.19.2
+stripe==11.4.1

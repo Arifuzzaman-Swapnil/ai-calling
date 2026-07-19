@@ -13,13 +13,26 @@ def fire_webhook(tenant, event_type: str, payload: dict):
     Fires registered webhooks for a tenant matching the event_type.
     Uses a celery task in production, but we can do it sync or spawn a thread for MVP.
     """
-    webhooks = TenantWebhook.objects.filter(tenant=tenant, is_active=True)
-    
+    import threading
+
+    if tenant is None:
+        return
+    webhooks = list(TenantWebhook.objects.filter(tenant=tenant, is_active=True))
     for wh in webhooks:
         if not wh.event_types or event_type in wh.event_types or "*" in wh.event_types:
-            _dispatch_webhook(wh, event_type, payload)
+            # Deliver off the caller's thread so a slow/hanging endpoint never blocks call teardown.
+            threading.Thread(target=_dispatch_webhook, args=(wh, event_type, payload), daemon=True).start()
 
 def _dispatch_webhook(webhook: TenantWebhook, event_type: str, payload: dict):
+    # SSRF guard: never POST to a private/loopback/link-local address (a tenant could point a
+    # webhook at an internal service). Reuses the KB URL guard.
+    from voice.url_guard import is_safe_public_url
+
+    ok, reason = is_safe_public_url(webhook.url)
+    if not ok:
+        logger.error("Webhook %s blocked by SSRF guard: %s (%s)", event_type, webhook.url, reason)
+        return
+
     data = json.dumps({
         "event_type": event_type,
         "payload": payload

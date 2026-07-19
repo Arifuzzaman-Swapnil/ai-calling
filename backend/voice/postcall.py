@@ -121,6 +121,19 @@ def save_call(session):
                 db_transaction.on_commit(lambda: analyze_call_task.delay(call_log.id))
         except Exception:
             logger.exception("analysis dispatch failed for call %s", call_log.id)
+
+    # Outbound webhook: notify the tenant's registered endpoints the call finished (best-effort).
+    try:
+        from tenants.webhooks import fire_webhook
+
+        fire_webhook(getattr(call_log, "tenant", None), "call.completed", {
+            "call_id": call_log.id,
+            "lead_id": getattr(lead, "id", None),
+            "disposition": getattr(call_log, "disposition", "") or "",
+            "summary": summary or "",
+        })
+    except Exception:
+        logger.exception("webhook dispatch failed for call %s", call_log.id)
     logger.info("Voice call saved for lead %s (disposition=%s)", lead.id, disposition)
 
 

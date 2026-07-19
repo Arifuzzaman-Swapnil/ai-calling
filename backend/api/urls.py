@@ -1,6 +1,6 @@
 from django.urls import path
 
-from api import dashboard_views, log_views, views
+from api import billing, dashboard_views, log_views, views
 
 urlpatterns = [
     path("health", views.health, name="health"),
@@ -45,6 +45,11 @@ urlpatterns = [
     path("calls/live", dashboard_views.live_calls, name="live-calls"),
     path("metrics/funnel", dashboard_views.funnel_metrics, name="funnel-metrics"),
     path("exports", dashboard_views.export_csv, name="exports"),
+
+    # ── Stripe billing (refuses cleanly when STRIPE_SECRET_KEY is unset) ──
+    path("billing/checkout", billing.checkout_session, name="billing-checkout"),
+    path("billing/portal", billing.customer_portal, name="billing-portal"),
+    path("webhooks/stripe", billing.stripe_webhook, name="stripe-webhook"),
 
     path("appointments", views.AppointmentListCreateView.as_view(), name="appointments"),
     path("availability", views.availability, name="availability"),

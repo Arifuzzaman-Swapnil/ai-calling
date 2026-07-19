@@ -178,6 +178,12 @@ DEFAULT_FROM_EMAIL = env(
 # Public dashboard base URL — used to build links in emails (team invites, etc.).
 FRONTEND_URL = env("FRONTEND_URL", default="http://localhost:5173")
 
+# Stripe billing (optional — endpoints refuse cleanly when the secret key is blank).
+STRIPE_SECRET_KEY = env("STRIPE_SECRET_KEY", default="")
+STRIPE_WEBHOOK_SECRET = env("STRIPE_WEBHOOK_SECRET", default="")
+STRIPE_STARTER_PRICE_ID = env("STRIPE_STARTER_PRICE_ID", default="")
+STRIPE_PRO_PRICE_ID = env("STRIPE_PRO_PRICE_ID", default="")
+
 REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "DEFAULT_PARSER_CLASSES": [
