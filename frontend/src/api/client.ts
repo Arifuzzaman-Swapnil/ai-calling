@@ -374,6 +374,12 @@ export const api = {
     fd.append("url", url);
     return http.post("/settings/knowledge", fd).then((r) => r.data);
   },
+  addKnowledgeText: (text: string, title?: string) => {
+    const fd = new FormData();
+    fd.append("text", text);
+    if (title) fd.append("title", title);
+    return http.post("/settings/knowledge", fd).then((r) => r.data);
+  },
   addKnowledgeFile: (file: File) => {
     const fd = new FormData();
     fd.append("file", file);

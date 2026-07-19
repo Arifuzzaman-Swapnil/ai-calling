@@ -46,8 +46,14 @@ def knowledge(request):
     if request.method == "POST":
         upload = request.FILES.get("file")
         url = (request.data.get("url") or "").strip()
+        text = (request.data.get("text") or "").strip()
 
-        if upload:
+        if text:
+            src = KnowledgeSource.objects.create(
+                tenant=tenant, kind="text", content=text,
+                title=(request.data.get("title") or "Pasted text").strip()[:255], status="pending",
+            )
+        elif upload:
             kind = extract.kind_for_filename(upload.name)
             if not kind:
                 return Response({"error": "Unsupported file type. Use PDF, DOCX, MD, or TXT."},

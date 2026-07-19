@@ -41,6 +41,7 @@ function KnowledgeCard() {
   const toast = useToast();
   const { data, isLoading } = useQuery({ queryKey: ["knowledge"], queryFn: api.getKnowledge });
   const [url, setUrl] = useState("");
+  const [text, setText] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: ["knowledge"] });
 
@@ -48,6 +49,11 @@ function KnowledgeCard() {
     mutationFn: () => api.addKnowledgeUrl(url),
     onSuccess: () => { setUrl(""); refresh(); toast.success("Source added"); },
     onError: () => toast.error("Couldn’t add URL"),
+  });
+  const addText = useMutation({
+    mutationFn: () => api.addKnowledgeText(text),
+    onSuccess: () => { setText(""); refresh(); toast.success("Text added — rebuild to index it"); },
+    onError: () => toast.error("Couldn’t add text"),
   });
   const addFile = useMutation({
     mutationFn: (f: File) => api.addKnowledgeFile(f),
@@ -107,6 +113,13 @@ function KnowledgeCard() {
           onChange={(e) => { const f = e.target.files?.[0]; if (f) addFile.mutate(f); e.target.value = ""; }} />
         <button className="btn-outline" disabled={addFile.isPending} onClick={() => fileRef.current?.click()}>
           <Upload className="h-4 w-4" /> {addFile.isPending ? "Uploading…" : "Upload PDF / DOCX"}
+        </button>
+      </div>
+      <div className="space-y-2">
+        <textarea className="textarea min-h-[80px] text-sm" placeholder="Or paste text — services, hours, FAQ…"
+          value={text} onChange={(e) => setText(e.target.value)} />
+        <button className="btn-outline" disabled={!text.trim() || addText.isPending} onClick={() => addText.mutate()}>
+          <Plus className="h-4 w-4" /> Add pasted text
         </button>
       </div>
 

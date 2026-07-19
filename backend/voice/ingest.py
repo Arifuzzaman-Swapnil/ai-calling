@@ -66,6 +66,14 @@ def _gather_for_tenant(tenant, include_default_files=False) -> tuple[list[tuple[
                 src.status = (f"ingested ({len(pages)} pages)" if total
                               else "error: little text — JS-rendered site? Add a PDF/FAQ instead")
                 src.chunks = total
+            elif src.kind == "text":
+                # Pasted-text source: the content IS the text — no extraction needed.
+                text = (src.content or "").strip()
+                chunks = rag.chunk_text(text) if text else []
+                for ch in chunks:
+                    items.append((label, src.title or label, ch))
+                src.status = "ingested" if chunks else "error: empty text"
+                src.chunks = len(chunks)
             else:
                 fileobj = src.file.open("rb") if src.file else None
                 text = extract.extract_source(kind=src.kind, fileobj=fileobj, url=src.url)
