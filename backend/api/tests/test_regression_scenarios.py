@@ -95,8 +95,12 @@ class Scenario02ExcludeThenRestoreMondayTests(TestCase):
                 s.astimezone(scheduling._resolve_tz("America/New_York")).weekday(), 0)
 
         _clear_scheduling_preference(session, field="excluded_weekdays")
+        # limit must be high enough to return every slot in the 21-day window, otherwise a run
+        # that starts late in the week fills the cap on Tue-Fri and never reaches a Monday — a
+        # date-relative flake. 21 days always contains 3 Mondays, so an ample cap makes this
+        # deterministic regardless of what weekday the test happens to run on.
         slots = scheduling.get_slots(EventType.GENERAL, "America/New_York", now,
-                                     now + timedelta(days=21), limit=50, tenant=tenant,
+                                     now + timedelta(days=21), limit=1000, tenant=tenant,
                                      **_preference_kwargs(session))
         weekdays = {s.astimezone(scheduling._resolve_tz("America/New_York")).weekday()
                     for s in slots}
