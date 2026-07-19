@@ -77,16 +77,37 @@ def _start_twilio_recording(session) -> bool:
     return True
 
 
-def start_telnyx_recording(call_sid: str, lead_id=None) -> None:
+def _remember_telnyx_account_sid(tenant, account_sid: str) -> None:
+    """Persist the AccountSid Telnyx supplied on the TeXML request onto the tenant config (once,
+    only if unset) so a later recording fetch — which has no request to read it from — resolves it."""
+    try:
+        cfg = getattr(tenant, "config", None)
+        if cfg is not None and account_sid and not cfg.telnyx_account_sid:
+            cfg.telnyx_account_sid = account_sid
+            cfg.save(update_fields=["telnyx_account_sid"])
+    except Exception:
+        pass
+
+
+def start_telnyx_recording(call_sid: str, lead_id=None, tenant_id=None, account_sid_hint: str = "") -> None:
     """Start recording a live Telnyx call. `call_sid` MUST be the `v3:…` TeXML CallSid —
     from either the TeXML-fetch form (inbound + outbound, the relay's /voice/twiml handler)
     or the dial response — NOT the websocket setup callSid (a UUID Telnyx rejects with 422).
     Called in a thread from the TwiML handler; never raises."""
     try:
-        cfg = settings.TELNYX
-        api_key, account_sid = cfg.get("API_KEY", ""), cfg.get("ACCOUNT_SID", "")
+        from voice import tenancy
+
+        tenant = tenancy.resolve_tenant(tenant_id) if tenant_id else None
+        if tenant is None:
+            _cl = find_call_log("telnyx", call_sid, lead_id=lead_id)
+            tenant = getattr(_cl, "tenant", None)
+        api_key, account_sid = tenancy.telnyx_recording_creds(tenant, account_sid_hint)
         if not (api_key and account_sid):
+            logger.warning("Telnyx recording skipped for %s: no api_key/account_sid resolved "
+                           "(configure Telnyx in Settings -> Telephony)", call_sid)
             return
+        if account_sid_hint:
+            _remember_telnyx_account_sid(tenant, account_sid)
         # TeXML's Recordings sub-resource mirrors Twilio's Compatibility API. {account_sid}
         # is the Telnyx ACCOUNT sid (settings.TELNYX ACCOUNT_SID) — confirmed by decoding a
         # live TeXML fetch request; the TeXML app/connection id silently fails here.
@@ -130,7 +151,7 @@ def find_call_log(provider: str, call_sid: str, lead_id=None):
             .order_by("-created_at").first())
 
 
-def fetch_telnyx_recording(call_sid: str, lead_id=None, timeout_s: int = 60) -> None:
+def fetch_telnyx_recording(call_sid: str, lead_id=None, timeout_s: int = 60, tenant_id=None) -> None:
     """Pull a finished Telnyx recording: poll the TeXML Recordings list for this call and
     download the mp3 once it appears. `call_sid` must be the `v3:…` TeXML CallSid. Fired
     from the relay's /voice/recording-callback (Telnyx says it's ready) and as a
@@ -142,9 +163,15 @@ def fetch_telnyx_recording(call_sid: str, lead_id=None, timeout_s: int = 60) -> 
     import time
 
     try:
-        cfg = settings.TELNYX
-        api_key, account_sid = cfg.get("API_KEY", ""), cfg.get("ACCOUNT_SID", "")
+        from voice import tenancy
+
+        tenant = tenancy.resolve_tenant(tenant_id) if tenant_id else None
+        if tenant is None:
+            _cl = find_call_log("telnyx", call_sid, lead_id=lead_id)
+            tenant = getattr(_cl, "tenant", None)
+        api_key, account_sid = tenancy.telnyx_recording_creds(tenant)
         if not (api_key and account_sid):
+            logger.warning("Telnyx recording fetch skipped for %s: no api_key/account_sid", call_sid)
             return
         url = f"https://api.telnyx.com/v2/texml/Accounts/{account_sid}/Calls/{call_sid}/Recordings.json"
         headers = {"Authorization": f"Bearer {api_key}"}
@@ -212,13 +239,13 @@ from celery import shared_task  # noqa: E402
 
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=10)
-def start_telnyx_recording_task(self, call_sid: str, lead_id=None):
-    start_telnyx_recording(call_sid, lead_id)
+def start_telnyx_recording_task(self, call_sid: str, lead_id=None, tenant_id=None, account_sid_hint: str = ""):
+    start_telnyx_recording(call_sid, lead_id, tenant_id=tenant_id, account_sid_hint=account_sid_hint)
 
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=10)
-def fetch_telnyx_recording_task(self, call_sid: str, lead_id=None, timeout_s: int = 60):
-    fetch_telnyx_recording(call_sid, lead_id=lead_id, timeout_s=timeout_s)
+def fetch_telnyx_recording_task(self, call_sid: str, lead_id=None, timeout_s: int = 60, tenant_id=None):
+    fetch_telnyx_recording(call_sid, lead_id=lead_id, timeout_s=timeout_s, tenant_id=tenant_id)
 
 
 @shared_task(bind=True, max_retries=3, default_retry_delay=10)

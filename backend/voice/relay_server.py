@@ -182,12 +182,14 @@ async def twiml(request: Request):
     to_number = request.query_params.get("To", "")
     from_number = request.query_params.get("From", "")
     call_sid = request.query_params.get("CallSid", "")
-    if not to_number or not from_number or not call_sid:
+    account_sid = request.query_params.get("AccountSid", "")
+    if not to_number or not from_number or not call_sid or not account_sid:
         try:
             form = await request.form()
             to_number = to_number or form.get("To", "") or ""
             from_number = from_number or form.get("From", "") or ""
             call_sid = call_sid or form.get("CallSid", "") or ""
+            account_sid = account_sid or form.get("AccountSid", "") or ""
         except Exception:
             pass
     xml, resolved_lead_id = await asyncio.to_thread(
@@ -203,7 +205,7 @@ async def twiml(request: Request):
 
         await asyncio.to_thread(
             start_telnyx_recording_task.apply_async,
-            args=(call_sid, resolved_lead_id),
+            args=(call_sid, resolved_lead_id, tenant_id, account_sid),
             task_id=f"start-recording:telnyx:{call_sid}",
         )
     return Response(content=xml, media_type="text/xml")

@@ -120,6 +120,21 @@ def telnyx_creds(tenant):
     return t.get("API_KEY", ""), t.get("FROM_NUMBER", ""), t.get("TEXML_APP_ID", "")
 
 
+def telnyx_recording_creds(tenant, account_sid_hint: str = ""):
+    """(api_key, account_sid) for Telnyx call recording, resolved per-tenant with fallbacks:
+    api_key   = tenant's telnyx_api_key → global TELNYX API_KEY
+    account_sid = tenant's telnyx_account_sid → the AccountSid Telnyx sent on the TeXML fetch
+                  (account_sid_hint) → global TELNYX ACCOUNT_SID.
+    The TeXML Recordings API needs the ACCOUNT sid; Telnyx supplies it on every TeXML request,
+    so a tenant that configured only its API key still records."""
+    cfg = config_for(tenant)
+    t = settings.TELNYX
+    api_key = (getattr(cfg, "telnyx_api_key", "") if cfg else "") or t.get("API_KEY", "")
+    account_sid = ((getattr(cfg, "telnyx_account_sid", "") if cfg else "")
+                   or account_sid_hint or t.get("ACCOUNT_SID", ""))
+    return api_key, account_sid
+
+
 def telnyx_voice(tenant) -> str:
     """ConversationRelay TTS voice for Telnyx (Telnyx voice ids), tenant override else global."""
     cfg = config_for(tenant)
