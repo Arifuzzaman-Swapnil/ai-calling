@@ -38,6 +38,9 @@ google-auth-oauthlib==1.2.1
 celery==5.4.0
 redis==5.0.7
 
+# Error tracking (optional; only imported when SENTRY_DSN is set — config/settings.py).
+sentry-sdk==2.14.0
+
 # Prod DB (dev uses SQLite by default)
 psycopg2-binary==2.9.9
 

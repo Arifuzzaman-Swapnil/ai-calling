@@ -318,6 +318,16 @@ class CallLog(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            # One CallLog per provider call id (Phase 2, 2B / finding #6). Conditional so the
+            # many legitimate blank ids (inbound/relay-created logs) aren't collapsed. Makes
+            # retell_webhook's update_or_create(retell_call_id=...) race-safe on duplicate delivery.
+            models.UniqueConstraint(
+                fields=["retell_call_id"],
+                condition=~models.Q(retell_call_id=""),
+                name="uniq_calllog_retell_call_id",
+            ),
+        ]
 
     def __str__(self):
         return f"Call {self.retell_call_id or self.pk} ({self.status})"
@@ -354,6 +364,12 @@ class Appointment(models.Model):
 
     class Meta:
         ordering = ["-start_time"]
+        indexes = [
+            # Hot availability query: _booked_intervals / is_free / create_booking filter
+            # status + start_time range per tenant on every slot check (Phase 2, 2B).
+            models.Index(fields=["tenant", "status", "start_time"],
+                         name="idx_appt_tenant_status_start"),
+        ]
 
     def __str__(self):
         return f"{self.event_type} for {self.lead_id} @ {self.start_time}"
@@ -396,6 +412,10 @@ class SlotHold(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            # Active-hold cancel filter (booking.py) + future expiry sweep (Phase 2, 2B/2F).
+            models.Index(fields=["status", "expires_at"], name="idx_slothold_status_expires"),
+        ]
 
     def __str__(self):
         return f"SlotHold<{self.status} {self.event_type} for lead {self.lead_id} @ {self.start_time}>"

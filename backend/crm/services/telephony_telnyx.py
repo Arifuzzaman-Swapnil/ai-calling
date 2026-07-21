@@ -88,7 +88,7 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
     call_log = CallLog.objects.create(tenant=tenant, lead=lead, retell_call_id=f"telnyx:{call_id}",
                                       provider="telnyx", call_type=call_type, status="ongoing",
                                       script=call_script)
-    usage.record(tenant, "call", 1, call_log=call_log)
+    usage.record(tenant, "call", 1, call_log=call_log, external_ref=f"call:{call_log.id}")
     from tenants import audit
 
     audit.log("call.started", tenant=tenant, target_type="lead", target_id=lead.id,

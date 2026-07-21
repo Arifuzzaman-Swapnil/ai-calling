@@ -14,6 +14,7 @@ DRF endpoints bridging Retell AI ↔ our CRM (spec §14).
 import logging
 from datetime import datetime, timedelta
 
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import generics, status
@@ -59,7 +60,7 @@ from crm.services import booking, google_calendar, scheduling
 from crm.services.lead_score import score_lead
 from crm.services.retell import trigger_outbound_call
 from crm.utils.consent import revoke_all
-from crm.utils.dedupe import find_recent_duplicate
+from crm.utils.dedupe import advisory_phone_lock, find_recent_duplicate
 from crm.utils.validate import infer_timezone, normalize_email, normalize_phone
 from templates_sms.messages import render as render_sms
 
@@ -161,41 +162,49 @@ def leads_intake(request):
     if not phone:
         return Response({"error": "invalid phone number"}, status=status.HTTP_400_BAD_REQUEST)
 
-    # Duplicate guard (spec §3): reuse a very recent lead instead of re-creating.
-    existing = find_recent_duplicate(phone, within_hours=24, tenant=tenant)
+    # Duplicate guard (spec §3) + suppression + create, serialized per (tenant, phone) so two
+    # simultaneous intakes for the same number can't both miss the dedupe and both insert
+    # (Phase 2, 2B). The advisory lock is Postgres-only (no-op on SQLite dev) and releases when
+    # the atomic block commits; the 24h rolling-window dedupe semantics are unchanged.
+    from crm.models import SuppressedNumber
+
+    existing = None
+    suppressed = False
+    lead = None
+    with transaction.atomic():
+        with advisory_phone_lock(tenant, phone):
+            existing = find_recent_duplicate(phone, within_hours=24, tenant=tenant)
+            if existing is None:
+                # Suppression check (Part P1.11): a purged DNC number re-entering via any intake
+                # path is created as DNC-from-birth with every consent stripped — never dialable.
+                suppressed = SuppressedNumber.is_suppressed(phone, tenant=tenant)
+                lead = Lead.objects.create(
+                    tenant=tenant,
+                    first_name=data["first_name"],
+                    last_name=data["last_name"],
+                    phone=phone,
+                    email=normalize_email(data["email"]),
+                    service_interest=data["service_interest"],
+                    message=data["message"],
+                    lead_source=data["lead_source"] or "website_form",
+                    source_page=data["source_page"],
+                    property_id=data["property_id"],
+                    listing_url=data["listing_url"],
+                    utm_source=data["utm_source"],
+                    utm_campaign=data["utm_campaign"],
+                    voice_consent=False if suppressed else data["voice_consent"],
+                    sms_consent=False if suppressed else data["sms_consent"],
+                    email_consent=False if suppressed else data["email_consent"],
+                    is_dnc=suppressed,
+                    status="dnc" if suppressed else "new",
+                    timezone=infer_timezone(phone) or "",
+                )
+
     if existing:
         return Response(
             {"lead": LeadSummarySerializer(existing).data, "deduped": True},
             status=status.HTTP_200_OK,
         )
-
-    # Suppression check (Part P1.11): a purged DNC number re-entering via any intake path
-    # is created as DNC-from-birth with every consent stripped — it can never be dialed.
-    from crm.models import SuppressedNumber
-
-    suppressed = SuppressedNumber.is_suppressed(phone, tenant=tenant)
-
-    lead = Lead.objects.create(
-        tenant=tenant,
-        first_name=data["first_name"],
-        last_name=data["last_name"],
-        phone=phone,
-        email=normalize_email(data["email"]),
-        service_interest=data["service_interest"],
-        message=data["message"],
-        lead_source=data["lead_source"] or "website_form",
-        source_page=data["source_page"],
-        property_id=data["property_id"],
-        listing_url=data["listing_url"],
-        utm_source=data["utm_source"],
-        utm_campaign=data["utm_campaign"],
-        voice_consent=False if suppressed else data["voice_consent"],
-        sms_consent=False if suppressed else data["sms_consent"],
-        email_consent=False if suppressed else data["email_consent"],
-        is_dnc=suppressed,
-        status="dnc" if suppressed else "new",
-        timezone=infer_timezone(phone) or "",
-    )
 
     call_result = {"started": False, "reason": "call_now disabled"}
     if suppressed:
@@ -265,7 +274,9 @@ def retell_webhook(request):
     collected = analysis.get("custom_analysis_data", {}) or {}
     disposition = (collected.get("disposition") or _infer_disposition(analysis)).strip()
 
-    # Persist the call log.
+    # Persist the call log. The uniq_calllog_retell_call_id constraint (Phase 2, 2B / finding #6)
+    # makes this update_or_create race-safe: a duplicate call_analyzed delivery that loses the
+    # insert race hits IntegrityError and Django retries the get, yielding one CallLog, not two.
     call_log, _ = CallLog.objects.update_or_create(
         retell_call_id=call_id,
         defaults={

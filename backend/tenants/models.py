@@ -265,10 +265,22 @@ class UsageRecord(models.Model):
     call_log = models.ForeignKey(
         "crm.CallLog", on_delete=models.SET_NULL, null=True, blank=True, related_name="usage"
     )
+    # Stable external reference for idempotent metering (Phase 2, 2B / finding #4): one usage
+    # event per (tenant, kind, external_ref) so a retried save_call / re-dial can't double-count
+    # minutes/calls and corrupt the quota. Blank for accumulating kinds (llm_tokens) — those stay
+    # additive and are excluded from the uniqueness constraint below.
+    external_ref = models.CharField(max_length=200, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         indexes = [models.Index(fields=["tenant", "kind", "created_at"])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "kind", "external_ref"],
+                condition=~models.Q(external_ref=""),
+                name="uniq_usage_external_ref",
+            ),
+        ]
 
     def __str__(self):
         return f"{self.tenant_id} {self.kind} {self.quantity}"

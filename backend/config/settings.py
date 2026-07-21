@@ -3,6 +3,7 @@ Django settings for the Jahid Khan AI Calling System backend.
 
 Env-driven via django-environ. See `.env.example`.
 """
+import sys
 from pathlib import Path
 
 import environ
@@ -25,6 +26,11 @@ if env_file.exists():
 SECRET_KEY = env("DJANGO_SECRET_KEY", default="dev-insecure-change-me")
 DEBUG = env("DJANGO_DEBUG")
 ALLOWED_HOSTS = env("DJANGO_ALLOWED_HOSTS")
+
+# Deployment environment marker (Phase 2, 2A): local | staging | production. Distinct from
+# DEBUG so that DEBUG=True in a staging/production env is itself a detectable misconfiguration
+# (see config/validation.py). Also reused for Sentry environment/release tagging (2K).
+ENVIRONMENT = env("DJANGO_ENV", default="local")
 
 # Refuse to boot in production with the insecure dev SECRET_KEY (security fix, Part P).
 if not DEBUG and SECRET_KEY == "dev-insecure-change-me":
@@ -101,6 +107,12 @@ else:
         }
     }
 
+# Production Postgres hardening (SSL, timeouts, persistent connections + health checks) —
+# no-op in local dev / CI (DEBUG=True) and for SQLite. See config/db.py (Phase 2, 2B).
+from config.db import apply_postgres_hardening  # noqa: E402
+
+apply_postgres_hardening(DATABASES, env, DEBUG)
+
 # Redis — shared voice-session store (Part P2) + Celery broker. Empty = in-memory dev fallback.
 REDIS_URL = env("REDIS_URL", default="")
 VOICE_SESSION_TTL = env("VOICE_SESSION_TTL", default=3600, cast=int)
@@ -153,6 +165,14 @@ if _RECORDINGS_S3_BUCKET:
         },
         "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
     }
+
+# Protected media (recordings, KB uploads) on local disk is safe ONLY when nginx serves
+# `location /media/` as `internal;` (X-Accel-Redirect only) so it is never publicly
+# downloadable — see nginx/nginx.conf. Set ALLOW_LOCAL_MEDIA=True to acknowledge that in a
+# staging/production deploy that isn't using private object storage (RECORDINGS_S3_BUCKET).
+# validate_production_config() refuses to boot without one of the two (Phase 2, 2A).
+ALLOW_LOCAL_MEDIA = env("ALLOW_LOCAL_MEDIA", default=False, cast=bool)
+
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Frontend base URL (public SPA) — used to build reschedule/manage links in emails.
@@ -357,6 +377,40 @@ if not DEBUG and not CELERY_ENABLED:
     )
 CELERY_TASK_ALWAYS_EAGER = not CELERY_ENABLED
 
+# ─── Celery execution safety (Phase 2, 2C) ───
+# At-least-once delivery: a worker SIGKILL mid-task requeues the task instead of losing it.
+# Every task this enables redelivery for carries its own idempotency guard (SMS/email window
+# dedup, usage external_ref, recording_file guard, next_retry_at claim) — guards FIRST, then
+# acks_late, or redelivery would duplicate side effects.
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1          # no hoarding: a busy worker doesn't starve others
+CELERY_TASK_SOFT_TIME_LIMIT = env("CELERY_TASK_SOFT_TIME_LIMIT", default=300, cast=int)
+CELERY_TASK_TIME_LIMIT = env("CELERY_TASK_TIME_LIMIT", default=360, cast=int)
+CELERY_RESULT_EXPIRES = env("CELERY_RESULT_EXPIRES", default=24 * 3600, cast=int)
+# visibility_timeout MUST exceed the longest countdown/ETA ever scheduled (historically 24h
+# no-answer retries) — below it, Redis redelivers the still-waiting task to another worker and
+# the retry dials twice (finding #3). Retries now flow through the durable next_retry_at sweep
+# (crm/tasks.schedule_retry), so this is defense-in-depth, not the primary guard.
+CELERY_BROKER_TRANSPORT_OPTIONS = {
+    "visibility_timeout": env("CELERY_VISIBILITY_TIMEOUT", default=90000, cast=int),  # 25h
+}
+
+# Logical queues (Phase 2, 2C): route by workload so a slow recording download can't starve
+# messaging. One worker consumes them all today (see docker-compose celery_worker -Q) — split
+# into per-queue workers only when volume justifies it.
+CELERY_TASK_DEFAULT_QUEUE = "default"
+CELERY_TASK_ROUTES = {
+    "crm.tasks.send_sms_task": {"queue": "messaging"},
+    "crm.tasks.send_email_task": {"queue": "messaging"},
+    "crm.tasks.notify_booking_task": {"queue": "calendar"},
+    "crm.tasks.retry_call_task": {"queue": "calls"},
+    "crm.tasks.analyze_call_task": {"queue": "analytics"},
+    "crm.tasks.sync_sheets_task": {"queue": "maintenance"},
+    "crm.tasks.run_scheduler_tick_task": {"queue": "maintenance"},
+    "voice.recording.*": {"queue": "recordings"},
+}
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
@@ -377,17 +431,50 @@ LOGGING = {
 # ─── Sentry (optional, enabled when SENTRY_DSN is set) ───
 _SENTRY_DSN = env("SENTRY_DSN", default="")
 if _SENTRY_DSN:
-    import sentry_sdk
-    from sentry_sdk.integrations.django import DjangoIntegration
-    from sentry_sdk.integrations.logging import LoggingIntegration
-    import logging as _logging
+    try:
+        import sentry_sdk
+        from sentry_sdk.integrations.django import DjangoIntegration
+        from sentry_sdk.integrations.logging import LoggingIntegration
+        import logging as _logging
+    except ImportError as _exc:
+        from django.core.exceptions import ImproperlyConfigured
+
+        # Match the django-storages guard: SENTRY_DSN is set but the package is absent, so say
+        # exactly what to do instead of raising a bare ImportError at settings load.
+        raise ImproperlyConfigured(
+            "SENTRY_DSN is set but sentry-sdk is not installed — run `pip install sentry-sdk`."
+        ) from _exc
 
     sentry_sdk.init(
         dsn=_SENTRY_DSN,
+        # environment/release tags so events are filterable by deploy (Phase 2, 2K).
+        environment=ENVIRONMENT,
+        release=env("SENTRY_RELEASE", default="") or None,
         integrations=[
             DjangoIntegration(transaction_style="url"),
             LoggingIntegration(level=_logging.INFO, event_level=_logging.ERROR),
         ],
-        traces_sample_rate=0.05,
+        traces_sample_rate=env("SENTRY_TRACES_SAMPLE_RATE", default=0.05, cast=float),
         send_default_pii=False,
     )
+
+
+# ─── Production configuration validation (Phase 2, 2A) ───
+# Runs for staging/production (or any DEBUG=False boot); skipped for local dev and the offline
+# CI suite (DJANGO_DEBUG=True, DJANGO_ENV unset). Fails fast on unsafe config so a
+# misconfigured deploy never silently starts. See config/validation.py.
+if ENVIRONMENT in ("staging", "production") or not DEBUG:
+    import warnings as _warnings
+
+    from django.core.exceptions import ImproperlyConfigured
+
+    from config.validation import validate_production_config
+
+    _config_problems, _config_warnings = validate_production_config(sys.modules[__name__])
+    for _w in _config_warnings:
+        _warnings.warn(f"[production-config] {_w}")
+    if _config_problems:
+        raise ImproperlyConfigured(
+            "Unsafe production configuration — fix these before booting:\n  - "
+            + "\n  - ".join(_config_problems)
+        )

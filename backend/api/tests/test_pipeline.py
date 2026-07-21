@@ -669,9 +669,16 @@ class CeleryProductionGuardTests(TestCase):
         env["CELERY_ENABLED"] = celery_enabled
         # Force-set (not setdefault): the inherited environment may carry the literal
         # dev-insecure defaults these settings.py guards reject in production, which would
-        # make this test fail for the wrong reason.
-        env["DJANGO_SECRET_KEY"] = "test-secret-key-not-the-dev-insecure-default-value"
+        # make this test fail for the wrong reason. Provide a COMPLETE, safe production config
+        # so validate_production_config (Phase 2, 2A) passes and only the Celery guard under
+        # test can trip — the secret is long and free of placeholder markers, Postgres is set,
+        # hosts/CORS are real, and local media is acknowledged.
+        env["DJANGO_SECRET_KEY"] = "prod-" + "z" * 55
         env["FIELD_ENCRYPTION_KEY"] = "wsGnUDknEMIqyOXUmrY6kuR0oJY9tXrPsqZ12AmNzp0="
+        env["DATABASE_URL"] = "postgres://u:p@localhost:5432/db"
+        env["DJANGO_ALLOWED_HOSTS"] = "api.example.com"
+        env["CORS_ALLOWED_ORIGINS"] = "https://app.example.com"
+        env["ALLOW_LOCAL_MEDIA"] = "True"
         return subprocess.run(
             [sys.executable, "-c", "import django; django.setup()"],
             cwd=backend_dir, env=env, capture_output=True, text=True, timeout=30,

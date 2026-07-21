@@ -203,10 +203,28 @@ _RETRY_BACKOFF_SECONDS = {2: 12 * 60, 3: 24 * 60 * 60}
 
 
 def schedule_retry(lead_id: int, attempt: int):
-    """Enqueue the next no-answer retry with an escalating delay. With CELERY_ENABLED=False
-    the task runs eagerly (the countdown is ignored in dev); in prod it honors the delay."""
-    countdown = _RETRY_BACKOFF_SECONDS.get(attempt, 12 * 60)
-    retry_call_task.apply_async(args=[lead_id, attempt], countdown=countdown)
+    """Schedule the next no-answer retry via the durable `next_retry_at` sweep (Phase 2, 2C).
+
+    Previously this enqueued a Celery ETA task with a countdown of up to 24h — longer than
+    Redis's visibility timeout, so the still-waiting task could be REDELIVERED to another
+    worker and the same lead dialed twice (finding #3). Writing next_retry_at instead makes
+    the scheduler sweep (crm/services/scheduler._run_due_retries) the single retry owner: it
+    claims each lead atomically before dialing, survives worker restarts, and re-checks
+    DNC/consent at dial time. Past max attempts, fall back to the SMS/email follow-up exactly
+    as the sweep's mark_no_answer path does."""
+    from datetime import timedelta
+
+    from django.utils import timezone as djtz
+
+    lead = Lead.objects.filter(id=lead_id, is_dnc=False).first()
+    if not lead:
+        return
+    if attempt > 3:
+        # Exhausted voice attempts → switch to SMS follow-up (was retry_call_task's branch).
+        send_sms_task.delay(lead_id, Message.Kind.NO_ANSWER, {"first_name": lead.first_name})
+        return
+    delay = _RETRY_BACKOFF_SECONDS.get(attempt, 12 * 60)
+    Lead.objects.filter(id=lead_id).update(next_retry_at=djtz.now() + timedelta(seconds=delay))
 
 
 @shared_task

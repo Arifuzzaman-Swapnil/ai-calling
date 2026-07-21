@@ -91,7 +91,8 @@ def save_call(session):
     if tenant is not None:
         from tenants import usage
 
-        usage.record(tenant, "call_minutes", round(seconds / 60.0, 2), call_log=call_log)
+        usage.record(tenant, "call_minutes", round(seconds / 60.0, 2), call_log=call_log,
+                     external_ref=f"call_minutes:{call_log.id}")
 
     # Score from disposition (booking already handled inline by the tool). Statuses that a
     # TOOL set mid-call as the caller's explicit choice — dnc (mark_dnc) and callback
