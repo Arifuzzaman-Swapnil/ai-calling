@@ -93,6 +93,83 @@ def audit_feed(request):
     ]})
 
 
+@api_view(["GET", "POST"])
+@permission_classes([IsAdminUser])
+def feature_flags(request):
+    """Staff-only feature-flag / kill-switch surface (Phase 2, 2G).
+
+    GET  → current flag rows (the resolver's raw inputs).
+    POST → audited upsert: {key, enabled, tenant_slug?, environment?, rollout_percent?, note?}.
+    Flipping {key: "emergency_stop", enabled: true} is the platform emergency stop — every
+    gated surface (calls, messaging, calendar, recordings, functions…) turns off within the
+    flag-cache TTL, with no deploy. Server-enforced at the chokepoints; recoverable by
+    flipping back."""
+    from tenants import flags
+    from tenants.models import FeatureFlag
+
+    if request.method == "POST":
+        key = (request.data.get("key") or "").strip()
+        if not key:
+            return Response({"error": "key required"}, status=status.HTTP_400_BAD_REQUEST)
+        tenant = None
+        slug = (request.data.get("tenant_slug") or "").strip()
+        if slug:
+            tenant = Tenant.objects.filter(slug=slug).first()
+            if tenant is None:
+                return Response({"error": "unknown tenant"}, status=status.HTTP_404_NOT_FOUND)
+        rollout = request.data.get("rollout_percent", None)
+        row = flags.set_flag(
+            key, bool(request.data.get("enabled", True)), tenant=tenant,
+            environment=(request.data.get("environment") or "").strip(),
+            rollout_percent=int(rollout) if rollout is not None else None,
+            note=(request.data.get("note") or "")[:200], request=request,
+        )
+        return Response({"id": row.id, "key": row.key, "enabled": row.enabled})
+
+    rows = FeatureFlag.objects.select_related("tenant").order_by("key")
+    return Response({"flags": [
+        {"id": f.id, "key": f.key, "enabled": f.enabled,
+         "tenant": f.tenant.slug if f.tenant_id else None, "user_id": f.user_id,
+         "environment": f.environment, "rollout_percent": f.rollout_percent,
+         "note": f.note, "updated_at": f.updated_at}
+        for f in rows
+    ]})
+
+
+@api_view(["POST", "DELETE"])
+@permission_classes([IsAdminUser])
+def suppress_number(request):
+    """Operator-invokable per-number kill (Phase 2, 2G): POST {phone, tenant_slug?, reason?}
+    adds a SuppressedNumber (blocks calls AND SMS via the consent gates); DELETE removes it.
+    Only the sha256 hash is stored — the raw number never persists."""
+    from crm.models import SuppressedNumber
+    from crm.utils.dedupe import phone_hash
+
+    phone = (request.data.get("phone") or "").strip()
+    if not phone:
+        return Response({"error": "phone required"}, status=status.HTTP_400_BAD_REQUEST)
+    tenant = None
+    slug = (request.data.get("tenant_slug") or "").strip()
+    if slug:
+        tenant = Tenant.objects.filter(slug=slug).first()
+        if tenant is None:
+            return Response({"error": "unknown tenant"}, status=status.HTTP_404_NOT_FOUND)
+
+    h = phone_hash(phone)
+    if request.method == "DELETE":
+        deleted, _ = SuppressedNumber.objects.filter(tenant=tenant, phone_hash=h).delete()
+        audit.log("number.unsuppress", request=request, tenant=tenant, phone_hash=h[:12])
+        return Response({"removed": deleted})
+
+    _, created = SuppressedNumber.objects.get_or_create(
+        tenant=tenant, phone_hash=h,
+        defaults={"reason": (request.data.get("reason") or "operator suppression")[:200]},
+    )
+    audit.log("number.suppress", request=request, tenant=tenant, phone_hash=h[:12],
+              created=created)
+    return Response({"suppressed": True, "created": created})
+
+
 @api_view(["GET", "PUT"])
 @permission_classes([IsAdminUser])
 def openai_key(request):

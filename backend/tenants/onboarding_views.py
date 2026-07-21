@@ -92,9 +92,10 @@ def submit_wizard(request):
     try:
         from voice.ingest import rebuild_knowledge
         kb_chunks = rebuild_knowledge(tenant, include_default_files=False).get("created", 0)
-    except Exception as exc:
+    except Exception:
+        # Redacted (Phase 2, 2F): the raw provider/OpenAI error stays in server logs.
         logger.exception("onboarding KB ingest failed")
-        kb_error = str(exc)
+        kb_error = "knowledge ingest failed — you can retry from Settings → Rebuild"
 
     return Response({
         "message": "Onboarding complete",

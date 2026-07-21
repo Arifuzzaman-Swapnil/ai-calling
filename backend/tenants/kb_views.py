@@ -44,6 +44,11 @@ def knowledge(request):
     tenant = require_tenant(request)
 
     if request.method == "POST":
+        from tenants import flags
+
+        if not flags.is_enabled("kb_ingestion", tenant=tenant):
+            return Response({"error": "knowledge ingestion is temporarily disabled"},
+                            status=status.HTTP_403_FORBIDDEN)
         upload = request.FILES.get("file")
         url = (request.data.get("url") or "").strip()
 
@@ -59,8 +64,16 @@ def knowledge(request):
                 extract.validate_file_magic(upload, kind)
             except extract.ExtractError as exc:
                 return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            # Integrity checksum at upload time (Phase 2, 2D) — mirrors recording_sha256.
+            import hashlib as _hashlib
+
+            digest = _hashlib.sha256()
+            for chunk in upload.chunks():
+                digest.update(chunk)
+            upload.seek(0)
             src = KnowledgeSource.objects.create(
                 tenant=tenant, kind=kind, file=upload, title=upload.name, status="pending",
+                file_sha256=digest.hexdigest(), file_size=upload.size,
             )
         elif url:
             ok, reason = is_safe_public_url(url)
@@ -99,10 +112,22 @@ def knowledge_rebuild(request):
         result = rebuild_knowledge(tenant)
     except RuntimeError as exc:  # OpenAI key missing
         return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-    except Exception as exc:
-        logger.exception("KB rebuild failed for tenant %s", tenant.id)
-        return Response({"error": f"rebuild failed: {exc}"}, status=status.HTTP_400_BAD_REQUEST)
+    except Exception:
+        # Redacted (Phase 2, 2F): provider/internal error text stays in server logs.
+        from utils.correlation import get_correlation_id
+
+        cid = get_correlation_id()
+        logger.exception("KB rebuild failed for tenant %s (correlation_id=%s)", tenant.id, cid)
+        return Response({"error": "rebuild failed — see logs", "correlation_id": cid},
+                        status=status.HTTP_400_BAD_REQUEST)
     from tenants import audit
 
     audit.log("kb.rebuilt", request=request, tenant=tenant, **result)
     return Response({**result, **_kb_payload(tenant)})
+
+
+# Per-surface upload throttle (Phase 2, 2J): KB ingest is expensive (parse + embeddings).
+from rest_framework.throttling import ScopedRateThrottle  # noqa: E402
+
+knowledge.cls.throttle_classes = [ScopedRateThrottle]
+knowledge.cls.throttle_scope = "kb_upload"

@@ -19,6 +19,17 @@ import re
 # numbers — caught live in test output, not hypothetically.
 _PHONE_RE = re.compile(r"\+?\d[\d\-\s()]{5,}\d")
 
+# Phase 2 (2K) — extended redaction: emails, bearer/authorization headers, and obvious
+# secret-bearing key=value pairs must not reach shipped logs either.
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+# Two ordered passes: the bearer TOKEN first (so "Authorization: Bearer <tok>" masks the
+# token, not the word "Bearer"), then any bare authorization header value.
+_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[^\s,;'\"]+")
+_AUTH_RE = re.compile(r"(?i)\b(authorization\s*[:=]\s*)[^\s,;'\"]+")
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(api[_-]?key|auth[_-]?token|secret|password|access[_-]?token|refresh[_-]?token)"
+    r"(\s*[:=]\s*)[^\s,;'\"]+")
+
 
 def _mask(match: re.Match) -> str:
     raw = match.group(0)
@@ -28,13 +39,29 @@ def _mask(match: re.Match) -> str:
     return f"{raw[:3]}{'*' * max(0, len(digits) - 4)}{digits[-2:]}"
 
 
+def _mask_email(match: re.Match) -> str:
+    local, _, domain = match.group(0).partition("@")
+    return f"{local[:2]}***@{domain}"
+
+
+def redact(msg: str) -> str:
+    """Apply every redaction pass to a message string."""
+    msg = _PHONE_RE.sub(_mask, msg)
+    msg = _EMAIL_RE.sub(_mask_email, msg)
+    msg = _BEARER_RE.sub(lambda m: f"{m.group(1)}***", msg)
+    msg = _AUTH_RE.sub(lambda m: f"{m.group(1)}***", msg)
+    msg = _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}***", msg)
+    return msg
+
+
 class PhoneRedactionFilter(logging.Filter):
-    """Masks phone-number-looking sequences in the fully-formatted log message."""
+    """Masks phones, emails, bearer tokens, and secret-looking key=value pairs in the
+    fully-formatted log message (name kept for settings.LOGGING compatibility)."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
-            redacted = _PHONE_RE.sub(_mask, msg)
+            redacted = redact(msg)
             if redacted != msg:
                 record.msg = redacted
                 record.args = ()

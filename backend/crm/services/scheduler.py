@@ -147,6 +147,10 @@ def _run_due_retries(now):
     """
     from crm.models import Lead
     from crm.services.retell import trigger_outbound_call
+    from tenants import flags
+
+    if not flags.is_enabled("auto_retries"):
+        return 0  # operator kill (Phase 2, 2G) — leads keep next_retry_at for when re-enabled
 
     due = Lead.objects.filter(next_retry_at__lte=now, is_dnc=False, voice_consent=True,
                               is_archived=False)
@@ -169,6 +173,10 @@ def _send_30min_reminders(now):
     """Email (+SMS) reminder for appointments starting within REMINDER_WINDOW_MIN."""
     from crm.models import Appointment, Message
     from crm.tasks import send_email_task, send_sms_task
+    from tenants import flags
+
+    if not flags.is_enabled("auto_reminders"):
+        return 0  # operator kill (Phase 2, 2G)
 
     window_end = now + timedelta(minutes=REMINDER_WINDOW_MIN)
     upcoming = Appointment.objects.filter(

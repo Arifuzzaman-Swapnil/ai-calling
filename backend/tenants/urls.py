@@ -1,4 +1,5 @@
 from django.urls import path
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from tenants import (
@@ -13,9 +14,18 @@ from tenants import (
     test_views,
 )
 
+
+class ThrottledLoginView(TokenObtainPairView):
+    """Login with a dedicated brute-force throttle (Phase 2, 2J) — previously only the
+    generic anon 60/min applied to credential guessing."""
+
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "login"
+
+
 urlpatterns = [
     path("auth/signup", auth_views.signup, name="signup"),
-    path("auth/login", TokenObtainPairView.as_view(), name="login"),       # {username,password} -> {access,refresh}
+    path("auth/login", ThrottledLoginView.as_view(), name="login"),        # {username,password} -> {access,refresh}
     path("auth/refresh", TokenRefreshView.as_view(), name="token-refresh"),
     path("auth/me", auth_views.me, name="me"),
 
@@ -66,4 +76,7 @@ urlpatterns = [
     path("admin/tenants/<int:pk>/suspend", admin_views.tenant_suspend, name="admin-tenant-suspend"),
     path("admin/audit", admin_views.audit_feed, name="admin-audit"),
     path("admin/openai-key", admin_views.openai_key, name="admin-openai-key"),
+    # Feature flags / kill switches + per-number suppression (Phase 2, 2G).
+    path("admin/flags", admin_views.feature_flags, name="admin-flags"),
+    path("admin/suppress-number", admin_views.suppress_number, name="admin-suppress-number"),
 ]

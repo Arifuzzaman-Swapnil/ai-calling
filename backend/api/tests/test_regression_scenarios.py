@@ -204,7 +204,12 @@ class Scenario08DuplicateWebhooksTests(TestCase):
         lead = _lead(tenant, 81)
         call = CallLog.objects.create(tenant=tenant, lead=lead, call_type="qualify",
                                       status="ended")
+        # Stream-compatible mock (Phase 2, 2D): store_recording now downloads via a context
+        # manager + iter_content instead of buffering .content.
         resp = MagicMock(content=b"audio", headers={"Content-Type": "audio/mpeg"})
+        resp.iter_content = lambda chunk_size=8192: iter([b"audio"])
+        resp.__enter__ = MagicMock(return_value=resp)
+        resp.__exit__ = MagicMock(return_value=False)
         with override_settings(MEDIA_ROOT=tempfile.mkdtemp()):
             with patch("voice.recording.requests.get", return_value=resp):
                 store_recording(call, "https://x/1.mp3")

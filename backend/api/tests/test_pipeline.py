@@ -649,6 +649,24 @@ class HealthWorkersTests(TestCase):
             resp = APIClient().get("/api/health/workers")
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.data["healthy"])
+        # Phase 2 (2K): worker hostnames are staff-only — anonymous probes get the count.
+        self.assertEqual(resp.data["workers"], [])
+        self.assertEqual(resp.data["worker_count"], 1)
+
+    def test_staff_sees_worker_names(self):
+        from unittest.mock import MagicMock, patch
+
+        from django.contrib.auth.models import User
+        from rest_framework.test import APIClient
+
+        staff = User.objects.create_user(username="hw-staff", password="x", is_staff=True)
+        client = APIClient()
+        client.force_authenticate(staff)
+        mock_inspect = MagicMock()
+        mock_inspect.ping.return_value = {"worker1@host": {"ok": "pong"}}
+        with patch("django.conf.settings.CELERY_ENABLED", True), \
+             patch("config.celery.app.control.inspect", return_value=mock_inspect):
+            resp = client.get("/api/health/workers")
         self.assertEqual(resp.data["workers"], ["worker1@host"])
 
 
@@ -1522,12 +1540,18 @@ class RecordingHardeningTests(TestCase):
                                            call_type="qualify", status="ended")
 
     def _mock_response(self, content=b"audio-bytes", ctype="audio/mpeg"):
+        """Mock supporting BOTH the legacy .content path and the Phase 2 (2D) streaming path
+        (context manager + iter_content)."""
         from unittest.mock import MagicMock
 
         resp = MagicMock()
         resp.content = content
         resp.headers = {"Content-Type": ctype}
         resp.raise_for_status = MagicMock()
+        resp.iter_content = lambda chunk_size=8192: iter(
+            [content[i:i + chunk_size] for i in range(0, len(content), chunk_size)])
+        resp.__enter__ = MagicMock(return_value=resp)
+        resp.__exit__ = MagicMock(return_value=False)
         return resp
 
     def test_store_success_records_checksum(self):
@@ -1541,9 +1565,11 @@ class RecordingHardeningTests(TestCase):
             ok = store_recording(self.call, "https://example.com/rec.mp3")
         self.assertTrue(ok)
         self.call.refresh_from_db()
-        self.assertEqual(self.call.recording_status, "ready")
+        # Phase 2 (2D): completion is "verified" — the stored object was re-read + re-hashed.
+        self.assertEqual(self.call.recording_status, "verified")
         self.assertEqual(self.call.recording_sha256, hashlib.sha256(body).hexdigest())
         self.assertTrue(self.call.recording_file)
+        self.assertIsNotNone(self.call.recording_expires_at)
 
     def test_duplicate_webhook_produces_one_file(self):
         from unittest.mock import patch
@@ -1607,12 +1633,18 @@ class RecordingHardeningTests(TestCase):
         with patch("voice.recording.requests.get", return_value=self._mock_response(b"new")):
             store_recording(fresh, "https://example.com/new.mp3")
 
+        # Backdate the old call's stamped expiry too (store_recording now stamps
+        # recording_expires_at at store time — Phase 2, 2D).
+        CallLog.objects.filter(id=self.call.id).update(
+            recording_expires_at=timezone.now() - td(days=1))
+
         purged = purge_expired_recordings(retention_days=90)
         self.assertEqual(purged, 1)
         self.call.refresh_from_db(); fresh.refresh_from_db()
         self.assertEqual(self.call.recording_status, "expired")
+        self.assertIsNotNone(self.call.recording_deleted_at)
         self.assertFalse(self.call.recording_file)
-        self.assertEqual(fresh.recording_status, "ready")
+        self.assertEqual(fresh.recording_status, "verified")
         self.assertTrue(fresh.recording_file)
 
     def test_range_request_returns_partial_content(self):

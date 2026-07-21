@@ -1,0 +1,55 @@
+# Production/staging overlay (Phase 2, 2M):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# Differences from the dev file it overlays:
+#   - IMMUTABLE ARTIFACTS: services run the code baked into SHA-tagged images — the dev
+#     bind mounts (./backend:/app) are removed, so what runs is exactly what was built/tested.
+#   - TAG selects the release: TAG=<git sha> for deploy, TAG=<previous sha> for ROLLBACK.
+#   - nginx runs the versioned image (config baked in — nginx/Dockerfile).
+#   - The relay's in-process scheduler stays OFF (ADR-002: Celery Beat is authoritative).
+#
+# Requires: REGISTRY (e.g. ghcr.io/<owner>/<repo>) and TAG in the environment, and a
+# production .env alongside (DJANGO_ENV=production, DJANGO_DEBUG=False, DATABASE_URL=postgres
+# with sslmode, CELERY_ENABLED=True, real secrets — see backend/.env.example).
+
+services:
+  db:
+    # Staging convenience only — production uses MANAGED Postgres (set DATABASE_URL and
+    # scale this service to 0 replicas / remove it from the stack).
+    profiles: ["staging-db"]
+
+  django_api:
+    image: ${REGISTRY:?set REGISTRY}/backend:${TAG:?set TAG}
+    build: null
+    volumes:
+      - static_volume:/app/staticfiles
+      - media_volume:/app/media
+
+  fastapi_relay:
+    image: ${REGISTRY}/backend:${TAG}
+    build: null
+    volumes: []
+    environment:
+      - SCHEDULER_ENABLED=false
+
+  celery_worker:
+    image: ${REGISTRY}/backend:${TAG}
+    build: null
+    volumes:
+      - media_volume:/app/media
+
+  celery_beat:
+    image: ${REGISTRY}/backend:${TAG}
+    build: null
+    volumes: []
+
+  frontend:
+    image: ${REGISTRY}/frontend:${TAG}
+    restart: unless-stopped
+
+  nginx:
+    image: ${REGISTRY}/nginx:${TAG}
+    volumes:
+      - static_volume:/var/www/static
+      - media_volume:/var/www/media

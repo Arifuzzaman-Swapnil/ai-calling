@@ -1,12 +1,65 @@
 import os
 
 from celery import Celery
+from celery.signals import before_task_publish, task_failure, task_prerun
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
 
 app = Celery("aicalling")
 app.config_from_object("django.conf:settings", namespace="CELERY")
 app.autodiscover_tasks()
+
+
+# ── Correlation-id propagation across the broker (Phase 2, 2K) ──
+# The API request's correlation id rides in the task headers, so a task's log lines and any
+# dead letter it produces trace back to the request/webhook that dispatched it.
+
+@before_task_publish.connect
+def _attach_correlation_id(headers=None, **_):
+    try:
+        from utils.correlation import _correlation_id
+
+        cid = _correlation_id.get()
+        if cid and headers is not None:
+            headers.setdefault("correlation_id", cid)
+    except Exception:  # pragma: no cover
+        pass
+
+
+@task_prerun.connect
+def _restore_correlation_id(task=None, **_):
+    try:
+        from utils.correlation import set_correlation_id
+
+        cid = (getattr(task.request, "correlation_id", "") or "") if task else ""
+        if cid:
+            set_correlation_id(cid)
+    except Exception:  # pragma: no cover
+        pass
+
+
+@task_failure.connect
+def _capture_dead_letter(sender=None, task_id=None, exception=None, args=None,
+                         kwargs=None, **_):
+    """Dead-letter capture (Phase 2, 2F): a task that exhausted its retries lands in the
+    DeadLetter table — visible in the admin, replayable via `manage.py replay_dead_letters` —
+    instead of vanishing into a log line. Best-effort: capture must never mask the original
+    failure (and is skipped entirely if the DB itself is the problem)."""
+    try:
+        from crm.models import DeadLetter
+        from utils.correlation import get_correlation_id
+
+        DeadLetter.objects.create(
+            task_name=getattr(sender, "name", str(sender or "")),
+            task_id=task_id or "",
+            args=list(args or []),
+            kwargs=dict(kwargs or {}),
+            error_code=type(exception).__name__ if exception else "",
+            error_message=str(exception)[:300] if exception else "",
+            correlation_id=get_correlation_id(),
+        )
+    except Exception:  # pragma: no cover — never compound a failing task
+        pass
 
 # Beat schedule: periodic jobs dispatched onto the durable worker queue instead of an
 # in-process thread (see crm.tasks.run_scheduler_tick_task / sync_sheets_task docstrings for
@@ -24,5 +77,16 @@ app.conf.beat_schedule = {
     "purge-expired-recordings": {
         "task": "voice.recording.purge_expired_recordings_task",
         "schedule": 24 * 3600.0,
+    },
+    # Bound the shared idempotency ledger (Phase 2, 2E).
+    "prune-idempotency-records": {
+        "task": "crm.tasks.prune_idempotency_task",
+        "schedule": 24 * 3600.0,
+    },
+    # Reconciliation sweeps: stale holds, stuck recordings/messages, missing objects,
+    # calendar/usage backfill, abandoned idempotency leases (Phase 2, 2F).
+    "reconcile": {
+        "task": "crm.tasks.reconcile_task",
+        "schedule": 15 * 60.0,
     },
 }

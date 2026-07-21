@@ -362,6 +362,9 @@ def create_booking(*, lead, start, event_type: str, tz: str, notes: str = "",
             notes=notes or "",
             status="booked",
             is_test=is_test,
+            # Manage links stop working 30 days after the appointment (Phase 2, 2J) — long
+            # enough for any legitimate reschedule, not valid forever if the email leaks.
+            manage_token_expires_at=start_utc + timedelta(days=30),
         )
 
 

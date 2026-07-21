@@ -58,13 +58,19 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
         )
         resp.raise_for_status()
         body = resp.json() or {}
-    except Exception as exc:
-        logger.exception("Telnyx call creation failed for lead %s", lead.id)
+    except Exception:
+        # Redacted (Phase 2, 2F): raw provider text only in server logs, keyed by correlation id.
+        from utils.correlation import get_correlation_id
+
+        cid = get_correlation_id()
+        logger.exception("Telnyx call creation failed for lead %s (correlation_id=%s)",
+                         lead.id, cid)
         CallLog.objects.create(
             tenant=tenant, lead=lead, call_type=call_type, status="failed",
-            summary=f"Telnyx error: {exc}",
+            summary=f"Telnyx error — call could not be placed (ref {cid[:12]})",
         )
-        return {"started": False, "reason": f"telnyx error: {exc}"}
+        return {"started": False, "reason": "telnyx error: call could not be placed",
+                "correlation_id": cid}
 
     # TeXML call response wraps the call under "data"; id field name varies by API surface.
     payload = body.get("data", body)

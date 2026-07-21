@@ -30,10 +30,12 @@ app = FastAPI()
 
 @app.on_event("startup")
 async def _start_scheduler():
-    """The relay is the long-lived process, so it hosts the DB-driven scheduler
-    (no-answer retries, 30-min reminders, Google Sheet polling). Disable with
-    SCHEDULER_ENABLED=False (e.g. when running `manage.py run_scheduler` separately)."""
-    if os.environ.get("SCHEDULER_ENABLED", "true").lower() in ("1", "true", "yes"):
+    """Dev-only in-process scheduler thread (no-answer retries, 30-min reminders, sheet
+    polling). OPT-IN via SCHEDULER_ENABLED=true (ADR-002, Phase 2 2C): Celery Beat is the
+    authoritative scheduler in staging/production, and the old default-on here meant a relay
+    started without the env var silently double-ran every sweep alongside Beat. Dev keeps the
+    thread by setting SCHEDULER_ENABLED=true in .env (the .env.example default)."""
+    if os.environ.get("SCHEDULER_ENABLED", "false").lower() in ("1", "true", "yes"):
         from crm.services import scheduler
 
         await asyncio.to_thread(scheduler.start_background)
@@ -259,6 +261,19 @@ async def relay_realtime(ws: WebSocket):
 @app.get("/voice/health")
 async def health():
     return {"status": "ok", "wss": _wss_url()}
+
+
+@app.get("/voice/meta")
+async def meta():
+    """Release identity (Phase 2, 2M). The deploy smoke asserts this git_sha equals
+    /api/meta's — Django and the relay share the voice/TwiML contract and must never run
+    from different builds."""
+    return {
+        "service": "relay",
+        "environment": os.environ.get("DJANGO_ENV", "local"),
+        "git_sha": os.environ.get("GIT_SHA", ""),
+        "build_time": os.environ.get("BUILD_TIME", ""),
+    }
 
 
 def _handoff_twiml(handoff_raw: str) -> str:

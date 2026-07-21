@@ -49,7 +49,50 @@ def trigger_outbound_call(lead, call_type: str = "qualify") -> dict:
     Gate → place call → log. Returns {started, reason, call_id?}.
     Single entry point for ALL dialing (admin, intake, test_call, sheet, /calls/start).
     Routes to the configured voice provider (Twilio self-hosted by default; Retell legacy).
+
+    Idempotent per attempt (Phase 2, 2E): the key includes lead.call_attempts, so a
+    double-click / retried request / concurrent scheduler pass for the SAME attempt replays
+    or refuses instead of double-dialing, while the next legitimate attempt (call_attempts
+    incremented at dial time) gets a fresh key. FAIL-CLOSED: if the ledger can't be verified,
+    we refuse to dial (§3.4 — money). A provider error of unknown outcome leaves the record
+    PROCESSING until its lease expires (record-and-defer, 2F reconciles).
     """
+    from crm.services import idempotency
+    from tenants import flags
+
+    # Per-provider kill switch (Phase 2, 2G): disable one carrier without a redeploy.
+    provider = settings.VOICE["PROVIDER"]
+    if not flags.is_enabled(f"provider:{provider}", tenant=getattr(lead, "tenant", None)):
+        return {"started": False, "reason": f"provider {provider} disabled by operator"}
+
+    key = f"t{lead.tenant_id or 0}:l{lead.id}:a{lead.call_attempts or 0}"
+    acq = idempotency.acquire("call:start", key, tenant=getattr(lead, "tenant", None),
+                              lease_seconds=90, ttl_days=1, fail_open=False)
+    if acq.replay:
+        return acq.response or {"started": False, "reason": "duplicate call attempt"}
+    if acq.in_progress:
+        return {"started": False, "reason": "call initiation already in progress"}
+    if not acq.proceed:
+        return {"started": False, "reason": "cannot verify duplicate-safety — refusing to dial"}
+
+    result = _dispatch_outbound_call(lead, call_type)
+
+    if result.get("started"):
+        idempotency.mark_succeeded(acq.record, payload=result, result_type="call",
+                                   result_id=result.get("call_id", ""))
+    elif "error" in (result.get("reason") or ""):
+        # Provider error — the dial may or may not have reached the carrier. Leave the record
+        # PROCESSING so the same attempt is NOT blindly repeated inside the lease window.
+        pass
+    else:
+        # Clean policy refusal (consent/DNC/quota/window) — nothing external happened.
+        idempotency.mark_failed(acq.record, error_code="POLICY_DENIAL", retryable=True,
+                                payload=result)
+    return result
+
+
+def _dispatch_outbound_call(lead, call_type: str = "qualify") -> dict:
+    """Provider dispatch (pre-2E body of trigger_outbound_call)."""
     if settings.VOICE["PROVIDER"] == "twilio":
         from crm.services.telephony import start_outbound_call
 
@@ -77,14 +120,21 @@ def trigger_outbound_call(lead, call_type: str = "qualify") -> dict:
                 "tenant_id": str(lead.tenant_id) if lead.tenant_id else "",
             },
         )
-    except Exception as exc:  # network/SDK/credential error
-        logger.exception("Retell call creation failed for lead %s", lead.id)
+    except Exception:  # network/SDK/credential error
+        # Redacted (Phase 2, 2F): raw SDK/provider text only in server logs, keyed by
+        # correlation id — never in API responses or user-visible CallLog fields.
+        from utils.correlation import get_correlation_id
+
+        cid = get_correlation_id()
+        logger.exception("Retell call creation failed for lead %s (correlation_id=%s)",
+                         lead.id, cid)
         tenant = getattr(lead, "tenant", None)
         CallLog.objects.create(
             tenant=tenant, lead=lead, call_type=call_type, status="failed",
-            summary=f"Retell error: {exc}",
+            summary=f"Retell error — call could not be placed (ref {cid[:12]})",
         )
-        return {"started": False, "reason": f"retell error: {exc}"}
+        return {"started": False, "reason": "retell error: call could not be placed",
+                "correlation_id": cid}
 
     call_id = getattr(call, "call_id", "") or ""
     try:

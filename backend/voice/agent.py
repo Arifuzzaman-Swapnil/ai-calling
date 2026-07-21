@@ -43,12 +43,17 @@ def _base_prompt(tenant=None, prompt_obj=None) -> str:
 
 
 def _client():
+    from django.conf import settings
     from openai import OpenAI
 
     key = tenancy.openai_key()
     if not key:
         raise RuntimeError("OPENAI_API_KEY is not configured")
-    return OpenAI(api_key=key)
+    # Explicit dependency timeout/retry strategy (Phase 2, 2K): a live-call turn must fail
+    # fast and recover conversationally, not hang the websocket on a wedged upstream.
+    return OpenAI(api_key=key,
+                  timeout=settings.VOICE.get("OPENAI_TIMEOUT", 30),
+                  max_retries=settings.VOICE.get("OPENAI_MAX_RETRIES", 1))
 
 
 def _tz_for(tenant) -> str:

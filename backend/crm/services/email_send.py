@@ -38,9 +38,14 @@ def send_email(lead, *, kind: str, subject: str, body: str, appointment=None) ->
             to=[lead.email],
         ).send(fail_silently=False)
         msg.status = "sent"
-    except Exception as exc:
-        logger.exception("Email send failed for lead %s", lead.id)
+    except Exception:
+        # Redacted (Phase 2, 2F): safe marker + correlation id in the stored body; the raw
+        # SMTP/provider error stays in server logs.
+        from utils.correlation import get_correlation_id
+
+        cid = get_correlation_id()
+        logger.exception("Email send failed for lead %s (correlation_id=%s)", lead.id, cid)
         msg.status = "failed"
-        msg.body = f"{body}\n\n[error: {exc}]"
+        msg.body = f"{body}\n\n[send failed — ref {cid[:12]}]"
     msg.save(update_fields=["status", "body"])
     return msg

@@ -28,9 +28,18 @@ services:
       retries: 5
 
   django_api:
-    build: 
+    build:
       context: ./backend
-    command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120
+    # Explicit request-line/header caps (Phase 2, 2J) alongside Django's body/field limits.
+    command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120 --limit-request-line 4094 --limit-request-fields 100 --limit-request-field_size 8190
+    healthcheck:
+      # Readiness, not just liveness (Phase 2, 2K): DB (+Redis) reachable or the container
+      # reports unhealthy and nginx stops depending on it.
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/health/ready', timeout=5).status==200 else 1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     volumes:
       - ./backend:/app
       - static_volume:/app/staticfiles
@@ -50,9 +59,15 @@ services:
     restart: unless-stopped
 
   fastapi_relay:
-    build: 
+    build:
       context: ./backend
     command: uvicorn voice.relay_server:app --host 0.0.0.0 --port 8001 --workers 2
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8001/voice/health', timeout=5).status==200 else 1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
     volumes:
       - ./backend:/app
     environment:
@@ -69,9 +84,12 @@ services:
     restart: unless-stopped
 
   celery_worker:
-    build: 
+    build:
       context: ./backend
-    command: celery -A config worker --loglevel=info --concurrency=4
+    # -Q must list every routed queue (config/settings.py CELERY_TASK_ROUTES) — a queue no
+    # worker consumes means its tasks silently never run. One worker consumes all queues
+    # today; split into per-queue workers only when volume justifies it (Phase 2, 2C).
+    command: celery -A config worker --loglevel=info --concurrency=4 -Q default,calls,messaging,recordings,calendar,knowledge,analytics,maintenance
     volumes:
       - ./backend:/app
       - media_volume:/app/media
@@ -119,8 +137,10 @@ services:
       - static_volume:/var/www/static
       - media_volume:/var/www/media
     depends_on:
-      - django_api
-      - fastapi_relay
+      django_api:
+        condition: service_healthy
+      fastapi_relay:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:

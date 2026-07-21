@@ -51,13 +51,21 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
             from_=from_number,
             url=f"{base}/voice/twiml?lead_id={lead.id}{tenant_q}",
         )
-    except Exception as exc:
-        logger.exception("Twilio call creation failed for lead %s", lead.id)
+    except Exception:
+        # Redacted (Phase 2, 2F): raw provider error text (URLs, SIDs, payload fragments)
+        # stays in the server logs under this correlation id — never in API responses or
+        # user-visible CallLog fields.
+        from utils.correlation import get_correlation_id
+
+        cid = get_correlation_id()
+        logger.exception("Twilio call creation failed for lead %s (correlation_id=%s)",
+                         lead.id, cid)
         CallLog.objects.create(
             tenant=tenant, lead=lead, call_type=call_type, status="failed",
-            summary=f"Twilio error: {exc}",
+            summary=f"Twilio error — call could not be placed (ref {cid[:12]})",
         )
-        return {"started": False, "reason": f"twilio error: {exc}"}
+        return {"started": False, "reason": "twilio error: call could not be placed",
+                "correlation_id": cid}
 
     sid = getattr(call, "sid", "") or ""
     try:

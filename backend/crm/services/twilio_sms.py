@@ -85,9 +85,14 @@ def send_sms(lead, *, kind: str, body: str, appointment=None) -> Message:
         else:
             raise RuntimeError("No SMS provider configured (Twilio or Telnyx)")
         msg.status = "sent"
-    except Exception as exc:
-        logger.exception("SMS send failed for lead %s", lead.id)
+    except Exception:
+        # Redacted (Phase 2, 2F): the dashboard timeline shows a safe marker + correlation id;
+        # the raw provider error stays in server logs.
+        from utils.correlation import get_correlation_id
+
+        cid = get_correlation_id()
+        logger.exception("SMS send failed for lead %s (correlation_id=%s)", lead.id, cid)
         msg.status = "failed"
-        msg.body = f"{body}\n\n[error: {exc}]"
+        msg.body = f"{body}\n\n[send failed — ref {cid[:12]}]"
     msg.save(update_fields=["provider_sid", "status", "body"])
     return msg

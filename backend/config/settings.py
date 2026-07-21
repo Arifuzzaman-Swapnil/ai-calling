@@ -49,6 +49,18 @@ if not DEBUG and FIELD_ENCRYPTION_KEY == "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD
 
     raise ImproperlyConfigured("FIELD_ENCRYPTION_KEY must be set in production.")
 
+# Key rotation (Phase 2, 2I): previous keys may still DECRYPT rows not yet re-encrypted;
+# the primary alone encrypts. Rotate = move the old primary here, set a new primary, run
+# `manage.py rotate_encrypted_fields --execute --confirm=rotate`. Validated at prod boot
+# (config/validation.py).
+FIELD_ENCRYPTION_KEYS_PREVIOUS = [
+    k.strip() for k in env("FIELD_ENCRYPTION_KEYS_PREVIOUS", default="").split(",") if k.strip()
+]
+# TEMPORARY migration flag: tolerate pre-encryption plaintext in encrypted columns. Flip to
+# False after rotate_encrypted_fields has run so invalid values fail visibly (2I).
+ENCRYPTION_ALLOW_LEGACY_PLAINTEXT = env("ENCRYPTION_ALLOW_LEGACY_PLAINTEXT", default=True,
+                                        cast=bool)
+
 # Public URL of this backend (Retell calls our function/webhook endpoints here).
 PUBLIC_BASE_URL = env("PUBLIC_BASE_URL", default="http://localhost:8000")
 
@@ -67,6 +79,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # First: stamp/ingest the correlation id so every later log line carries it (Phase 2, 2K).
+    "utils.middleware.CorrelationIdMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -75,7 +89,16 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    # Reset per-request tenant log context (finding #8 — was never registered, so every
+    # SystemLog row sat at tenant=NULL; require_tenant now sets it per request).
+    "tenants.logctx.TenantLogContextMiddleware",
 ]
+
+# Release identity (Phase 2, 2K/2M): stamped into images at build time, surfaced in logs,
+# Sentry tags, and /api/meta.
+RELEASE = env("GIT_SHA", default="")
+SERVICE_NAME = env("SERVICE_NAME", default="django")
+BUILD_TIME = env("BUILD_TIME", default="")
 
 ROOT_URLCONF = "config.urls"
 
@@ -213,14 +236,41 @@ REST_FRAMEWORK = {
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
+    # Structured failure taxonomy (Phase 2, 2F): adds {code, category, retryable,
+    # safe_message, correlation_id} to every error response WITHOUT renaming the legacy
+    # keys the frontend parses; unhandled exceptions become structured 500s, never raw
+    # tracebacks. See api/errors.py.
+    "EXCEPTION_HANDLER": "api.errors.drf_exception_handler",
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 25,
     "DEFAULT_THROTTLE_CLASSES": [
         "rest_framework.throttling.AnonRateThrottle",
         "rest_framework.throttling.UserRateThrottle",
     ],
-    "DEFAULT_THROTTLE_RATES": {"anon": "60/min", "user": "600/min", "public_write": "20/min"},
+    # Per-surface rate policies (Phase 2, 2J) — attached via ScopedRateThrottle on the views.
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": "60/min", "user": "600/min", "public_write": "20/min",
+        "login": env("THROTTLE_LOGIN", default="10/min"),          # brute-force guard
+        "signup": env("THROTTLE_SIGNUP", default="5/min"),
+        "manage_public": env("THROTTLE_MANAGE", default="15/min"),  # last-4 identity checks
+        "kb_upload": env("THROTTLE_KB_UPLOAD", default="30/hour"),
+        "test_agent": env("THROTTLE_TEST_AGENT", default="60/hour"),
+    },
+    # Trusted-proxy depth for client-IP resolution: with nginx in front set NUM_PROXIES=1 so
+    # throttle keys use the real client IP, not an attacker-rotated X-Forwarded-For.
+    "NUM_PROXIES": env("DRF_NUM_PROXIES", default=None, cast=lambda v: int(v) if v else None),
 }
+
+# ─── Request/upload size limits (Phase 2, 2J) ───
+DATA_UPLOAD_MAX_MEMORY_SIZE = env("DATA_UPLOAD_MAX_MEMORY_SIZE", default=5 * 1024 * 1024, cast=int)
+DATA_UPLOAD_MAX_NUMBER_FIELDS = env("DATA_UPLOAD_MAX_NUMBER_FIELDS", default=500, cast=int)
+FILE_UPLOAD_MAX_MEMORY_SIZE = env("FILE_UPLOAD_MAX_MEMORY_SIZE", default=5 * 1024 * 1024, cast=int)
+
+# Cross-origin admin/session POSTs (Django 4+ requires the scheme-qualified origin).
+CSRF_TRUSTED_ORIGINS = env("CSRF_TRUSTED_ORIGINS", default=[], cast=list)
+
+# Trusted proxy hops for audit-log client IPs (tenants/audit.py). 0 = trust REMOTE_ADDR only.
+TRUSTED_PROXY_COUNT = env("TRUSTED_PROXY_COUNT", default=0, cast=int)
 
 from datetime import timedelta  # noqa: E402
 
@@ -323,6 +373,11 @@ VOICE = {
     "PROVIDER": env("VOICE_PROVIDER", default="twilio"),       # twilio | telnyx | retell
     "OPENAI_API_KEY": env("OPENAI_API_KEY", default=""),
     "OPENAI_MODEL": env("OPENAI_MODEL", default="gpt-4o-mini"),
+    # Dependency timeout/retry strategy (Phase 2, 2K): every external dependency needs an
+    # explicit timeout. Live-call turns can't afford long hangs — fail fast and let the
+    # agent recover conversationally.
+    "OPENAI_TIMEOUT": env("OPENAI_TIMEOUT", default=30, cast=int),
+    "OPENAI_MAX_RETRIES": env("OPENAI_MAX_RETRIES", default=1, cast=int),
     # Public base of the FastAPI relay server (ngrok). https:// for TwiML, wss:// derived.
     "PUBLIC_BASE": env("VOICE_PUBLIC_BASE", default=""),       # e.g. https://abc.ngrok-free.dev
     "TTS_VOICE": env("VOICE_TTS_VOICE", default="en-US-Journey-O"),  # ConversationRelay voice
@@ -411,15 +466,27 @@ CELERY_TASK_ROUTES = {
     "voice.recording.*": {"queue": "recordings"},
 }
 
+# LOG_FORMAT=json switches the console handler to structured JSON (Phase 2, 2K) with the
+# full operational field set (environment/service/release/correlation_id/tenant_id/...).
+# Plain text stays the default so dev terminals and existing log consumers are unchanged.
+_LOG_FORMAT = env("LOG_FORMAT", default="plain")
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
     "filters": {
-        # PII redaction (Part P2.8): mask phone numbers before any log line is emitted.
+        # PII redaction (Part P2.8 + Phase 2 2K): masks phones, emails, bearer tokens, and
+        # secret-looking key=value pairs before any log line is emitted.
         "redact_phones": {"()": "crm.utils.log_redaction.PhoneRedactionFilter"},
     },
+    "formatters": {
+        "json": {"()": "utils.logging.JSONFormatter"},
+    },
     "handlers": {
-        "console": {"class": "logging.StreamHandler", "filters": ["redact_phones"]},
+        "console": {
+            "class": "logging.StreamHandler",
+            "filters": ["redact_phones"],
+            **({"formatter": "json"} if _LOG_FORMAT == "json" else {}),
+        },
         # Persist WARNING+ to the SystemLog table for the in-app Logs viewer (api/log_views.py).
         # Self-guarding + fail-silent (see tenants.log_handler); skips django.db to avoid recursion.
         "db": {"class": "tenants.log_handler.DBLogHandler", "level": "WARNING",
@@ -445,14 +512,22 @@ if _SENTRY_DSN:
             "SENTRY_DSN is set but sentry-sdk is not installed — run `pip install sentry-sdk`."
         ) from _exc
 
+    try:
+        from sentry_sdk.integrations.celery import CeleryIntegration
+
+        _celery_integrations = [CeleryIntegration()]
+    except Exception:
+        _celery_integrations = []
+
     sentry_sdk.init(
         dsn=_SENTRY_DSN,
         # environment/release tags so events are filterable by deploy (Phase 2, 2K).
         environment=ENVIRONMENT,
-        release=env("SENTRY_RELEASE", default="") or None,
+        release=env("SENTRY_RELEASE", default="") or RELEASE or None,
         integrations=[
             DjangoIntegration(transaction_style="url"),
             LoggingIntegration(level=_logging.INFO, event_level=_logging.ERROR),
+            *_celery_integrations,
         ],
         traces_sample_rate=env("SENTRY_TRACES_SAMPLE_RATE", default=0.05, cast=float),
         send_default_pii=False,

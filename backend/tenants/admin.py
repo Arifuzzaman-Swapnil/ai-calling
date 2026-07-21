@@ -22,8 +22,10 @@ class MembershipInline(admin.TabularInline):
 class ConfigInline(admin.StackedInline):
     model = TenantConfig
     extra = 0
-    # Encrypted creds are write-only-ish; show masked status instead of raw values.
-    exclude = ("twilio_auth_token",)
+    # Encrypted creds are never rendered (Phase 2, 2I): the change form previously showed
+    # the DECRYPTED account SID and Google client secret. Configured-status is shown by
+    # TenantAdmin.twilio_ready; replacement happens via the Settings API, not raw admin edits.
+    exclude = ("twilio_auth_token", "twilio_account_sid", "google_client_secret")
 
 
 @admin.register(Tenant)
