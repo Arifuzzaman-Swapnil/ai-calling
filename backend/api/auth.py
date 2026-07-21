@@ -74,27 +74,26 @@ def verify_twilio_webhook(request) -> bool:
         return False
 
 
-def verify_telnyx_webhook(request) -> bool:
-    """Verify a Telnyx webhook signature (Ed25519 over "{timestamp}|{raw_body}").
+def verify_telnyx_signature(signature: str, timestamp: str, body: bytes) -> bool:
+    """Pure Ed25519 check over "{timestamp}|{raw_body}" against settings.TELNYX["PUBLIC_KEY"].
 
-    Headers: `telnyx-signature-ed25519` (base64 sig) + `telnyx-timestamp` (unix). The
-    public key comes from the Telnyx portal (settings.TELNYX["PUBLIC_KEY"], base64).
+    Framework-agnostic (takes the already-extracted header values + raw body) so it is shared
+    by the Django webhook verifier below AND the FastAPI relay's sample-twiml guard, which
+    speak to different request objects.
     Fail-OPEN in dev (no key configured); fail-CLOSED in production.
     """
     public_key = getattr(settings, "TELNYX", {}).get("PUBLIC_KEY") or ""
-    signature = request.headers.get("telnyx-signature-ed25519", "")
-    timestamp = request.headers.get("telnyx-timestamp", "")
     if not public_key or not signature or not timestamp:
         if settings.DEBUG:
             return True
-        logger.error("Rejecting Telnyx webhook: public key/signature missing in production")
+        logger.error("Rejecting Telnyx request: public key/signature missing in production")
         return False
     try:
         import base64
 
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-        signed = f"{timestamp}|".encode("utf-8") + request.body
+        signed = f"{timestamp}|".encode("utf-8") + body
         Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key)).verify(
             base64.b64decode(signature), signed
         )
@@ -102,6 +101,19 @@ def verify_telnyx_webhook(request) -> bool:
     except Exception:
         logger.exception("Telnyx signature verification error")
         return False
+
+
+def verify_telnyx_webhook(request) -> bool:
+    """Verify a Telnyx webhook signature on a Django request.
+
+    Headers: `telnyx-signature-ed25519` (base64 sig) + `telnyx-timestamp` (unix). The
+    public key comes from the Telnyx portal (settings.TELNYX["PUBLIC_KEY"], base64).
+    """
+    return verify_telnyx_signature(
+        request.headers.get("telnyx-signature-ed25519", ""),
+        request.headers.get("telnyx-timestamp", ""),
+        request.body,
+    )
 
 
 def verify_function_token(request) -> bool:

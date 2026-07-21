@@ -1,7 +1,17 @@
 from django.urls import path
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from tenants import admin_views, auth_views, config_views, kb_views, sheets_views, test_views
+from tenants import (
+    admin_views,
+    auth_views,
+    config_views,
+    kb_views,
+    prompt_views,
+    sheets_views,
+    team_views,
+    template_views,
+    test_views,
+)
 
 urlpatterns = [
     path("auth/signup", auth_views.signup, name="signup"),
@@ -31,6 +41,24 @@ urlpatterns = [
     path("agent/test/start", test_views.test_start, name="test-start"),
     path("agent/test/turn", test_views.test_turn, name="test-turn"),
     path("agent/test/end", test_views.test_end, name="test-end"),
+
+    # Prompt versioning + A/B (tenant admin only)
+    path("prompts", prompt_views.AgentPromptListCreate.as_view(), name="prompts"),
+    path("prompts/report", prompt_views.prompt_report, name="prompts-report"),
+    path("prompts/<int:pk>", prompt_views.AgentPromptDetail.as_view(), name="prompt-detail"),
+    path("prompts/<int:pk>/activate", prompt_views.activate_prompt, name="prompt-activate"),
+    path("prompts/<int:pk>/deactivate", prompt_views.deactivate_prompt, name="prompt-deactivate"),
+
+    # Team invites (tenant admin: invite → accept → list members)
+    path("team/invite", team_views.generate_invite, name="team-invite"),
+    path("team/invite/accept", team_views.accept_invite, name="team-invite-accept"),
+    path("team/members", team_views.list_members, name="team-members"),
+
+    # Message templates (tenant SMS/email templates — CRUD + preview + test-send)
+    path("templates", template_views.MessageTemplateListCreate.as_view(), name="templates"),
+    path("templates/preview", template_views.preview_template, name="template-preview"),
+    path("templates/test-send", template_views.test_send_template, name="template-test-send"),
+    path("templates/<int:pk>", template_views.MessageTemplateDetail.as_view(), name="template-detail"),
 
     # Platform admin (Part P4-5) — staff only
     path("admin/tenants", admin_views.tenants_list, name="admin-tenants"),

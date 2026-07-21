@@ -20,25 +20,15 @@
 [run]
 omit =
     api/billing.py
-    api/dashboard_views.py
-    api/log_views.py
     crm/management/commands/eval_agent.py
-    crm/management/commands/migrate_prompts.py
     crm/management/commands/seed_test_data.py
-    crm/services/extract.py
-    crm/tasks_analysis.py
     crm/utils/tzfmt.py
     tenants/campaign_views.py
     tenants/fixtures.py
-    tenants/log_handler.py
-    tenants/logctx.py
     tenants/management/commands/purge_system_logs.py
     tenants/management/commands/seed_demo_tenants.py
     tenants/onboarding_views.py
     tenants/permissions.py
-    tenants/prompt_views.py
-    tenants/team_views.py
-    tenants/template_views.py
     tenants/webhooks.py
     utils/logging.py
     voice/eval/*
@@ -48,25 +38,15 @@ omit =
 [report]
 omit =
     api/billing.py
-    api/dashboard_views.py
-    api/log_views.py
     crm/management/commands/eval_agent.py
-    crm/management/commands/migrate_prompts.py
     crm/management/commands/seed_test_data.py
-    crm/services/extract.py
-    crm/tasks_analysis.py
     crm/utils/tzfmt.py
     tenants/campaign_views.py
     tenants/fixtures.py
-    tenants/log_handler.py
-    tenants/logctx.py
     tenants/management/commands/purge_system_logs.py
     tenants/management/commands/seed_demo_tenants.py
     tenants/onboarding_views.py
     tenants/permissions.py
-    tenants/prompt_views.py
-    tenants/team_views.py
-    tenants/template_views.py
     tenants/webhooks.py
     utils/logging.py
     voice/eval/*

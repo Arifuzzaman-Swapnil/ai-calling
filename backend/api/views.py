@@ -538,13 +538,20 @@ def sample_twiml(request):
     voice = request.GET.get("voice", "")
     text = request.GET.get("text", "Hello.")
     call_sid = request.GET.get("call_sid", "") or request.POST.get("CallSid", "")
-    # Validate before the Telnyx side effect — this endpoint is public and unsigned, so
-    # an unknown voice must not still buy an authenticated call to the carrier's API.
+    # Validate before the Telnyx side effect — this endpoint is public, so an unknown voice
+    # must not still buy an authenticated call to the carrier's API.
     if not is_known_voice(voice):
         logger.warning("sample_twiml: unknown voice id %r", voice[:80])
         return HttpResponse(SAFE_HANGUP, content_type="text/xml")
-    if call_sid:
+    # The recording POST hits Telnyx's API with the supplied call_sid. Only a genuinely
+    # Telnyx-signed fetch may trigger it — otherwise anyone could arm recording on an
+    # arbitrary call_sid. Still return the (harmless, static) TwiML either way so a legit
+    # announcement is never dropped over a missing signature.
+    if call_sid and verify_telnyx_webhook(request):
         _start_sample_recording(call_sid)
+    elif call_sid:
+        logger.warning("sample_twiml: unsigned/invalid request — skipping recording for %r",
+                       call_sid[:80])
     return HttpResponse(sample_twiml_xml(voice, text), content_type="text/xml")
 
 

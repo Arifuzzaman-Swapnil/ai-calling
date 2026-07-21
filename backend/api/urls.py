@@ -1,6 +1,6 @@
 from django.urls import path
 
-from api import views
+from api import dashboard_views, log_views, views
 
 urlpatterns = [
     path("health", views.health, name="health"),
@@ -38,6 +38,16 @@ urlpatterns = [
     path("appointments", views.AppointmentListCreateView.as_view(), name="appointments"),
     path("availability", views.availability, name="availability"),
     path("metrics", views.metrics, name="metrics"),
+
+    # ── Dashboard: live calls, conversion funnel, CSV export ──
+    path("calls/live", dashboard_views.live_calls, name="calls-live"),
+    path("metrics/funnel", dashboard_views.funnel_metrics, name="metrics-funnel"),
+    path("exports", dashboard_views.export_csv, name="exports"),
+
+    # ── In-app Logs viewer (system / activity / calls) ──
+    path("logs/system", log_views.system_logs, name="logs-system"),
+    path("logs/activity", log_views.activity_logs, name="logs-activity"),
+    path("logs/calls", log_views.call_logs, name="logs-calls"),
 
     # ── calendar: tasks, day-off, unified feed (Part C-2) ──
     path("calendar", views.calendar_feed, name="calendar-feed"),

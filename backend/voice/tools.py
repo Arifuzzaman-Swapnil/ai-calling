@@ -930,10 +930,65 @@ def _transfer_call(session, **_):
                           "No one is available to transfer to right now — do NOT say you are "
                           "transferring them. Offer a callback or an appointment instead.")
     session.pending_end = {"reason": "transfer", "to": number}
+    # Realtime bridges over the carrier REST API (tools.perform_transfer) instead of the
+    # ConversationRelay <Connect action>; flag it so voice/realtime.py defers the redirect
+    # until the handoff line has played. No-op for text mode (the relay reads pending_end).
+    session.pending_transfer = True
     return _success("transfer_armed",
                     "Tell the caller you're connecting them to a team member now, briefly — the "
                     "transfer starts right after your reply.",
                     to=number)
+
+
+def perform_transfer(session) -> bool:
+    """Execute a REALTIME live-agent transfer by redirecting the in-progress carrier leg to the
+    human number that `_transfer_call` armed on the session. Text mode bridges via
+    ConversationRelay's <Connect action>/<Dial>; realtime has no such callback, so we push new
+    Dial markup over the carrier REST API. Returns True on a successful redirect; fail-safe
+    (logs + returns False) so a botched transfer never crashes the call teardown."""
+    from xml.sax.saxutils import escape
+
+    from django.conf import settings as dj_settings
+
+    from voice import tenancy
+
+    pend = getattr(session, "pending_end", None) or {}
+    number = pend.get("to", "")
+    call_sid = getattr(session, "call_sid", "")
+    if not number or not call_sid:
+        return False
+
+    tenant = _session_tenant(session)
+    provider = (getattr(session, "provider", "") or "").lower()
+    dial_twiml = ('<?xml version="1.0" encoding="UTF-8"?>'
+                  f'<Response><Dial>{escape(number)}</Dial></Response>')
+    try:
+        if provider == "telnyx":
+            import requests
+
+            api_key = tenancy.telnyx_creds(tenant)[0]
+            account_sid = dj_settings.TELNYX.get("ACCOUNT_SID", "")
+            if not (api_key and account_sid):
+                logger.warning("perform_transfer: Telnyx creds missing for %s", call_sid)
+                return False
+            url = (f"https://api.telnyx.com/v2/texml/Accounts/{account_sid}"
+                   f"/Calls/{call_sid}/Update.json")
+            resp = requests.post(url, headers={"Authorization": f"Bearer {api_key}"},
+                                 json={"Texml": dial_twiml}, timeout=10)
+            return 200 <= resp.status_code < 300
+
+        # default: Twilio — redirect the live leg with fresh <Dial> TwiML.
+        account_sid, auth_token, _from = tenancy.twilio_creds(tenant)
+        if not (account_sid and auth_token):
+            logger.warning("perform_transfer: Twilio creds missing for %s", call_sid)
+            return False
+        from twilio.rest import Client
+
+        Client(account_sid, auth_token).calls(call_sid).update(twiml=dial_twiml)
+        return True
+    except Exception:
+        logger.exception("perform_transfer failed for %s", call_sid)
+        return False
 
 
 def _schedule_callback(session, date="", time="", **_):

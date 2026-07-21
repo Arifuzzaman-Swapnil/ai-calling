@@ -301,6 +301,12 @@ class CallLog(models.Model):
     # raw server logs. `retell_call_id` ("provider:call_sid") doubles as the trace id.
     trace = models.JSONField(default=dict, blank=True)
     prompt_version = models.CharField(max_length=20, blank=True)  # sha256 prefix of the live prompt
+    # The AgentPrompt version this call actually ran (Part prompt-A/B). Nullable: legacy calls
+    # and calls that fell back to TenantConfig/default carry none. SET_NULL so deleting a
+    # version keeps the historical calls (prompt_report shows them as "(deleted version)").
+    prompt = models.ForeignKey(
+        "crm.AgentPrompt", on_delete=models.SET_NULL, null=True, blank=True, related_name="calls"
+    )
     direction = models.CharField(max_length=8, blank=True)  # inbound/outbound
     collected_fields = models.JSONField(default=dict, blank=True)  # raw structured extraction
     script = models.JSONField(default=dict, blank=True)  # pre-call AI Q&A script snapshot
@@ -417,6 +423,88 @@ class CallAnalysis(models.Model):
 
     def __str__(self):
         return f"CallAnalysis<call={self.call_log_id} score={self.score}>"
+
+
+# ─────────────────────── prompt versioning / A-B ───────────────────────
+
+class AgentPrompt(models.Model):
+    """A versioned agent system-prompt for a tenant (prompt A/B).
+
+    Several versions may be `is_active` at once → a weighted A/B pool that
+    `voice.tenancy.active_prompt` samples once per call; a single active version is always used.
+    New versions start inactive so authoring never disrupts live calls. When none is active the
+    agent falls back to TenantConfig.agent_prompt, then the bundled default.
+    """
+    tenant = _tenant_fk("agent_prompts")
+    name = models.CharField(max_length=120)
+    content = models.TextField()
+    version = models.PositiveIntegerField(default=1)   # per-tenant, monotonic (assigned in code)
+    is_active = models.BooleanField(default=False, db_index=True)
+    weight = models.PositiveSmallIntegerField(default=1)  # relative A/B weight among active versions
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-is_active", "-version", "-created_at"]
+
+    def __str__(self):
+        return f"AgentPrompt<{self.name} v{self.version} tenant={self.tenant_id}>"
+
+
+class EvalRun(models.Model):
+    """One offline agent-eval run (`manage.py eval_agent`) — a prompt version's quality snapshot,
+    queryable/comparable over time. Persisted AFTER the harness's rolled-back fixture transaction,
+    so the eval leads/tenant roll back but the scores are kept."""
+    prompt = models.ForeignKey(
+        "crm.AgentPrompt", on_delete=models.SET_NULL, null=True, blank=True, related_name="eval_runs"
+    )
+    prompt_source = models.CharField(max_length=200, blank=True)
+    prompt_sha = models.CharField(max_length=64, blank=True)
+    agent_model = models.CharField(max_length=80, blank=True)
+    judge_model = models.CharField(max_length=80, blank=True)   # "" when --no-judge
+    samples = models.PositiveIntegerField(default=1)
+    git_sha = models.CharField(max_length=40, blank=True)
+    overall = models.CharField(max_length=10, blank=True)       # PASS/WARN/FAIL/PARTIAL
+    totals = models.JSONField(default=dict, blank=True)         # {"pass":n,"warn":n,"fail":n,"partial":n}
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"EvalRun<{self.overall} {self.prompt_source} @ {self.created_at:%Y-%m-%d}>"
+
+
+class EvalResult(models.Model):
+    """Per-scenario result within an EvalRun."""
+    run = models.ForeignKey(EvalRun, on_delete=models.CASCADE, related_name="results")
+    scenario_id = models.CharField(max_length=80)
+    verdict = models.CharField(max_length=10)                  # PASS/WARN/FAIL/PARTIAL
+    deterministic = models.JSONField(default=dict, blank=True)
+    judge = models.JSONField(default=dict, blank=True)
+    errors = models.JSONField(default=list, blank=True)
+
+    def __str__(self):
+        return f"EvalResult<{self.scenario_id} {self.verdict}>"
+
+
+class MessageTemplate(models.Model):
+    """A tenant-authored SMS/email template (Django-template body with {{first_name}} etc.),
+    editable + previewable + test-sendable from the dashboard. Distinct from `Message` (an
+    actually-sent row): this is the reusable source. `kind`/`channel` are free-form labels."""
+    tenant = _tenant_fk("message_templates")
+    name = models.CharField(max_length=160)
+    kind = models.CharField(max_length=40, blank=True)      # e.g. followup / reminder / recap
+    channel = models.CharField(max_length=20, default="sms")  # sms / email
+    body_template = models.TextField()                       # Django-template source
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"MessageTemplate<{self.name} ({self.channel}) tenant={self.tenant_id}>"
 
 
 # ─────────────────────────── message ───────────────────────────

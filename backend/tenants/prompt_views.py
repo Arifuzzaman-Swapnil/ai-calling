@@ -88,14 +88,16 @@ def prompt_report(request):
     call volume, booking rate, and the AI QA scores. Lets an A/B test be judged on live results,
     not just the offline eval. Only calls stamped with a version (post this feature) are counted."""
     tenant = require_tenant(request)
+    # avg_ai_score maps to our CallAnalysis.score (0-100 weighted pass ratio). The fork's
+    # objection_handling_score / hallucination_detected columns don't exist in our schema
+    # (CallAnalysis stores rules/score/flags), so those metrics are intentionally omitted
+    # rather than reported as always-null.
     rows = (CallLog.objects.filter(tenant=tenant, prompt__isnull=False)
             .values("prompt")
             .annotate(
                 calls=Count("id"),
                 booked=Count("id", filter=Q(disposition=Disposition.BOOKED)),
-                avg_ai_score=Avg("analysis__ai_score"),
-                avg_objection=Avg("analysis__objection_handling_score"),
-                hallucinations=Count("analysis", filter=Q(analysis__hallucination_detected=True)),
+                avg_ai_score=Avg("analysis__score"),
             ))
     by_id = {p.id: p for p in AgentPrompt.objects.filter(tenant=tenant)}
     report = []
@@ -111,8 +113,6 @@ def prompt_report(request):
             "booked": r["booked"] or 0,
             "booking_rate": round((r["booked"] or 0) / calls, 3) if calls else 0.0,
             "avg_ai_score": round(r["avg_ai_score"], 1) if r["avg_ai_score"] is not None else None,
-            "avg_objection_score": round(r["avg_objection"], 1) if r["avg_objection"] is not None else None,
-            "hallucination_rate": round((r["hallucinations"] or 0) / calls, 3) if calls else 0.0,
         })
     report.sort(key=lambda x: (not x["is_active"], -(x["version"] or 0)))
     return Response({"report": report})

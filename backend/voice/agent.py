@@ -29,8 +29,13 @@ def _default_prompt() -> str:
         return "You are Hailey, a friendly real estate scheduling assistant for Jahid Khan."
 
 
-def _base_prompt(tenant=None) -> str:
-    """Per-tenant agent prompt (TenantConfig.agent_prompt), else the bundled default."""
+def _base_prompt(tenant=None, prompt_obj=None) -> str:
+    """Base agent prompt. Precedence: an explicit AgentPrompt version (prompt A/B, chosen by
+    voice.tenancy.active_prompt), else the tenant's TenantConfig.agent_prompt, else the bundled
+    default. `prompt_obj` is passed by the caller (system_prompt for live calls, the eval
+    harness for a pinned run) so this stays a pure resolver."""
+    if prompt_obj is not None and getattr(prompt_obj, "content", ""):
+        return prompt_obj.content
     cfg = tenancy.config_for(tenant)
     if cfg and cfg.agent_prompt:
         return cfg.agent_prompt
@@ -250,10 +255,13 @@ def _direction_context(direction: str) -> str:
 
 
 def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None,
-                  direction: str = "outbound") -> str:
-    """Rendered prompt: placeholders substituted + concrete date context + caller context."""
+                  direction: str = "outbound", prompt_obj=None) -> str:
+    """Rendered prompt: placeholders substituted + concrete date context + caller context.
+
+    `prompt_obj` is the AgentPrompt version chosen for this call (prompt A/B); when None the
+    base falls back to TenantConfig.agent_prompt then the bundled default."""
     subs = _substitutions(lead, tenant)
-    base = _render(_base_prompt(tenant), subs)
+    base = _render(_base_prompt(tenant, prompt_obj), subs)
 
     ctx = ["", _direction_context(direction), "", _date_context(lead, tenant), "",
            "## Known caller context (use naturally; phone is the identifier)"]
@@ -318,12 +326,20 @@ def init_session(session):
     script = _resolve_call_script(session, lead)
     if hasattr(session, "script"):
         session.script = script
+    # Prompt A/B: pick the tenant's live AgentPrompt version for THIS call (weighted among the
+    # active pool, or None to fall back). Selected once here so the rendered prompt and the
+    # stamped version can't disagree.
+    prompt_obj = tenancy.active_prompt(tenant)
     prompt = system_prompt(lead, tenant, script=script,
-                           direction=getattr(session, "direction", "") or "outbound")
+                           direction=getattr(session, "direction", "") or "outbound",
+                           prompt_obj=prompt_obj)
     session.messages = [{"role": "system", "content": prompt}]
-    # Decision trace (Part P2.4): tie the call to the exact prompt text that was live.
+    # Decision trace (Part P2.4): tie the call to the exact prompt text that was live, and to
+    # the AgentPrompt version id (stamped onto CallLog.prompt by postcall.save_call → the
+    # per-version live report in tenants.prompt_views.prompt_report).
     if hasattr(session, "llm_meta"):
         session.llm_meta["prompt_version"] = hashlib.sha256(prompt.encode()).hexdigest()[:12]
+        session.llm_meta["agent_prompt_id"] = prompt_obj.id if prompt_obj else None
 
 
 def _meter_tokens(session, resp):

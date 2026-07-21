@@ -1409,18 +1409,35 @@ class SampleTwimlInjectionTests(TestCase):
         self.assertEqual(say.text, "Tom & Jerry <hi>")  # round-trips as data
 
     def test_unknown_voice_does_not_trigger_telnyx_recording(self):
-        """Pins validate-before-side-effect: an unsigned request must not buy an
-        authenticated call to the carrier's API just by naming a call_sid."""
+        """Pins validate-before-side-effect: an unknown voice must not buy an authenticated
+        call to the carrier's API just by naming a call_sid."""
         from unittest.mock import patch
-
-        from tenants.voices import VALID_IDS
 
         with patch("api.views._start_sample_recording") as mock_rec:
             self.client.get(self.URL, {"voice": self.EVIL, "call_sid": "CA123"})
             mock_rec.assert_not_called()
 
-        with patch("api.views._start_sample_recording") as mock_rec:
-            self.client.get(self.URL, {"voice": sorted(VALID_IDS)[0], "call_sid": "CA123"})
+    def test_recording_requires_verified_telnyx_signature(self):
+        """Even a KNOWN voice must not arm a Telnyx recording on the supplied call_sid unless
+        the request is a genuinely Telnyx-signed fetch — the endpoint is public. The TwiML
+        itself is still returned either way so a legit announcement is never dropped."""
+        from unittest.mock import patch
+
+        from tenants.voices import VALID_IDS
+
+        vid = sorted(VALID_IDS)[0]
+
+        # Unsigned / invalid signature → side effect skipped, TwiML still served.
+        with patch("api.views._start_sample_recording") as mock_rec, \
+                patch("api.views.verify_telnyx_webhook", return_value=False):
+            resp = self.client.get(self.URL, {"voice": vid, "call_sid": "CA123"})
+            mock_rec.assert_not_called()
+            self.assertIn("<Say", resp.content.decode())
+
+        # Verified Telnyx fetch → recording fires.
+        with patch("api.views._start_sample_recording") as mock_rec, \
+                patch("api.views.verify_telnyx_webhook", return_value=True):
+            self.client.get(self.URL, {"voice": vid, "call_sid": "CA123"})
             mock_rec.assert_called_once_with("CA123")
 
 

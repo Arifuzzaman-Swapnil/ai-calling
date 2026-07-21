@@ -57,6 +57,53 @@ class TenantMembership(models.Model):
         return f"{self.user} @ {self.tenant} ({self.role})"
 
 
+def _invite_token() -> str:
+    """Module-level (not a lambda) so the field default is migration-serializable."""
+    return uuid.uuid4().hex
+
+
+class TenantInvite(models.Model):
+    """A pending team invite. `token` gates a public accept link; expiry is enforced by the
+    accept query (`expires_at__gt=now`) and acceptance deletes the row (no accepted flag)."""
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="invites")
+    email = models.EmailField()
+    role = models.CharField(max_length=10, choices=TenantMembership.Role.choices,
+                            default=TenantMembership.Role.MEMBER)
+    token = models.CharField(max_length=32, unique=True, default=_invite_token)
+    expires_at = models.DateTimeField()
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                   on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"TenantInvite<{self.email} → {self.tenant} ({self.role})>"
+
+
+class SystemLog(models.Model):
+    """Persisted application log rows for the in-app Logs viewer (api/log_views.py). Written by
+    tenants.log_handler.DBLogHandler; field shape matches exactly what that handler sets. tenant
+    is nullable — logs emitted outside a tenant request context carry none."""
+    tenant = models.ForeignKey(Tenant, null=True, blank=True, on_delete=models.SET_NULL,
+                               related_name="system_logs")
+    level = models.CharField(max_length=10, db_index=True)     # WARNING / ERROR / …
+    logger_name = models.CharField(max_length=120, blank=True)
+    message = models.TextField(blank=True)
+    traceback = models.TextField(blank=True)
+    module = models.CharField(max_length=120, blank=True)
+    func = models.CharField(max_length=120, blank=True)
+    line = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"SystemLog<{self.level} {self.logger_name}: {self.message[:50]}>"
+
+
 class TenantConfig(models.Model):
     """Per-tenant agent + voice + telephony + KB config (replaces global settings dicts)."""
 

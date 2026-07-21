@@ -44,8 +44,8 @@ def funnel_metrics(request):
     """GET /api/metrics/funnel - aggregates lead statuses for conversion funnel."""
     tenant = require_tenant(request)
     
-    total_leads = Lead.objects.filter(tenant=tenant, is_deleted=False).count()
-    contacted = Lead.objects.filter(tenant=tenant, is_deleted=False).exclude(status="new").count()
+    total_leads = Lead.objects.filter(tenant=tenant, is_archived=False).count()
+    contacted = Lead.objects.filter(tenant=tenant, is_archived=False).exclude(status="new").count()
     
     answered = CallLog.objects.filter(
         tenant=tenant,
@@ -54,7 +54,7 @@ def funnel_metrics(request):
     
     qualified = Lead.objects.filter(
         tenant=tenant,
-        is_deleted=False,
+        is_archived=False,
         disposition__in=[
             "qualified_manual_followup",
             "booked_appointment",
@@ -95,7 +95,7 @@ def export_csv(request):
     entity = request.query_params.get("entity", "leads")
     
     if entity == "leads":
-        queryset = Lead.objects.filter(tenant=tenant, is_deleted=False).order_by("-created_at")
+        queryset = Lead.objects.filter(tenant=tenant, is_archived=False).order_by("-created_at")
         headers = ["ID", "Name", "Phone", "Email", "Status", "Disposition", "Score", "Created"]
         
         def iter_items():

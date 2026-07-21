@@ -124,3 +124,40 @@ def telnyx_voice(tenant) -> str:
     if cfg and getattr(cfg, "telnyx_tts_voice", ""):
         return cfg.telnyx_tts_voice
     return settings.TELNYX.get("TTS_VOICE", "")
+
+
+def realtime_voice(tenant) -> str:
+    """OpenAI Realtime API voice id (speech-to-speech), tenant override else global default.
+
+    Realtime voices are a fixed OpenAI set (e.g. 'marin', 'cedar', 'alloy'); this is distinct
+    from tts_voice/telnyx_voice, which are the carrier's ConversationRelay TTS voice ids.
+    TenantConfig may not define `realtime_voice` yet, so it is read via getattr.
+    """
+    cfg = config_for(tenant)
+    if cfg and getattr(cfg, "realtime_voice", ""):
+        return cfg.realtime_voice
+    return settings.VOICE.get("REALTIME_VOICE", "marin")
+
+
+# ── per-tenant prompt A/B selection ──
+
+def active_prompt(tenant):
+    """Pick the AgentPrompt version this call should run, or None to fall back to
+    TenantConfig.agent_prompt / the bundled default (see voice.agent._base_prompt).
+
+    No active version → None. One active → that one. Several active → a weighted-random pick
+    (the A/B pool; `weight` is the relative share). The eval harness monkeypatches this to pin
+    a specific version, so keep it a plain module-level function.
+    """
+    if tenant is None:
+        return None
+    from crm.models import AgentPrompt
+
+    active = list(AgentPrompt.objects.filter(tenant=tenant, is_active=True))
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+    import random
+
+    return random.choices(active, weights=[max(1, p.weight) for p in active], k=1)[0]

@@ -55,6 +55,11 @@ class Session:
     # hits <Connect action>'s URL, which turns this into <Hangup/> or <Dial> TwiML.
     # {"reason": "hangup"} or {"reason": "transfer", "to": "+1..."}.
     pending_end: dict = field(default_factory=dict)
+    # Realtime (speech-to-speech) transfer flag. Text mode bridges via ConversationRelay's
+    # <Connect action>/<Dial>; realtime has no such callback, so transfer_call also sets this
+    # and voice/realtime.py defers the carrier redirect (tools.perform_transfer) until the
+    # handoff line finishes playing. Harmless in text mode (the relay reads pending_end).
+    pending_transfer: bool = False
     # tool_call_id -> serialized result already returned for it. A duplicate tool event
     # (model retry, replayed webhook) replays the cached result instead of re-executing,
     # so it can never double-book / double-text / double-DNC.

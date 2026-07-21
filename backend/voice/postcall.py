@@ -64,6 +64,9 @@ def save_call(session):
         "summary": summary,
         "trace": trace,
         "prompt_version": llm_meta.get("prompt_version", ""),
+        # The AgentPrompt version this call ran (prompt A/B), set at init_session. Nullable:
+        # None when the call fell back to TenantConfig/default. Feeds prompt_report.
+        "prompt_id": llm_meta.get("agent_prompt_id"),
     }
     call_log = (
         CallLog.objects.filter(retell_call_id=key).first()

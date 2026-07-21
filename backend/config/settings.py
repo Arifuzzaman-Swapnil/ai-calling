@@ -157,6 +157,9 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Frontend base URL (public SPA) — used to build reschedule/manage links in emails.
 FRONTEND_BASE_URL = env("FRONTEND_BASE_URL", default="http://localhost:5173")
+# Alias used by the team-invite flow (tenants/team_views.py). Same value as FRONTEND_BASE_URL
+# unless overridden — the parked module referenced FRONTEND_URL, which didn't exist.
+FRONTEND_URL = env("FRONTEND_URL", default=FRONTEND_BASE_URL)
 
 # ─── Email (confirmations / reminders / reschedule links) ───
 # Dev default = console backend (prints emails to the terminal, no creds needed).
@@ -363,8 +366,12 @@ LOGGING = {
     },
     "handlers": {
         "console": {"class": "logging.StreamHandler", "filters": ["redact_phones"]},
+        # Persist WARNING+ to the SystemLog table for the in-app Logs viewer (api/log_views.py).
+        # Self-guarding + fail-silent (see tenants.log_handler); skips django.db to avoid recursion.
+        "db": {"class": "tenants.log_handler.DBLogHandler", "level": "WARNING",
+               "filters": ["redact_phones"]},
     },
-    "root": {"handlers": ["console"], "level": "INFO"},
+    "root": {"handlers": ["console", "db"], "level": "INFO"},
 }
 
 # ─── Sentry (optional, enabled when SENTRY_DSN is set) ───
