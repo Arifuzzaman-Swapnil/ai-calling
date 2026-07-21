@@ -54,7 +54,8 @@ def _tenant_for_number(to_number: str):
     return rec.tenant if rec else None
 
 
-def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") -> str:
+def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="",
+           brain="", brain_model="") -> str:
     """Build ConversationRelay markup using the tenant's voice + greeting.
 
     Works for both Twilio (TwiML) and Telnyx (TeXML) — the `<Connect><ConversationRelay>`
@@ -109,6 +110,13 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="") 
         params += f'<Parameter name="lead_id" value={quoteattr(str(lead_id))}/>'
     if tenant is not None:
         params += f'<Parameter name="tenant_id" value="{tenant.id}"/>'
+    # Multi-brain (Phase 1.5): carry the dial-time resolved brain into the relay setup as a
+    # <Parameter> — ConversationRelay only propagates <Parameter> children as customParameters,
+    # NOT the fetch URL's query string, so without this the per-call override is silently lost.
+    if brain:
+        params += f'<Parameter name="brain" value={quoteattr(brain)}/>'
+    if brain_model:
+        params += f'<Parameter name="brain_model" value={quoteattr(brain_model)}/>'
 
     cfg = settings.VOICE
     language_el = ""
@@ -191,6 +199,10 @@ async def twiml(request: Request):
     from_number = request.query_params.get("From", "")
     call_sid = request.query_params.get("CallSid", "")
     account_sid = request.query_params.get("AccountSid", "")
+    # Multi-brain (Phase 1.5): the per-call resolved brain rides the fetch URL query string; read it
+    # here so _twiml can re-emit it as a <Parameter> (the query string itself never reaches setup).
+    brain = request.query_params.get("brain", "")
+    brain_model = request.query_params.get("brain_model", "")
     if not to_number or not from_number or not call_sid or not account_sid:
         try:
             form = await request.form()
@@ -201,7 +213,7 @@ async def twiml(request: Request):
         except Exception:
             pass
     xml, resolved_lead_id, resolved_tenant_id = await asyncio.to_thread(
-        _twiml, lead_id, tenant_id, to_number, provider, from_number
+        _twiml, lead_id, tenant_id, to_number, provider, from_number, brain, brain_model
     )
     # Start call recording HERE, not at websocket setup: this TeXML fetch carries the
     # `v3:…` CallSid that Telnyx's recording API requires — the ws setup callSid is a UUID
@@ -421,6 +433,30 @@ async def relay(ws: WebSocket):
                 from voice import languages as _langs
 
                 session.likely_language = _langs.detect_language(session.phone or "")
+                # Multi-brain (Phase 1.5): outbound calls carry the resolved brain as a customParameter;
+                # inbound/default calls resolve from the tenant/platform default. Defaults to openai so
+                # existing calls are unchanged — only an explicit gemini selection routes to the new
+                # brains layer. ALL of this runs off the event loop (ORM inside) and degrades an
+                # unconfigured provider to openai so a lost/missing key never yields a dead call.
+                from voice import brains as _brains
+
+                _brain = (params.get("brain") or "").strip().lower()
+                _bmodel = (params.get("brain_model") or "").strip()
+
+                def _resolve_call_brain():
+                    override = _brain if _brain in ("openai", "gemini") else ""
+                    res = _brains.resolve_brain(
+                        manual_override=override,
+                        tenant=tenancy.resolve_tenant(session.tenant_id))
+                    if not res["available"]:
+                        return "openai", ""  # requested/default provider isn't configured — fall back
+                    # Honor the exact dial-time model when an explicit override rode the URL.
+                    model = _bmodel if (override and _bmodel) else res["model"]
+                    return res["provider"], model
+
+                _brain, _bmodel = await asyncio.to_thread(_resolve_call_brain)
+                session.brain_provider = _brain if _brain in ("openai", "gemini") else "openai"
+                session.brain_model = _bmodel
                 await asyncio.to_thread(agent.init_session, session)
                 await asyncio.to_thread(state.save, session)
                 # Best-effort call recording — one hook covers both inbound and outbound
@@ -465,7 +501,14 @@ async def relay(ws: WebSocket):
                         loop,
                     )
 
-                reply = await asyncio.to_thread(agent.respond, session, user_text, _on_tool_start)
+                # Multi-brain dispatch (Phase 1.5): only an explicit Gemini selection takes the new
+                # brains path; OpenAI/default is the existing agent.respond call, byte-for-byte.
+                if getattr(session, "brain_provider", "openai") == "gemini":
+                    from voice import brains as _brains
+
+                    reply = await asyncio.to_thread(_brains.run_turn, session, user_text, _on_tool_start)
+                else:
+                    reply = await asyncio.to_thread(agent.respond, session, user_text, _on_tool_start)
                 await asyncio.to_thread(state.save, session)
                 # If switch_language ran this turn, tell ConversationRelay to change STT+TTS BEFORE
                 # the (now non-English) reply is spoken. Mirrors the pending_end handling below.

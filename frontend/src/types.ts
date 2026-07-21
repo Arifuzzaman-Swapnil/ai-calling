@@ -54,6 +54,7 @@ export interface CallLog {
   direction: string;
   sentiment: string;
   duration_seconds: number | null;
+  brain_provider?: string; // Phase 1.5: which reasoning brain ran this call (openai | gemini)
   script?: CallScript;
   created_at: string;
   ended_at: string | null;

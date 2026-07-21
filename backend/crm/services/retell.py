@@ -44,11 +44,12 @@ def build_dynamic_variables(lead) -> dict:
     }
 
 
-def trigger_outbound_call(lead, call_type: str = "qualify") -> dict:
+def trigger_outbound_call(lead, call_type: str = "qualify", brain: str = "") -> dict:
     """
     Gate → place call → log. Returns {started, reason, call_id?}.
     Single entry point for ALL dialing (admin, intake, test_call, sheet, /calls/start).
     Routes to the configured voice provider (Twilio self-hosted by default; Retell legacy).
+    `brain` is an optional per-call reasoning-brain override (Phase 1.5); "" = system default.
     """
     if settings.VOICE["PROVIDER"] == "twilio":
         from crm.services.telephony import start_outbound_call
@@ -58,7 +59,7 @@ def trigger_outbound_call(lead, call_type: str = "qualify") -> dict:
     if settings.VOICE["PROVIDER"] == "telnyx":
         from crm.services.telephony_telnyx import start_outbound_call
 
-        return start_outbound_call(lead, call_type=call_type)
+        return start_outbound_call(lead, call_type=call_type, brain=brain)
 
     allowed, reason = can_call(lead)
     if not allowed:

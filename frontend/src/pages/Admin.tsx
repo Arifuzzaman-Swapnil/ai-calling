@@ -15,49 +15,130 @@ export default function Admin() {
   if (!user?.is_staff) return <Navigate to="/" replace />;
   return (
     <div className="space-y-6">
-      <OpenAiKeyCard />
+      <AiProvidersCard />
       <TenantsCard />
       <AuditCard />
     </div>
   );
 }
 
-function OpenAiKeyCard() {
+// Phase 1.5 — platform AI Providers: the OpenAI + Gemini credentials plus the system-default
+// reasoning brain. Keys are write-only (never echoed); a provider can't be made the default
+// until its key is set (the server enforces this too).
+function AiProvidersCard() {
   const qc = useQueryClient();
   const toast = useToast();
   const { data, isLoading, isError, refetch } = useQuery({ queryKey: ["admin-openai"], queryFn: api.adminGetOpenAiKey });
-  const [key, setKey] = useState("");
-  const mut = useMutation({
-    mutationFn: () => api.adminSetOpenAiKey(key),
-    onSuccess: () => {
-      setKey("");
-      qc.invalidateQueries({ queryKey: ["admin-openai"] });
-      toast.success("OpenAI key saved");
-    },
-    onError: () => toast.error("Couldn’t save the key"),
+  const [openaiKey, setOpenaiKey] = useState("");
+  const [geminiKey, setGeminiKey] = useState("");
+  const invalidate = () => qc.invalidateQueries({ queryKey: ["admin-openai"] });
+
+  const saveOpenai = useMutation({
+    mutationFn: () => api.adminSetOpenAiKey(openaiKey),
+    onSuccess: () => { setOpenaiKey(""); invalidate(); toast.success("OpenAI key saved"); },
+    onError: () => toast.error("Couldn’t save the OpenAI key"),
   });
+  const saveGemini = useMutation({
+    mutationFn: () => api.adminSetAiProviders({ gemini_api_key: geminiKey }),
+    onSuccess: () => { setGeminiKey(""); invalidate(); toast.success("Gemini key saved"); },
+    onError: () => toast.error("Couldn’t save the Gemini key"),
+  });
+  const setDefault = useMutation({
+    mutationFn: (provider: string) => api.adminSetAiProviders({ default_brain_provider: provider }),
+    onSuccess: (_r, provider) => { invalidate(); toast.success(`Default brain → ${provider === "gemini" ? "Gemini" : "OpenAI"}`); },
+    onError: (e: unknown) => {
+      const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error;
+      toast.error(msg || "Couldn’t change the default brain");
+    },
+  });
+
+  const current = data?.default_brain_provider ?? "openai";
+
   return (
-    <Card title="Platform OpenAI key" subtitle="Global key used for all tenants' agents & embeddings. Never displayed.">
+    <Card title="AI Providers" subtitle="Reasoning brains available to every tenant. Keys are never displayed.">
       {isLoading ? (
-        <Skeleton className="h-5 w-64" />
+        <Skeleton className="h-24 w-full" />
       ) : isError ? (
-        <ErrorState title="Couldn’t load key status" onRetry={refetch} />
+        <ErrorState title="Couldn’t load provider status" onRetry={refetch} />
       ) : (
-        <div className="mb-3 flex items-center gap-2 text-sm">
-          <span className={`dot ${data?.configured ? "bg-success" : "bg-faint"}`} />
-          <span className="text-muted">
-            {data?.configured ? `Configured · model ${data.model}` : "Not configured"}
-            {data?.updated_at && ` · updated ${new Date(data.updated_at).toLocaleDateString()}`}
-          </span>
+        <div className="space-y-5">
+          {/* OpenAI */}
+          <ProviderRow
+            name="OpenAI"
+            configured={!!data?.configured}
+            detail={data?.configured ? `model ${data.model}` : "Not configured"}
+            updatedAt={data?.updated_at}
+            placeholder="sk-…"
+            value={openaiKey}
+            onChange={setOpenaiKey}
+            onSave={() => saveOpenai.mutate()}
+            saving={saveOpenai.isPending}
+          />
+          {/* Gemini */}
+          <ProviderRow
+            name="Gemini"
+            configured={!!data?.gemini_configured}
+            detail={data?.gemini_configured ? `model ${data.gemini_model}` : "Not configured"}
+            placeholder="AIza…"
+            value={geminiKey}
+            onChange={setGeminiKey}
+            onSave={() => saveGemini.mutate()}
+            saving={saveGemini.isPending}
+          />
+          {/* System-default brain */}
+          <div className="border-t border-line pt-4">
+            <p className="mb-2 text-sm font-medium text-ink">System-default brain</p>
+            <p className="mb-3 text-xs text-muted">
+              Runs every call unless a tenant or an individual call overrides it.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {[
+                { id: "openai", label: "OpenAI", enabled: !!data?.configured },
+                { id: "gemini", label: "Gemini", enabled: !!data?.gemini_configured },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  className={`btn-sm ${current === opt.id ? "btn-primary" : "btn-outline"}`}
+                  disabled={!opt.enabled || setDefault.isPending || current === opt.id}
+                  title={opt.enabled ? "" : `Add a ${opt.label} key first`}
+                  onClick={() => setDefault.mutate(opt.id)}
+                >
+                  {current === opt.id && <Check className="h-3.5 w-3.5" />}
+                  {opt.label}
+                  {!opt.enabled && <span className="text-faint"> (no key)</span>}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       )}
+    </Card>
+  );
+}
+
+function ProviderRow({
+  name, configured, detail, updatedAt, placeholder, value, onChange, onSave, saving,
+}: {
+  name: string; configured: boolean; detail: string; updatedAt?: string;
+  placeholder: string; value: string; onChange: (v: string) => void; onSave: () => void; saving: boolean;
+}) {
+  return (
+    <div>
+      <div className="mb-2 flex items-center gap-2 text-sm">
+        <span className="font-medium text-ink">{name}</span>
+        <span className={`dot ${configured ? "bg-success" : "bg-faint"}`} />
+        <span className="text-muted">
+          {configured ? `Configured · ${detail}` : detail}
+          {updatedAt && ` · updated ${new Date(updatedAt).toLocaleDateString()}`}
+        </span>
+      </div>
       <div className="flex gap-2">
-        <input className="input" type="password" placeholder="sk-…" value={key} onChange={(e) => setKey(e.target.value)} />
-        <button className="btn-primary shrink-0" disabled={!key || mut.isPending} onClick={() => mut.mutate()}>
-          {mut.isPending ? <><Loader2 className="h-4 w-4 animate-spin" /> Saving…</> : data?.configured ? "Rotate key" : "Set key"}
+        <input className="input" type="password" placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)} />
+        <button className="btn-primary shrink-0" disabled={!value || saving} onClick={onSave}>
+          {saving ? <><Loader2 className="h-4 w-4 animate-spin" /> Saving…</> : configured ? "Rotate key" : "Set key"}
         </button>
       </div>
-    </Card>
+    </div>
   );
 }
 

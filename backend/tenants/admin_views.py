@@ -96,7 +96,9 @@ def audit_feed(request):
 @api_view(["GET", "PUT"])
 @permission_classes([IsAdminUser])
 def openai_key(request):
-    """GET masked status / PUT rotate the GLOBAL OpenAI key. The key value is never returned."""
+    """GET masked AI-provider status / PUT rotate keys + set the system-default brain. Key values are
+    never returned. Manages the platform OpenAI + Gemini (Phase 1.5) credentials and the default
+    reasoning brain; an unconfigured provider can never be made the default."""
     ps = PlatformSetting.load()
     if request.method == "PUT":
         key = (request.data.get("openai_api_key") or "").strip()
@@ -105,11 +107,28 @@ def openai_key(request):
             ps.openai_api_key = key
         if model:
             ps.openai_model = model
+        # Multi-brain (Phase 1.5): Gemini credentials + the system-default reasoning brain.
+        gkey = (request.data.get("gemini_api_key") or "").strip()
+        gmodel = (request.data.get("gemini_model") or "").strip()
+        if gkey:
+            ps.gemini_api_key = gkey
+        if gmodel:
+            ps.gemini_model = gmodel
+        dbp = (request.data.get("default_brain_provider") or "").strip().lower()
+        if dbp in ("openai", "gemini"):
+            if (ps.openai_api_key if dbp == "openai" else ps.gemini_api_key):
+                ps.default_brain_provider = dbp
+            else:
+                return Response({"error": f"{dbp} is not configured — add its API key first."}, status=400)
         ps.save()
-        audit.log("platform.openai_key_rotated", request=request, model=ps.openai_model)
+        audit.log("platform.ai_providers_updated", request=request,
+                  default_brain=ps.default_brain_provider)
     return Response({
         "configured": bool(ps.openai_api_key),
         "model": ps.openai_model,
         "embed_model": ps.embed_model,
+        "gemini_configured": bool(ps.gemini_api_key),
+        "gemini_model": ps.gemini_model,
+        "default_brain_provider": ps.default_brain_provider,
         "updated_at": ps.updated_at,
     })

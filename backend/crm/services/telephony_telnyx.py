@@ -22,8 +22,9 @@ logger = logging.getLogger(__name__)
 _TEXML_CALLS_URL = "https://api.telnyx.com/v2/texml/calls/{app_id}"
 
 
-def start_outbound_call(lead, call_type: str = "qualify") -> dict:
-    """Gate → dial via Telnyx TeXML → connect to /voice/twiml (ConversationRelay) → log."""
+def start_outbound_call(lead, call_type: str = "qualify", brain: str = "") -> dict:
+    """Gate → dial via Telnyx TeXML → connect to /voice/twiml (ConversationRelay) → log.
+    `brain` optionally overrides the reasoning brain for THIS call (Phase 1.5); "" = system default."""
     allowed, reason = can_call(lead)
     if not allowed:
         logger.info("Voice call skipped for lead %s: %s", lead.id, reason)
@@ -47,8 +48,26 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
         return {"started": False,
                 "reason": "Telnyx not configured (TELNYX_API_KEY/FROM_NUMBER/TEXML_APP_ID or VOICE_PUBLIC_BASE)"}
 
+    # Multi-brain (Phase 1.5): resolve which reasoning brain runs this call (manual override → tenant
+    # → platform default) and carry it on the TwiML URL. A manual choice for an unconfigured provider
+    # is refused, not silently switched.
+    from voice import brains
+
+    bres = brains.resolve_brain(manual_override=brain, tenant=tenant)
+    if brain and not bres["available"]:
+        # An explicit choice for an unconfigured provider is refused, never silently switched.
+        return {"started": False, "reason": f"{bres['provider']} is not configured for this account"}
+    if not bres["available"]:
+        # An unconfigured tenant/platform DEFAULT degrades to openai so the CallLog snapshot matches
+        # the brain that will actually run (the relay applies the same fallback at setup).
+        logger.warning("resolved brain %s unavailable for lead %s — falling back to openai",
+                       bres["provider"], lead.id)
+        bres = brains.resolve_brain(manual_override="openai", tenant=tenant)
+        bres["source"] = "platform_default"  # a fallback, not a real manual choice
+
     tenant_q = f"&tenant_id={tenant.id}" if tenant else ""
-    texml_url = f"{base}/voice/twiml?lead_id={lead.id}{tenant_q}&provider=telnyx"
+    brain_q = f"&brain={bres['provider']}" + (f"&brain_model={bres['model']}" if bres["model"] else "")
+    texml_url = f"{base}/voice/twiml?lead_id={lead.id}{tenant_q}&provider=telnyx{brain_q}"
     try:
         resp = requests.post(
             _TEXML_CALLS_URL.format(app_id=app_id),
@@ -87,7 +106,9 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
         call_script = {}
     call_log = CallLog.objects.create(tenant=tenant, lead=lead, retell_call_id=f"telnyx:{call_id}",
                                       provider="telnyx", call_type=call_type, status="ongoing",
-                                      script=call_script)
+                                      script=call_script,
+                                      brain_provider=bres["provider"], brain_model=bres["model"],
+                                      brain_selection_source=bres["source"], voice_runtime=bres["runtime"])
     usage.record(tenant, "call", 1, call_log=call_log)
     from tenants import audit
 

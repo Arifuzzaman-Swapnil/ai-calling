@@ -94,6 +94,10 @@ class TenantConfig(models.Model):
     # Languages the agent may offer/switch into (voice/languages.py keys, e.g. ["en","es","fr","zh"]).
     # Empty = the default set. Supported languages are spoken; the rest fall back to a human callback.
     enabled_languages = models.JSONField(default=list, blank=True)
+    # Multi-brain runtime (Phase 1.5) — per-tenant reasoning-brain override. Blank = inherit the
+    # platform default. A manual per-call choice still wins over this.
+    brain_provider = models.CharField(max_length=16, blank=True, default="")   # ""|openai|gemini
+    brain_model = models.CharField(max_length=60, blank=True, default="")
 
     # Telephony (per-tenant Twilio — encrypted at rest)
     twilio_account_sid = EncryptedTextField(blank=True, default="")
@@ -321,6 +325,12 @@ class PlatformSetting(models.Model):
     openai_api_key = EncryptedTextField(blank=True, default="")
     openai_model = models.CharField(max_length=60, default="gpt-4o-mini")
     embed_model = models.CharField(max_length=60, default="text-embedding-3-small")
+    # Multi-brain runtime (Phase 1.5) — the system-default reasoning brain + Gemini credentials.
+    # OpenAI stays the default; Gemini only becomes selectable once a key is set here.
+    default_brain_provider = models.CharField(max_length=16, default="openai")  # openai | gemini
+    gemini_api_key = EncryptedTextField(blank=True, default="")
+    gemini_model = models.CharField(max_length=60, default="gemini-3.5-flash")
+    default_voice_runtime = models.CharField(max_length=20, default="carrier_text")
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):

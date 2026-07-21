@@ -1201,7 +1201,10 @@ def lead_call(request, pk):
     lead = Lead.objects.filter(id=pk, tenant=require_tenant(request)).first()
     if not lead:
         return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
-    result = trigger_outbound_call(lead, call_type=request.data.get("call_type", "re-engage"))
+    result = trigger_outbound_call(
+        lead, call_type=request.data.get("call_type", "re-engage"),
+        brain=(request.data.get("brain") or "").strip().lower(),  # "" = system default (unchanged)
+    )
     code = status.HTTP_200_OK if result["started"] else status.HTTP_409_CONFLICT
     return Response(result, status=code)
 

@@ -94,6 +94,12 @@ class Session:
     pending_language: str = ""
     lang_directive_for: str = "en"   # the language the [LANGUAGE] directive was last injected for
 
+    # Multi-brain runtime (Phase 1.5) — which reasoning brain drives THIS call. Defaults to openai so
+    # every existing/unspecified call runs exactly as before; only an explicit gemini selection routes
+    # to the new brains layer. brain_model="" means the provider's configured default.
+    brain_provider: str = "openai"
+    brain_model: str = ""
+
     def to_json(self) -> str:
         return json.dumps(asdict(self))
 

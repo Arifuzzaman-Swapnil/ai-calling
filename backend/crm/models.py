@@ -309,6 +309,12 @@ class CallLog(models.Model):
     # A/B attribution (Wave 4): the AgentPrompt version this call actually ran on (if any).
     prompt = models.ForeignKey("crm.AgentPrompt", null=True, blank=True,
                                on_delete=models.SET_NULL, related_name="calls")
+    # Multi-brain runtime (Phase 1.5) — which reasoning brain actually ran this call, why it was
+    # chosen, and the voice runtime. Snapshotted at dial time for later OpenAI-vs-Gemini comparison.
+    brain_provider = models.CharField(max_length=16, blank=True)          # openai | gemini
+    brain_model = models.CharField(max_length=60, blank=True)
+    brain_selection_source = models.CharField(max_length=24, blank=True)  # manual/tenant/platform_default
+    voice_runtime = models.CharField(max_length=20, blank=True)           # carrier_text (Live later)
     direction = models.CharField(max_length=8, blank=True)  # inbound/outbound
     collected_fields = models.JSONField(default=dict, blank=True)  # raw structured extraction
     script = models.JSONField(default=dict, blank=True)  # pre-call AI Q&A script snapshot

@@ -81,6 +81,7 @@ class CallLogSerializer(serializers.ModelSerializer):
             "disposition_display", "summary", "transcript", "transcript_turns", "recording_url",
             "has_recording", "recording_status", "direction",
             "sentiment", "duration_seconds", "script", "created_at", "ended_at", "quality",
+            "brain_provider",
         )
 
     def get_has_recording(self, obj):

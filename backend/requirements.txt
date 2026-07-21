@@ -11,6 +11,11 @@ requests==2.32.3          # Telnyx TeXML calls API (crm/services/telephony_telny
 
 # Self-hosted AI voice (Twilio ConversationRelay + OpenAI) — Part M
 openai==1.51.0
+# Multi-brain runtime (Phase 1.5) — Gemini as an alternative reasoning brain (text/tool-calling).
+google-genai==2.12.1
+# openai 1.51 passes a `proxies` kwarg that httpx 0.28 removed, so pin httpx <0.28. google-genai
+# is happy with this too (its text API doesn't need the newer httpx/websockets that Live would).
+httpx>=0.23,<0.28
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
 websockets==12.0

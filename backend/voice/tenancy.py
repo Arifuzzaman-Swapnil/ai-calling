@@ -55,6 +55,30 @@ def openai_model() -> str:
     return settings.VOICE.get("OPENAI_MODEL", "gpt-4o-mini")
 
 
+# ── Multi-brain runtime (Phase 1.5) — platform-level Gemini creds + default brain ──
+
+def gemini_key() -> str:
+    ps = _platform()
+    if ps and getattr(ps, "gemini_api_key", ""):
+        return ps.gemini_api_key
+    import os
+    return os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
+
+
+def gemini_model() -> str:
+    ps = _platform()
+    if ps and getattr(ps, "gemini_model", ""):
+        return ps.gemini_model
+    # Single source of truth for the newest default (see voice/brains/registry.py).
+    from voice.brains import registry
+    return registry.default_model_for("gemini") or "gemini-2.5-flash"
+
+
+def default_brain_provider() -> str:
+    ps = _platform()
+    return (getattr(ps, "default_brain_provider", "") if ps else "") or "openai"
+
+
 def embed_model() -> str:
     ps = _platform()
     if ps and ps.embed_model:

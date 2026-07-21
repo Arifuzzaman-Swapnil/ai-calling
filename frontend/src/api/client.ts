@@ -291,6 +291,18 @@ export interface OpenAiKeyStatus {
   model: string;
   embed_model: string;
   updated_at: string;
+  // Multi-brain (Phase 1.5)
+  gemini_configured: boolean;
+  gemini_model: string;
+  default_brain_provider: string; // openai | gemini
+}
+
+export interface AiProvidersPayload {
+  openai_api_key?: string;
+  openai_model?: string;
+  gemini_api_key?: string;
+  gemini_model?: string;
+  default_brain_provider?: string;
 }
 
 // ── in-app logs viewer ──
@@ -450,6 +462,10 @@ export const api = {
   adminGetOpenAiKey: () => http.get<OpenAiKeyStatus>("/admin/openai-key").then((r) => r.data),
   adminSetOpenAiKey: (openai_api_key: string, openai_model?: string) =>
     http.put<OpenAiKeyStatus>("/admin/openai-key", { openai_api_key, openai_model }).then((r) => r.data),
+  // Multi-brain (Phase 1.5): rotate Gemini creds / set the system-default brain. Same endpoint,
+  // partial payload — an unconfigured provider can never be made the default (server enforces).
+  adminSetAiProviders: (payload: AiProvidersPayload) =>
+    http.put<OpenAiKeyStatus>("/admin/openai-key", payload).then((r) => r.data),
 
   // ── reads ──
   getMetrics: () => http.get<Metrics>("/metrics").then((r) => r.data),
@@ -509,8 +525,9 @@ export const api = {
     http.post<{ ok: boolean; connected: boolean }>("/integrations/google/disconnect", {}).then((r) => r.data),
 
   // ── actions ──
-  callLead: (id: number) =>
-    http.post(`/leads/${id}/call`, {}).then((r) => r.data),
+  // `brain` optionally overrides the reasoning brain for THIS call (Phase 1.5); "" = system default.
+  callLead: (id: number, brain = "") =>
+    http.post(`/leads/${id}/call`, brain ? { brain } : {}).then((r) => r.data),
 
   markDnc: (id: number, reason = "") =>
     http.post(`/leads/${id}/dnc`, { reason }).then((r) => r.data),

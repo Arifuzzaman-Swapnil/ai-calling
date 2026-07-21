@@ -68,11 +68,15 @@ export default function LeadDetail() {
     qc.invalidateQueries({ queryKey: ["metrics"] });
   };
 
+  // Make-Call modal (Phase 1.5): pick which reasoning brain runs this call. "" = system default.
+  const [callModalOpen, setCallModalOpen] = useState(false);
+  const [callBrain, setCallBrain] = useState("");
   const callMut = useMutation({
-    mutationFn: () => api.callLead(Number(id)),
+    mutationFn: (brain: string) => api.callLead(Number(id), brain),
     onSuccess: (data) => {
       if (data.started) toast.success("Call started.");
       else toast.info(`Skipped: ${data.reason}`);
+      setCallModalOpen(false);
       refresh();
     },
     onError: (err) => {
@@ -177,7 +181,7 @@ export default function LeadDetail() {
         <div className="flex gap-2">
           <button
             className="btn-primary"
-            onClick={() => callMut.mutate()}
+            onClick={() => setCallModalOpen(true)}
             disabled={callMut.isPending || lead.is_dnc}
           >
             {callMut.isPending ? (
@@ -247,6 +251,16 @@ export default function LeadDetail() {
           )}
         </div>
       </div>
+
+      <CallModal
+        open={callModalOpen}
+        onClose={() => setCallModalOpen(false)}
+        brain={callBrain}
+        setBrain={setCallBrain}
+        onStart={() => callMut.mutate(callBrain)}
+        pending={callMut.isPending}
+        leadName={lead.full_name || lead.phone}
+      />
 
       <div className="grid gap-6 lg:grid-cols-3">
         {/* Left: qualification + source */}
@@ -884,6 +898,88 @@ const OUTCOME_TONE: Record<string, string> = {
   dnc: "bg-danger/15 text-danger",
 };
 
+// Phase 1.5 — small "AI Brain" tag on a call, so it's clear which reasoning engine ran it.
+function BrainBadge({ provider }: { provider: string }) {
+  const label = provider === "gemini" ? "Gemini" : provider === "openai" ? "OpenAI" : provider;
+  return (
+    <span className="badge bg-accent/10 text-accent" title={`Reasoning brain: ${label}`}>
+      <Sparkles className="h-3 w-3" />
+      {label}
+    </span>
+  );
+}
+
+// Phase 1.5 — Make-Call picker. Choose which reasoning brain runs this call: the system default
+// (today's behavior), OpenAI, or Gemini. An unconfigured provider is refused server-side with a
+// clear error surfaced as a toast — never silently switched.
+const CALL_BRAINS: { id: string; label: string; hint: string }[] = [
+  { id: "", label: "System default", hint: "Use the brain configured for your workspace." },
+  { id: "openai", label: "OpenAI", hint: "GPT reasoning over the carrier voice." },
+  { id: "gemini", label: "Gemini", hint: "Google Gemini reasoning over the carrier voice." },
+];
+
+function CallModal({
+  open, onClose, brain, setBrain, onStart, pending, leadName,
+}: {
+  open: boolean; onClose: () => void; brain: string; setBrain: (b: string) => void;
+  onStart: () => void; pending: boolean; leadName: string;
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Make AI call"
+      footer={
+        <>
+          <button className="btn-ghost" onClick={onClose} disabled={pending}>Cancel</button>
+          <button className="btn-primary" onClick={onStart} disabled={pending}>
+            {pending ? (
+              <><RefreshCw className="h-4 w-4 animate-spin" /> Starting…</>
+            ) : (
+              <><PhoneCall className="h-4 w-4" /> Start call</>
+            )}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <p className="text-sm text-muted">
+          Calling <span className="font-medium text-ink">{leadName}</span>. Choose the AI brain that will
+          hold the conversation.
+        </p>
+        <div>
+          <label className="label">AI Brain</label>
+          <div className="mt-1 space-y-2">
+            {CALL_BRAINS.map((opt) => {
+              const selected = brain === opt.id;
+              return (
+                <button
+                  key={opt.id || "default"}
+                  type="button"
+                  onClick={() => setBrain(opt.id)}
+                  className={`flex w-full items-start gap-3 rounded-lg border p-3 text-left transition ${
+                    selected ? "border-accent bg-accent/5 ring-1 ring-inset ring-accent/30" : "border-line hover:bg-raised"
+                  }`}
+                >
+                  <span className={`mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border ${
+                    selected ? "border-accent bg-accent text-white" : "border-line"
+                  }`}>
+                    {selected && <Check className="h-3 w-3" />}
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block text-sm font-medium text-ink">{opt.label}</span>
+                    <span className="block text-xs text-muted">{opt.hint}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 function OutcomeBadge({ status, disposition }: { status: string; disposition?: string }) {
   const label = disposition || (status || "").replace(/_/g, " ") || "call";
   return <span className={`badge capitalize ${OUTCOME_TONE[status] ?? "bg-raised text-muted"}`}>{label}</span>;
@@ -994,6 +1090,7 @@ function CallItem({ call }: { call: CallLog }) {
             </span>
             <OutcomeBadge status={call.status} disposition={call.disposition_display} />
             {call.quality && <QaBadge quality={call.quality} />}
+            {call.brain_provider && <BrainBadge provider={call.brain_provider} />}
           </div>
           <div className="mt-0.5 text-xs text-faint">
             {call.direction && <span className="capitalize">{call.direction}</span>}
