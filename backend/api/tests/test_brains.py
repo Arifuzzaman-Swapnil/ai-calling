@@ -1,5 +1,6 @@
 """Unit tests for the multi-brain layer (Phase 1.5/1.6) — the schema/message transforms and the
 brain-resolution precedence. Network-free: exercises the pure functions, no live Gemini/OpenAI calls."""
+from types import SimpleNamespace
 from unittest import mock
 
 from django.test import TestCase
@@ -7,6 +8,20 @@ from django.test import TestCase
 from voice.brains import gemini_brain as gb
 from voice.brains import registry, resolve
 from voice import tools
+
+
+def _chunk(content=None, tool_calls=None, usage=None):
+    return SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content, tool_calls=tool_calls))],
+                           usage=usage)
+
+
+def _tcdelta(index, id=None, name=None, args=None):
+    return SimpleNamespace(index=index, id=id, function=SimpleNamespace(name=name, arguments=args))
+
+
+def _fake_client(chunks):
+    create = mock.Mock(return_value=iter(chunks))
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
 
 class ConvertSchemaTests(TestCase):
@@ -70,6 +85,40 @@ class TranslateTests(TestCase):
         resp_names = [p.function_response.name for p in contents[2].parts if getattr(p, "function_response", None)]
         self.assertEqual(call_names, ["hold_appointment_slot"])
         self.assertEqual(resp_names, ["hold_appointment_slot"])
+
+
+class OpenAIStreamTests(TestCase):
+    """T2.1 — the streaming reassembly: emit text chunks, reassemble tool_calls, capture usage."""
+
+    def test_text_streams_and_emits(self):
+        from voice import agent
+        toks = []
+        chunks = [_chunk(content="Hi "), _chunk(content="there"),
+                  _chunk(usage=SimpleNamespace(total_tokens=10))]
+        msg, streamed, usage = agent._stream_completion(_fake_client(chunks), "gpt-4o-mini", [], toks.append)
+        self.assertEqual(msg.content, "Hi there")
+        self.assertTrue(streamed)
+        self.assertEqual(toks, ["Hi ", "there"])
+        self.assertIsNone(msg.tool_calls)
+        self.assertEqual(usage.total_tokens, 10)
+
+    def test_tool_calls_reassembled_across_chunks_no_emit(self):
+        from voice import agent
+        toks = []
+        chunks = [
+            _chunk(tool_calls=[_tcdelta(0, id="call_1", name="check_availability", args='{"da')]),
+            _chunk(tool_calls=[_tcdelta(0, args='te":"2026-07-23"}')]),
+        ]
+        msg, streamed, _ = agent._stream_completion(_fake_client(chunks), "gpt-4o-mini", [], toks.append)
+        self.assertFalse(streamed)
+        self.assertEqual(toks, [])  # a tool hop must not speak
+        self.assertEqual(len(msg.tool_calls), 1)
+        tc = msg.tool_calls[0]
+        self.assertEqual(tc.id, "call_1")
+        self.assertEqual(tc.function.name, "check_availability")
+        self.assertEqual(tc.function.arguments, '{"date":"2026-07-23"}')
+        self.assertEqual(tc.model_dump(), {"id": "call_1", "type": "function",
+                         "function": {"name": "check_availability", "arguments": '{"date":"2026-07-23"}'}})
 
 
 class RegistryTests(TestCase):

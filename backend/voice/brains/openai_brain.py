@@ -15,6 +15,5 @@ class OpenAIBrainProvider(BrainProvider):
     def run_turn(self, session, user_text: str, on_tool_start=None, on_token=None) -> str:
         from voice import agent  # local import to avoid any import cycle at module load
 
-        # on_token is accepted for interface symmetry but ignored: the OpenAI path (agent.respond)
-        # returns the whole reply and the relay speaks it as one message (streaming is Gemini-only).
-        return agent.respond(session, user_text, on_tool_start)
+        # agent.respond streams the reply when on_token is supplied (T2.1); byte-identical otherwise.
+        return agent.respond(session, user_text, on_tool_start, on_token)

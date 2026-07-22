@@ -107,6 +107,10 @@ else:
 # Redis — shared voice-session store (Part P2) + Celery broker. Empty = in-memory dev fallback.
 REDIS_URL = env("REDIS_URL", default="")
 VOICE_SESSION_TTL = env("VOICE_SESSION_TTL", default=3600, cast=int)
+# Multi-brain (Phase 2 T2.4): if a call's brain errors mid-call, retry the other configured brain
+# once so a provider outage doesn't drop the call. Opt-in — off by default (a Gemini-selected call
+# silently completing on OpenAI could surprise; enable per deployment).
+MIDCALL_BRAIN_FALLBACK = env("MIDCALL_BRAIN_FALLBACK", default=False, cast=bool)
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},

@@ -502,29 +502,30 @@ async def relay(ws: WebSocket):
                         loop,
                     )
 
-                # Multi-brain dispatch (Phase 1.5): only an explicit Gemini selection takes the new
-                # brains path; OpenAI/default is the existing agent.respond call, byte-for-byte.
+                # Stream the reply (Phase 1.6/2.1): speak each chunk as it's generated so the agent
+                # starts talking at the first word. Block per chunk (fut.result) to keep frames in order
+                # and apply natural backpressure. Runs on the worker thread → marshal to the loop.
+                def _on_token(chunk):
+                    _streamed["any"] = True
+                    try:
+                        asyncio.run_coroutine_threadsafe(
+                            ws.send_json({"type": "text", "token": chunk, "last": False,
+                                          "interruptible": True}),
+                            loop,
+                        ).result(timeout=5)
+                    except Exception:
+                        logger.exception("streaming token send failed")
+
+                # Multi-brain dispatch: an explicit Gemini selection takes the brains path; OpenAI/
+                # default calls agent.respond directly. BOTH now stream via _on_token (T2.1).
                 if getattr(session, "brain_provider", "openai") == "gemini":
                     from voice import brains as _brains
-
-                    # Stream the reply (Phase 1.6): speak each chunk as it's generated so the agent
-                    # starts talking at the first word. Block per chunk (fut.result) to keep frames in
-                    # order and apply natural backpressure. Runs on the worker thread → marshal to loop.
-                    def _on_token(chunk):
-                        _streamed["any"] = True
-                        try:
-                            asyncio.run_coroutine_threadsafe(
-                                ws.send_json({"type": "text", "token": chunk, "last": False,
-                                              "interruptible": True}),
-                                loop,
-                            ).result(timeout=5)
-                        except Exception:
-                            logger.exception("streaming token send failed")
 
                     reply = await asyncio.to_thread(
                         _brains.run_turn, session, user_text, _on_tool_start, _on_token)
                 else:
-                    reply = await asyncio.to_thread(agent.respond, session, user_text, _on_tool_start)
+                    reply = await asyncio.to_thread(
+                        agent.respond, session, user_text, _on_tool_start, _on_token)
                 await asyncio.to_thread(state.save, session)
                 # If switch_language ran this turn, tell ConversationRelay to change STT+TTS BEFORE
                 # the (now non-English) reply is spoken. Mirrors the pending_end handling below.

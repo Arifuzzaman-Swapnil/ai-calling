@@ -463,12 +463,78 @@ def filler_for_tools(names) -> str:
     return _FILLER_DEFAULT
 
 
-def respond(session, user_text: str, on_tool_start=None) -> str:
+# ── Streaming (Phase 2 T2.1) — duck-typed message so the tool-loop stays byte-identical ────────────
+class _StreamFn:
+    def __init__(self, name, arguments):
+        self.name = name
+        self.arguments = arguments
+
+
+class _StreamToolCall:
+    """Quacks like an OpenAI ChatCompletionMessageToolCall (.id/.type/.function + .model_dump)."""
+    def __init__(self, id, name, arguments):
+        self.id = id
+        self.type = "function"
+        self.function = _StreamFn(name, arguments)
+
+    def model_dump(self):
+        return {"id": self.id, "type": "function",
+                "function": {"name": self.function.name, "arguments": self.function.arguments}}
+
+
+class _StreamMsg:
+    def __init__(self, content, tool_calls):
+        self.content = content
+        self.tool_calls = tool_calls or None
+
+
+def _stream_completion(client, model, messages, on_token):
+    """Stream one chat completion: emit text via on_token(chunk) as it arrives (only until a tool_call
+    appears, so a tool hop never speaks), reassemble tool_call deltas by index, and capture usage.
+    Returns (message-like, streamed_bool, usage). Used only when the relay supplies on_token; the
+    non-streaming path (eval/tests) is untouched."""
+    stream = client.chat.completions.create(
+        model=model, messages=messages, tools=tools.OPENAI_TOOLS, temperature=0.5,
+        stream=True, stream_options={"include_usage": True},
+    )
+    parts, tcs, streamed, usage = [], {}, False, None
+    for chunk in stream:
+        if getattr(chunk, "usage", None):
+            usage = chunk.usage
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+        for tcd in (getattr(delta, "tool_calls", None) or []):
+            slot = tcs.setdefault(tcd.index, {"id": "", "name": "", "arguments": ""})
+            if tcd.id:
+                slot["id"] = tcd.id
+            fn = getattr(tcd, "function", None)
+            if fn:
+                if fn.name:
+                    slot["name"] += fn.name
+                if fn.arguments:
+                    slot["arguments"] += fn.arguments
+        txt = getattr(delta, "content", None)
+        if txt:
+            parts.append(txt)
+            if not tcs:  # emit text only before any tool_call — a tool hop must not speak
+                try:
+                    on_token(txt)
+                    streamed = True
+                except Exception:
+                    logger.exception("on_token callback failed (streaming)")
+    tool_calls = [_StreamToolCall(tcs[i]["id"], tcs[i]["name"], tcs[i]["arguments"]) for i in sorted(tcs)]
+    return _StreamMsg("".join(parts) or None, tool_calls), streamed, usage
+
+
+def respond(session, user_text: str, on_tool_start=None, on_token=None) -> str:
     """One conversational turn: feed user text, run any tool calls, return assistant speech.
 
     `on_tool_start(names)` — optional callback fired the first time the model decides to call a
     tool, BEFORE the (potentially slow) tool + follow-up LLM hop runs. The relay uses it to speak
-    an instant filler line so a tool round-trip isn't dead air. Never allowed to break the turn."""
+    an instant filler line so a tool round-trip isn't dead air. Never allowed to break the turn.
+    `on_token(chunk)` — optional; when supplied (T2.1) the FINAL reply is streamed chunk-by-chunk so
+    the agent starts speaking at the first word. Without it, behavior is byte-identical to before."""
     if not session.messages:
         init_session(session)
 
@@ -522,18 +588,30 @@ def respond(session, user_text: str, on_tool_start=None) -> str:
         import time as _time
 
         _t0 = _time.monotonic()
-        resp = client.chat.completions.create(
-            model=model,
-            messages=session.messages,
-            tools=tools.OPENAI_TOOLS,
-            temperature=0.5,
-        )
-        if meta is not None:
-            meta["turns"] = meta.get("turns", 0) + 1
-            meta["llm_latency_ms_total"] = (meta.get("llm_latency_ms_total", 0)
-                                            + int((_time.monotonic() - _t0) * 1000))
-        _meter_tokens(session, resp)
-        msg = resp.choices[0].message
+        if on_token is not None:
+            # T2.1: stream the reply so the caller hears it as it's generated.
+            msg, streamed, _usage = _stream_completion(client, model, session.messages, on_token)
+            if meta is not None:
+                meta["turns"] = meta.get("turns", 0) + 1
+                meta["llm_latency_ms_total"] = (meta.get("llm_latency_ms_total", 0)
+                                                + int((_time.monotonic() - _t0) * 1000))
+            if _usage is not None:
+                import types as _types
+                _meter_tokens(session, _types.SimpleNamespace(usage=_usage))
+        else:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=session.messages,
+                tools=tools.OPENAI_TOOLS,
+                temperature=0.5,
+            )
+            if meta is not None:
+                meta["turns"] = meta.get("turns", 0) + 1
+                meta["llm_latency_ms_total"] = (meta.get("llm_latency_ms_total", 0)
+                                                + int((_time.monotonic() - _t0) * 1000))
+            _meter_tokens(session, resp)
+            msg = resp.choices[0].message
+            streamed = False
 
         if msg.tool_calls:
             # Fire the filler hook ONCE, the moment we know a tool round-trip is coming — before
@@ -563,9 +641,12 @@ def respond(session, user_text: str, on_tool_start=None) -> str:
 
         text = (msg.content or "").strip()
         # NAME GUARDRAIL: strip a robotic "…, <FirstName>." address-tag before it reaches TTS.
-        _lead = tools.get_lead(session)
-        if _lead and _lead.first_name:
-            text = _scrub_name_tic(text, _lead.first_name)
+        # When streamed, the raw chunks were already spoken, so this only cleans the transcript copy;
+        # skip it so the recorded transcript matches what the caller actually heard.
+        if not streamed:
+            _lead = tools.get_lead(session)
+            if _lead and _lead.first_name:
+                text = _scrub_name_tic(text, _lead.first_name)
         if not text:
             # No speakable content (e.g. whitespace-only / a dropped tool result). Re-prompt
             # briefly rather than send an empty token to TTS (which dead-airs the call).
