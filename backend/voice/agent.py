@@ -401,6 +401,18 @@ def init_session(session):
     # Decision trace (Part P2.4): tie the call to the exact prompt text that was live.
     if hasattr(session, "llm_meta"):
         session.llm_meta["prompt_version"] = hashlib.sha256(prompt.encode()).hexdigest()[:12]
+    # The carrier speaks the welcome greeting (welcomeGreeting, from tenancy.greeting) BEFORE the
+    # model's first turn. Seed it as the assistant's opening turn so the model knows it already greeted
+    # (and disclosed) — otherwise it re-greets ("Hi, am I speaking with X?"), which sounds like a second
+    # person. Also completes the transcript. Covers BOTH brains (they share init_session); the eval
+    # runner already expects transcript[0]=('assistant', greeting) and won't double-append.
+    try:
+        _greeting = tenancy.greeting(tenant, lead, getattr(session, "direction", "") or "outbound")
+        if _greeting:
+            session.messages.append({"role": "assistant", "content": _greeting})
+            _append_turn(session, "assistant", _greeting)
+    except Exception:
+        logger.exception("welcome-greeting seed failed")
 
 
 def _meter_tokens(session, resp):
