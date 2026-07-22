@@ -228,7 +228,7 @@ def _verdict(rep: ScenarioReport, no_judge: bool) -> str:
 
 
 def run_harness(scenarios, *, agent_model, judge_model, samples, judge_samples,
-                no_judge, prompt_obj, log=print):
+                no_judge, prompt_obj, log=print, brain="openai"):
     """Returns (meta, list[ScenarioReport]). Everything runs in a rolled-back transaction."""
     reports = []
     meta = {}
@@ -265,7 +265,7 @@ def run_harness(scenarios, *, agent_model, judge_model, samples, judge_samples,
                                      history_context=(agent._history_context(lead) if sc.returning else ""),
                                      now_iso=_FROZEN.isoformat())
 
-                    result = run_sample(sc, lead, ctx)
+                    result = run_sample(sc, lead, ctx, brain=brain)
                     if result.error:
                         rep.errors.append(result.error)
                     if s_i == 0:

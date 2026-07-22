@@ -44,6 +44,7 @@ urlpatterns = [
     # ── dashboards: live calls, conversion funnel, CSV export ──
     path("calls/live", dashboard_views.live_calls, name="live-calls"),
     path("metrics/funnel", dashboard_views.funnel_metrics, name="funnel-metrics"),
+    path("metrics/by-brain", dashboard_views.metrics_by_brain, name="metrics-by-brain"),
     path("exports", dashboard_views.export_csv, name="exports"),
 
     # ── Stripe billing (refuses cleanly when STRIPE_SECRET_KEY is unset) ──

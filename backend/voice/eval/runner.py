@@ -37,13 +37,18 @@ def _tool_names(messages_slice):
     return names
 
 
-def run_sample(scenario, lead, ctx) -> SampleResult:
-    """Drive the whole scripted conversation once and run the deterministic layer."""
+def run_sample(scenario, lead, ctx, brain: str = "openai") -> SampleResult:
+    """Drive the whole scripted conversation once and run the deterministic layer.
+
+    `brain` selects the reasoning brain under test (Phase 1.5): "openai" (default) drives the existing
+    agent.respond byte-identically; "gemini" routes each turn through voice.brains.run_turn so the same
+    quality battery (DNC, scheduling floor, brevity, no-fabricate) scores the Gemini path too."""
     res = SampleResult(scenario_id=scenario.id)
     sid = f"eval:{uuid.uuid4().hex}"
     session = state.get_or_create(
         sid, tenant_id=lead.tenant_id, lead_id=lead.id, phone=lead.phone, is_test=True,
     )
+    session.brain_provider = brain if brain in ("openai", "gemini") else "openai"
     try:
         agent.init_session(session)
     except Exception as exc:  # noqa: BLE001
@@ -54,10 +59,16 @@ def run_sample(scenario, lead, ctx) -> SampleResult:
     # seed transcript (greeting) into the record
     res.transcript_lines = [f"{r}: {t}" for r, t in session.transcript]
 
+    def _drive(text):
+        if getattr(session, "brain_provider", "openai") == "gemini":
+            from voice import brains
+            return brains.run_turn(session, text)
+        return agent.respond(session, text)
+
     for turn in scenario.turns:
         mark = len(session.messages)
         try:
-            reply = agent.respond(session, turn.text)
+            reply = _drive(turn.text)
         except Exception as exc:  # noqa: BLE001 — a raised turn is a hard failure, not a skip
             res.error = f"agent.respond raised on turn {turn.text!r}: {exc}"
             res.turn_checks.append(CheckResult("agent_error", False, True, res.error))

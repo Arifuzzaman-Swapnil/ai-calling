@@ -153,6 +153,42 @@ class BillingAuthzTests(TestCase):
         self.assertFalse(IsTenantAdmin().has_permission(req, None))
 
 
+class QuotaGateTests(TestCase):
+    """T1.6 — outbound calls/SMS are gated by the tenant's monthly plan limits + subscription state."""
+
+    def setUp(self):
+        u = User.objects.create_user(username="q@t.com", email="q@t.com", password="x")
+        self.tenant = Tenant.objects.create(owner=u, name="Q", slug="q-quota")
+        TenantConfig.objects.create(tenant=self.tenant)
+        self.sub = Subscription.objects.create(
+            tenant=self.tenant, plan=Subscription.Plan.FREE,
+            status=Subscription.Status.ACTIVE, monthly_call_minutes=10, monthly_sms=5)
+
+    def test_call_allowed_under_limit(self):
+        from tenants.usage import within_call_quota
+        ok, _ = within_call_quota(self.tenant)
+        self.assertTrue(ok)
+
+    def test_call_blocked_over_limit(self):
+        from tenants import usage
+        usage.record(self.tenant, "call_minutes", 10)  # hit the 10-min cap
+        ok, reason = usage.within_call_quota(self.tenant)
+        self.assertFalse(ok, reason)
+
+    def test_call_blocked_when_past_due(self):
+        from tenants.usage import within_call_quota
+        self.sub.status = Subscription.Status.PAST_DUE
+        self.sub.save(update_fields=["status"])
+        ok, reason = within_call_quota(self.tenant)
+        self.assertFalse(ok, reason)
+
+    def test_sms_blocked_over_limit(self):
+        from tenants import usage
+        usage.record(self.tenant, "sms", 5)
+        ok, reason = usage.within_sms_quota(self.tenant)
+        self.assertFalse(ok, reason)
+
+
 class TelnyxWebhookFreshnessTests(TestCase):
     """T0.4 — a validly-signed webhook older than the tolerance window is rejected (replay guard)."""
 

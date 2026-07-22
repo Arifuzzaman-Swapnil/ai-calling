@@ -106,6 +106,8 @@ export default function Prompts() {
         </div>
       </div>
 
+      <PromptResults />
+
       {/* Versions */}
       {isLoading ? (
         <TableSkeleton rows={4} />
@@ -153,6 +155,46 @@ export default function Prompts() {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+// Phase 2 T1.3 — per-version A/B outcomes on real calls (backend + client already existed, just unrendered).
+function PromptResults() {
+  const { data, isLoading } = useQuery({ queryKey: ["prompt-report"], queryFn: api.promptReport });
+  const rows = data?.report ?? [];
+  const withCalls = rows.filter((r) => (r.calls ?? 0) > 0);
+  if (isLoading || withCalls.length === 0) return null; // hide until versions have real-call data
+
+  return (
+    <div className="card p-5">
+      <h2 className="section-title mb-1">A/B results (live calls)</h2>
+      <p className="mb-4 text-xs text-muted">How each version actually performed on real calls.</p>
+      <div className="table-wrap">
+        <table className="table">
+          <thead>
+            <tr>
+              <th>Version</th><th>Calls</th><th>Booking</th><th>QA</th><th>Objection</th><th>Hallucination</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.prompt_id}>
+                <td>
+                  <span className="font-medium text-ink">{r.name}</span>{" "}
+                  <span className="text-xs text-faint">v{r.version}</span>
+                  {r.is_active && <span className="badge ml-2 bg-success/15 text-success">active</span>}
+                </td>
+                <td className="tabular-nums">{r.calls ?? 0}</td>
+                <td className="tabular-nums">{r.calls ? `${Math.round((r.booking_rate ?? 0) * 100)}%` : "—"}</td>
+                <td className="tabular-nums">{r.avg_ai_score != null ? r.avg_ai_score : "—"}</td>
+                <td className="tabular-nums">{r.avg_objection_score != null ? r.avg_objection_score : "—"}</td>
+                <td className="tabular-nums">{r.calls ? `${Math.round((r.hallucination_rate ?? 0) * 100)}%` : "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

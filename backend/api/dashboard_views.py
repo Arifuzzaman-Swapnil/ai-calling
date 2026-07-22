@@ -82,6 +82,57 @@ def funnel_metrics(request):
     })
 
 
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def metrics_by_brain(request):
+    """GET /api/metrics/by-brain — the OpenAI-vs-Gemini comparison on REAL calls: volume, booking
+    rate, QA score, hallucination rate, avg duration + avg per-turn LLM latency, grouped by
+    brain_provider. The payoff of the multi-brain runtime — judge the brains on your own calls."""
+    from django.db.models import Avg
+    from crm.models import Disposition
+
+    tenant = require_tenant(request)
+    base = CallLog.objects.filter(tenant=tenant).exclude(brain_provider="")
+    rows = (base.values("brain_provider")
+                .annotate(
+                    calls=Count("id"),
+                    booked=Count("id", filter=Q(disposition=Disposition.BOOKED)),
+                    avg_ai_score=Avg("analysis__ai_score"),
+                    avg_objection=Avg("analysis__objection_handling_score"),
+                    hallucinations=Count("id", filter=Q(analysis__hallucination_detected=True)),
+                    avg_duration=Avg("duration_seconds"),
+                ))
+
+    # Avg per-turn LLM latency lives in CallLog.trace['llm'] (JSON) — average in Python (DB-agnostic).
+    lat_sum, lat_n = {}, {}
+    for prov, trace in base.values_list("brain_provider", "trace"):
+        llm = (trace or {}).get("llm") or {}
+        total, turns = llm.get("llm_latency_ms_total"), llm.get("turns")
+        if total and turns:
+            lat_sum[prov] = lat_sum.get(prov, 0) + (total / turns)
+            lat_n[prov] = lat_n.get(prov, 0) + 1
+
+    report = []
+    for r in rows:
+        prov = r["brain_provider"]
+        calls = r["calls"] or 0
+        booked = r["booked"] or 0
+        n = lat_n.get(prov, 0)
+        report.append({
+            "brain_provider": prov,
+            "calls": calls,
+            "booked": booked,
+            "booking_rate": round(booked / calls, 3) if calls else 0.0,
+            "avg_ai_score": round(r["avg_ai_score"], 1) if r["avg_ai_score"] is not None else None,
+            "avg_objection_score": round(r["avg_objection"], 1) if r["avg_objection"] is not None else None,
+            "hallucination_rate": round((r["hallucinations"] or 0) / calls, 3) if calls else 0.0,
+            "avg_duration_seconds": round(r["avg_duration"], 1) if r["avg_duration"] is not None else None,
+            "avg_llm_latency_ms": round(lat_sum[prov] / n) if n else None,
+        })
+    report.sort(key=lambda x: -x["calls"])
+    return Response({"report": report})
+
+
 class Echo:
     """An object that implements just the write method of the file-like interface."""
     def write(self, value):

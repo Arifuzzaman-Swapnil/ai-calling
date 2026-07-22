@@ -74,6 +74,13 @@ def save_call(session):
         "prompt_version": llm_meta.get("prompt_version", ""),
         # A/B attribution: the exact AgentPrompt version this call ran on (set in agent.init_session).
         "prompt_id": getattr(session, "agent_prompt_id", None),
+        # Brain attribution (Phase 2 T1.1): stamp what ACTUALLY ran, from the session. Outbound-Telnyx
+        # already snapshots this at dial time, but inbound + Twilio have no dial-time CallLog — without
+        # this they'd record no brain, leaving holes in the OpenAI-vs-Gemini comparison.
+        # brain_selection_source is intentionally NOT overwritten here (the dial-time "why" is kept).
+        "brain_provider": getattr(session, "brain_provider", "") or "openai",
+        "brain_model": getattr(session, "brain_model", "") or "",
+        "voice_runtime": getattr(session, "voice_runtime", "") or "carrier_text",
     }
     call_log = (
         CallLog.objects.filter(retell_call_id=key).first()

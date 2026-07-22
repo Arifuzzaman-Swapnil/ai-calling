@@ -6,6 +6,7 @@ import {
   Download,
   Flame,
   Phone,
+  Sparkles,
   TrendingUp,
   Users,
 } from "lucide-react";
@@ -120,6 +121,8 @@ export default function Overview() {
 
       <ConversionFunnel />
 
+      <BrainComparison />
+
       <div className="grid gap-6 lg:grid-cols-3">
         {/* Recent leads */}
         <div className="card lg:col-span-2">
@@ -195,6 +198,74 @@ export default function Overview() {
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+
+// Phase 2 T1.2 — OpenAI-vs-Gemini comparison on real calls (hidden until calls are brain-attributed).
+function BrainComparison() {
+  const { data, isLoading } = useQuery({
+    queryKey: ["metrics-by-brain"],
+    queryFn: api.metricsByBrain,
+    refetchInterval: 30000,
+  });
+  if (isLoading || !data || data.length === 0) return null;
+  const label = (p: string) => (p === "gemini" ? "Gemini" : p === "openai" ? "OpenAI" : p);
+
+  return (
+    <div className="card p-5">
+      <div className="mb-1 flex items-center gap-2">
+        <Sparkles className="h-4 w-4 text-accent" />
+        <h2 className="section-title">AI brain performance</h2>
+      </div>
+      <p className="mb-4 text-xs text-muted">
+        OpenAI vs Gemini on your real calls — booking rate, quality, and speed.
+      </p>
+      <div className="grid gap-4 sm:grid-cols-2">
+        {data.map((r) => (
+          <div key={r.brain_provider} className="rounded-xl border border-line bg-surface p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="badge bg-accent/10 text-accent">{label(r.brain_provider)}</span>
+              <span className="text-xs text-faint tabular-nums">{r.calls} call{r.calls === 1 ? "" : "s"}</span>
+            </div>
+            <div className="space-y-2">
+              <MeterRow label="Booking rate" value={`${Math.round(r.booking_rate * 100)}%`} bar={r.booking_rate} />
+              <MeterRow
+                label="Avg QA score"
+                value={r.avg_ai_score != null ? String(r.avg_ai_score) : "—"}
+                bar={r.avg_ai_score != null ? r.avg_ai_score / 100 : 0}
+              />
+              <StatRow label="Avg reply latency" value={r.avg_llm_latency_ms != null ? `${r.avg_llm_latency_ms} ms` : "—"} />
+              <StatRow label="Avg call length" value={r.avg_duration_seconds != null ? `${Math.round(r.avg_duration_seconds)}s` : "—"} />
+              <StatRow label="Hallucination rate" value={`${Math.round(r.hallucination_rate * 100)}%`} />
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function MeterRow({ label, value, bar }: { label: string; value: string; bar: number }) {
+  return (
+    <div>
+      <div className="mb-1 flex justify-between text-xs text-muted">
+        <span>{label}</span>
+        <span className="font-medium text-ink tabular-nums">{value}</span>
+      </div>
+      <div className="h-2 rounded-full bg-raised">
+        <div className="h-2 rounded-full bg-accent" style={{ width: `${Math.min(100, Math.max(0, bar * 100))}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function StatRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex justify-between text-xs">
+      <span className="text-muted">{label}</span>
+      <span className="font-medium text-ink tabular-nums">{value}</span>
     </div>
   );
 }

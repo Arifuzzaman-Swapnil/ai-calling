@@ -126,7 +126,22 @@ export interface PromptReportRow {
   booked: number | null;
   booking_rate: number | null;
   avg_ai_score: number | null;
+  avg_objection_score: number | null;
+  hallucination_rate: number | null;
   outcomes_pending?: boolean;
+}
+
+// Phase 2 T1.2 — OpenAI-vs-Gemini comparison on real calls.
+export interface BrainMetricRow {
+  brain_provider: string;
+  calls: number;
+  booked: number;
+  booking_rate: number;
+  avg_ai_score: number | null;
+  avg_objection_score: number | null;
+  hallucination_rate: number;
+  avg_duration_seconds: number | null;
+  avg_llm_latency_ms: number | null;
 }
 
 export interface LiveCall {
@@ -555,6 +570,8 @@ export const api = {
   // ── dashboards (Wave 2 restore) ──
   getLiveCalls: () => http.get<{ live_calls: LiveCall[] }>("/calls/live").then((r) => r.data.live_calls),
   getFunnel: () => http.get<FunnelData>("/metrics/funnel").then((r) => r.data),
+  metricsByBrain: () =>
+    http.get<{ report: BrainMetricRow[] }>("/metrics/by-brain").then((r) => r.data.report),
   exportCsv: (entity: "leads" | "appointments" | "calls" = "leads") =>
     http.get(`/exports`, { params: { entity }, responseType: "blob" }).then((r) => r.data as Blob),
 

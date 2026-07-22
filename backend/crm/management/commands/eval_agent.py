@@ -50,6 +50,10 @@ class Command(BaseCommand):
         parser.add_argument("--max-calls", type=int, default=1200,
                             help="Abort if the estimated OpenAI call count exceeds this.")
         parser.add_argument("--yes", action="store_true", help="Proceed past the cost estimate.")
+        parser.add_argument("--brain", default="openai", choices=["openai", "gemini"],
+                            help="Reasoning brain under test (Phase 1.5). gemini routes each turn "
+                                 "through voice.brains.run_turn; scores are indicative (no temp/seed "
+                                 "pinning for Gemini).")
 
     def handle(self, *args, **opts):
         try:  # the scorecard + judge justifications may carry non-cp1252 glyphs on Windows
@@ -94,7 +98,8 @@ class Command(BaseCommand):
         meta, reports = harness.run_harness(
             scenarios, agent_model=agent_model, judge_model=opts["judge_model"],
             samples=samples, judge_samples=max(1, opts["judge_samples"]),
-            no_judge=opts["no_judge"], prompt_obj=prompt_obj, log=self.stdout.write)
+            no_judge=opts["no_judge"], prompt_obj=prompt_obj, log=self.stdout.write,
+            brain=opts["brain"])
 
         overall = report.print_console(meta, reports, log=self.stdout.write)
 
