@@ -111,6 +111,11 @@ VOICE_SESSION_TTL = env("VOICE_SESSION_TTL", default=3600, cast=int)
 # once so a provider outage doesn't drop the call. Opt-in — off by default (a Gemini-selected call
 # silently completing on OpenAI could surprise; enable per deployment).
 MIDCALL_BRAIN_FALLBACK = env("MIDCALL_BRAIN_FALLBACK", default=False, cast=bool)
+# Stream the reply token-by-token (agent starts speaking at the first word). OFF by default: while a
+# reply streams the relay is busy sending speech and registers a caller talking over it less cleanly,
+# which hurt turn-taking on live calls. Whole-reply mode takes cleaner turns; replies are short so
+# latency is fine. Re-enable + harden barge-in later.
+VOICE_STREAMING = env("VOICE_STREAMING", default=False, cast=bool)
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},

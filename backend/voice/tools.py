@@ -565,6 +565,10 @@ _CONFUSION_RE = _re_confusion.compile(
     r"|once more|one more time|did\s?n[o']?t (catch|get) that|what did you say|what was that"
     r"|slow down|too fast|speak slower|slower please|bit slower"
     r"|can\s?n[o']?t hear|hard to hear|breaking up|bad connection|pardon"
+    # caller feels UNHEARD / talked over — de-escalation should kick in (adaptive delivery)
+    r"|can you (hear|listen to) me|are you (there|listening)|did you hear (me|that|what i)"
+    r"|(you'?re|you are|your) not (hearing|understanding|getting|listening to) me"
+    r"|not listening|are you even|stop (talking|interrupting)|let me (talk|finish|speak)"
     r")\b",
     _re_confusion.IGNORECASE,
 )

@@ -516,16 +516,22 @@ async def relay(ws: WebSocket):
                     except Exception:
                         logger.exception("streaming token send failed")
 
+                # Streaming is OFF by default (settings.VOICE_STREAMING) for cleaner turn-taking: with
+                # no _on_token both brains return the whole reply and the relay sends it as one message
+                # (the _streamed["any"] branch below stays in the non-streamed path). Flip the flag on
+                # to re-enable token streaming once barge-in is hardened.
+                _token_cb = _on_token if getattr(settings, "VOICE_STREAMING", False) else None
+
                 # Multi-brain dispatch: an explicit Gemini selection takes the brains path; OpenAI/
-                # default calls agent.respond directly. BOTH now stream via _on_token (T2.1).
+                # default calls agent.respond directly.
                 if getattr(session, "brain_provider", "openai") == "gemini":
                     from voice import brains as _brains
 
                     reply = await asyncio.to_thread(
-                        _brains.run_turn, session, user_text, _on_tool_start, _on_token)
+                        _brains.run_turn, session, user_text, _on_tool_start, _token_cb)
                 else:
                     reply = await asyncio.to_thread(
-                        agent.respond, session, user_text, _on_tool_start, _on_token)
+                        agent.respond, session, user_text, _on_tool_start, _token_cb)
                 await asyncio.to_thread(state.save, session)
                 # If switch_language ran this turn, tell ConversationRelay to change STT+TTS BEFORE
                 # the (now non-English) reply is spoken. Mirrors the pending_end handling below.
