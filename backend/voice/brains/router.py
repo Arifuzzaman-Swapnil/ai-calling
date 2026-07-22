@@ -19,13 +19,14 @@ def get_brain(provider: str):
     return OpenAIBrainProvider()
 
 
-def run_turn(session, user_text: str, on_tool_start=None) -> str:
+def run_turn(session, user_text: str, on_tool_start=None, on_token=None) -> str:
     """Run one conversational turn through the session's selected brain. Never raises out of the turn:
     a brain-layer failure degrades to the same controlled fallback line the agents use, so a call is
-    never dropped by a provider error."""
+    never dropped by a provider error. `on_token(chunk)` streams the reply where the brain supports it
+    (Gemini); brains that don't stream simply ignore it and the reply is returned whole."""
     provider = getattr(session, "brain_provider", "openai") or "openai"
     try:
-        return get_brain(provider).run_turn(session, user_text, on_tool_start)
+        return get_brain(provider).run_turn(session, user_text, on_tool_start, on_token)
     except Exception:
         logger.exception("brain %s failed on a turn", provider)
         return "Sorry — I'm having a little trouble on my end. Could you say that again?"

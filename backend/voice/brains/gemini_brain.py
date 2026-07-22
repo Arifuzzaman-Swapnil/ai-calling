@@ -30,6 +30,39 @@ logger = logging.getLogger(__name__)
 # still backstops a true runaway loop.
 _MAX_TOOL_HOPS = 10
 
+# Gemini-only delivery profile (Phase 1.6) — makes the Gemini brain sound human on a phone call.
+# The OpenAI path and the shared prompt file are untouched; this addendum is appended to the Gemini
+# system_instruction only. gemini-3.5-flash is more verbose and less concise than gpt-4o-mini, so we
+# re-state the shared prompt's brevity rules in a form Gemini reliably obeys.
+_GEMINI_DELIVERY = (
+    "\n\n[VOICE DELIVERY — this is a live spoken phone call, not a chat]\n"
+    "Reply in ONE short sentence: a single idea, about fifteen words, then stop. "
+    "Never list more than two options at once. "
+    "Do NOT restate or re-confirm anything you already said earlier in this call. "
+    "No preamble such as 'let me check' or 'sure, I can help with that' — just say the answer. "
+    "Talk like a real person on the phone, warm and natural, never like a script."
+)
+
+# Hard safety-net on reply length so a run-on can't happen even if the instruction is ignored. With
+# thinking disabled these tokens are all output (no thoughts), so ~120 comfortably fits one short
+# sentence with margin and only ever trims a true ramble.
+_GEMINI_MAX_OUTPUT_TOKENS = 120
+
+
+def _gemini_config(system_instruction):
+    """Gemini generation config tuned for a low-latency, human-sounding call: thinking disabled
+    (halves per-hop latency — measured), a short-output cap, a slightly lower temperature to reduce
+    restating, and the brevity/anti-repetition delivery addendum. Gemini-only; OpenAI is unaffected."""
+    si = (system_instruction or "") + _GEMINI_DELIVERY
+    return types.GenerateContentConfig(
+        system_instruction=si,
+        tools=_gemini_tools(),
+        temperature=0.4,
+        max_output_tokens=_GEMINI_MAX_OUTPUT_TOKENS,
+        # thinking_budget=0 turns off the Gemini-3.x pre-reply reasoning that adds ~1s/hop of silence.
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
+    )
+
 
 def _convert_schema(schema):
     """OpenAI JSON-schema dict -> Gemini-compatible dict (uppercase types, recursive)."""
@@ -176,7 +209,10 @@ def _meter_gemini(session, resp):
 class GeminiBrainProvider:
     provider = "gemini"
 
-    def run_turn(self, session, user_text: str, on_tool_start=None) -> str:
+    def run_turn(self, session, user_text: str, on_tool_start=None, on_token=None) -> str:
+        """Run one Gemini turn. `on_token(chunk)`, when provided, is called with each text chunk of the
+        FINAL reply as it streams, so the relay can start speaking at the first word; the full reply is
+        still returned (for the transcript). `on_tool_start(names)` fires once when a tool hop begins."""
         if not session.messages:
             agent.init_session(session)
 
@@ -191,47 +227,72 @@ class GeminiBrainProvider:
         client = genai.Client(api_key=key)
         model = getattr(session, "brain_model", "") or tenancy.gemini_model()
         system_instruction, contents = _translate(session.messages)
-        config = types.GenerateContentConfig(
-            system_instruction=system_instruction or None,
-            tools=_gemini_tools(),
-            temperature=0.5,
-        )
+        config = _gemini_config(system_instruction)
 
         # Decision-trace metadata, parity with agent.respond (persisted into CallLog.trace['llm']).
         meta = getattr(session, "llm_meta", None)
         if isinstance(meta, dict):
             meta["model"] = model
 
+        seen_calls = set()  # (name, canonical-args) already executed this turn — skip duplicates
+
         for _ in range(_MAX_TOOL_HOPS):
             _t0 = time.monotonic()
-            resp = client.models.generate_content(model=model, contents=contents, config=config)
+            # Stream so the relay speaks the reply as it's produced. A tool hop's parts are function
+            # calls (streamed too); we forward only TEXT, and only until a function_call appears, so a
+            # tool hop never speaks over the real reply.
+            raw_parts, text_parts, fc_list, streamed_text, last_chunk = [], [], [], False, None
+            for chunk in client.models.generate_content_stream(
+                    model=model, contents=contents, config=config):
+                last_chunk = chunk
+                cand = (chunk.candidates or [None])[0]
+                for p in (cand.content.parts if cand and cand.content else []) or []:
+                    raw_parts.append(p)  # keep raw: functionCall parts carry a thought_signature that
+                    fc = getattr(p, "function_call", None)  # Gemini 3.x requires back on the next hop
+                    if fc:
+                        fc_list.append(fc)
+                        continue
+                    txt = getattr(p, "text", "") or ""
+                    if txt:
+                        text_parts.append(txt)
+                        if on_token and not fc_list:
+                            try:
+                                on_token(txt)
+                                streamed_text = True
+                            except Exception:
+                                logger.exception("on_token failed (gemini)")
             if isinstance(meta, dict):
                 meta["turns"] = meta.get("turns", 0) + 1
                 meta["llm_latency_ms_total"] = meta.get("llm_latency_ms_total", 0) + int(
                     (time.monotonic() - _t0) * 1000)
-            _meter_gemini(session, resp)  # each hop is a distinct billable request
-            cand = (resp.candidates or [None])[0]
-            parts = (cand.content.parts if cand and cand.content else []) or []
-            fcs = [p.function_call for p in parts if getattr(p, "function_call", None)]
+            _meter_gemini(session, last_chunk)  # usage_metadata rides the final streamed chunk
 
-            if fcs:
+            if fc_list:
                 if on_tool_start:
                     try:
-                        on_tool_start([fc.name for fc in fcs])
+                        on_tool_start([fc.name for fc in fc_list])
                     except Exception:
                         logger.exception("on_tool_start failed (gemini)")
                     on_tool_start = None  # at most one filler per turn (mirrors agent.respond)
-                contents.append(cand.content)  # preserve the model's functionCall turn
-                # Keep any assistant preamble text emitted alongside the tool call, so the next turn's
-                # re-translation retains it (cross-turn context parity with the OpenAI path).
-                preamble = "".join((getattr(p, "text", "") or "") for p in parts).strip()
+                # Preserve the model's RAW turn (its functionCall parts carry a thought_signature that
+                # Gemini 3.x requires back on the next hop) rather than rebuilding it.
+                preamble = "".join(text_parts).strip()
+                contents.append(types.Content(role="model", parts=raw_parts))
                 session.messages.append({"role": "assistant", "content": preamble, "tool_calls": [
                     {"id": fc.name, "type": "function",
                      "function": {"name": fc.name, "arguments": json.dumps(dict(fc.args or {}))}}
-                    for fc in fcs]})
+                    for fc in fc_list]})
                 fr_parts = []
-                for fc in fcs:
-                    result = tools.run_tool(session, fc.name, dict(fc.args or {}))
+                for fc in fc_list:
+                    args = dict(fc.args or {})
+                    dedup_key = (fc.name, json.dumps(args, sort_keys=True, default=str))
+                    if dedup_key in seen_calls:
+                        # Model repeated an identical call this turn — skip the side effect, tell it the
+                        # action already happened so it moves on (fewer wasted hops / no double-writes).
+                        result = json.dumps({"result": "already done"})
+                    else:
+                        seen_calls.add(dedup_key)
+                        result = tools.run_tool(session, fc.name, args)
                     session.messages.append({"role": "tool", "tool_call_id": fc.name, "content": result})
                     try:
                         response = json.loads(result)
@@ -241,12 +302,15 @@ class GeminiBrainProvider:
                 contents.append(types.Content(role="user", parts=fr_parts))
                 continue
 
-            text = "".join((getattr(p, "text", "") or "") for p in parts).strip()
-            lead = tools.get_lead(session)
-            if lead and getattr(lead, "first_name", ""):
-                text = agent._scrub_name_tic(text, lead.first_name)
-            if not text:
-                text = "Sorry, I didn't catch that — could you say that again?"
+            text = "".join(text_parts).strip()
+            if not streamed_text:
+                # Nothing was spoken to the caller yet — safe to post-process, then the relay speaks the
+                # returned value as one message. (When streamed, the raw chunks were already spoken.)
+                lead = tools.get_lead(session)
+                if lead and getattr(lead, "first_name", ""):
+                    text = agent._scrub_name_tic(text, lead.first_name)
+                if not text:
+                    text = "Sorry, I didn't catch that — could you say that again?"
             session.messages.append({"role": "assistant", "content": text})
             agent._append_turn(session, "assistant", text)
             return text

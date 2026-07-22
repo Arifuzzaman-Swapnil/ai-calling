@@ -16,8 +16,12 @@ class BrainProvider(ABC):
     provider: str = ""
 
     @abstractmethod
-    def run_turn(self, session, user_text: str, on_tool_start=None) -> str:
+    def run_turn(self, session, user_text: str, on_tool_start=None, on_token=None) -> str:
         """Feed the caller's utterance, run any tool calls (via voice.tools.run_tool), and return the
         assistant's spoken reply text. Must keep `session.messages` + transcript in the canonical
-        shape so recording / QA / postcall keep working regardless of which brain ran."""
+        shape so recording / QA / postcall keep working regardless of which brain ran.
+
+        `on_tool_start(names)` fires once when a tool round-trip begins (for a spoken filler).
+        `on_token(chunk)`, when provided, streams the final reply chunk-by-chunk for providers that
+        support it; providers that don't stream ignore it and the full reply is returned."""
         raise NotImplementedError

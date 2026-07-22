@@ -492,6 +492,7 @@ async def relay(ws: WebSocket):
                 # thread, so the callback schedules the async send back onto this event loop. The
                 # filler is preemptible — the real reply below stops it the moment it's ready.
                 loop = asyncio.get_running_loop()
+                _streamed = {"any": False}  # set when the Gemini reply was spoken chunk-by-chunk
 
                 def _on_tool_start(names):
                     line = agent.filler_for_tools(names)
@@ -506,7 +507,22 @@ async def relay(ws: WebSocket):
                 if getattr(session, "brain_provider", "openai") == "gemini":
                     from voice import brains as _brains
 
-                    reply = await asyncio.to_thread(_brains.run_turn, session, user_text, _on_tool_start)
+                    # Stream the reply (Phase 1.6): speak each chunk as it's generated so the agent
+                    # starts talking at the first word. Block per chunk (fut.result) to keep frames in
+                    # order and apply natural backpressure. Runs on the worker thread → marshal to loop.
+                    def _on_token(chunk):
+                        _streamed["any"] = True
+                        try:
+                            asyncio.run_coroutine_threadsafe(
+                                ws.send_json({"type": "text", "token": chunk, "last": False,
+                                              "interruptible": True}),
+                                loop,
+                            ).result(timeout=5)
+                        except Exception:
+                            logger.exception("streaming token send failed")
+
+                    reply = await asyncio.to_thread(
+                        _brains.run_turn, session, user_text, _on_tool_start, _on_token)
                 else:
                     reply = await asyncio.to_thread(agent.respond, session, user_text, _on_tool_start)
                 await asyncio.to_thread(state.save, session)
@@ -521,9 +537,14 @@ async def relay(ws: WebSocket):
                                         "transcriptionLanguage": _code})
                 # interruptible=True lets the caller barge in over this reply (TwiML default,
                 # set per-message too so it holds regardless of provider defaults).
-                await ws.send_json(
-                    {"type": "text", "token": reply, "last": True, "interruptible": True}
-                )
+                if _streamed["any"]:
+                    # Reply was already spoken chunk-by-chunk (Gemini streaming) — just close the
+                    # utterance so the carrier knows the turn is complete.
+                    await ws.send_json({"type": "text", "token": "", "last": True, "interruptible": True})
+                else:
+                    await ws.send_json(
+                        {"type": "text", "token": reply, "last": True, "interruptible": True}
+                    )
                 # Don't count the caller as silent while our reply is still playing.
                 speak_secs = _speech_seconds(reply)
                 # A tool armed end_call/transfer_call/mark_dnc during this turn: gracefully
