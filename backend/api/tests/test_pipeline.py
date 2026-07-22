@@ -1479,8 +1479,9 @@ class RelayTwimlInjectionTests(TestCase):
         xml, _, _ = _twiml(lead.id, tenant.id)
         root = ET.fromstring(xml)  # must not raise ParseError
         relay = root.find(".//ConversationRelay")
-        # Round-trips verbatim as DATA — the right assertion for an escape-based fix.
-        self.assertEqual(relay.get("welcomeGreeting"), 'Tom & Jerry <script> "hi"')
+        # Round-trips verbatim as DATA — the right assertion for an escape-based fix. The greeting is
+        # now prefixed with the compliance disclosure (T0.1), so the custom part is the suffix.
+        self.assertTrue(relay.get("welcomeGreeting").endswith('Tom & Jerry <script> "hi"'))
 
 
 import tempfile as _tempfile  # noqa: E402
@@ -2017,12 +2018,15 @@ class PrivacyEssentialsTests(TestCase):
         self.assertTrue(text.startswith("This call may be recorded for quality purposes."))
         self.assertIn("Hi Sam", text)
 
-        # Without a disclosure configured the greeting is unchanged.
+        # With no custom disclosure, the DEFAULT compliance disclosure (recording + AI) leads (T0.1) —
+        # never nothing, since recording is unconditional.
         cfg.recording_disclosure = ""
         cfg.save()
         self.tenant.refresh_from_db()
         text = greeting(self.tenant, lead)
-        self.assertTrue(text.startswith("Hi Sam"))
+        self.assertIn("recorded", text.lower())
+        self.assertIn("ai assistant", text.lower())
+        self.assertIn("Hi Sam", text)
 
 
 class TelnyxSmsStatusWebhookTests(TestCase):

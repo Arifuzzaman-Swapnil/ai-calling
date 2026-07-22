@@ -95,22 +95,27 @@ def tts_voice(tenant) -> str:
     return settings.VOICE.get("TTS_VOICE", "")
 
 
+# Compliance default (go-live): every call must disclose recording + AI identity up front.
+# Recording is unconditional (carrier-level), so absent a tenant override we speak this rather than
+# nothing — disclosure that never happens isn't disclosure. A tenant can override the exact wording
+# via TenantConfig.recording_disclosure.
+DEFAULT_DISCLOSURE = "Quick heads up — this call is recorded, and you're speaking with an AI assistant."
+
+
 def greeting(tenant, lead, direction: str = "outbound") -> str:
-    """The first spoken line. Per-tenant welcome, else a personalized default. When the
-    tenant has a recording disclosure configured (Part P2.8) it is spoken FIRST, before
-    any greeting — disclosure that comes after pleasantries isn't disclosure.
+    """The first spoken line. Per-tenant welcome, else a personalized default. A recording + AI
+    disclosure is spoken FIRST, before any greeting — disclosure that comes after pleasantries isn't
+    disclosure. The tenant's own `recording_disclosure` wins; otherwise DEFAULT_DISCLOSURE is used.
 
     `direction` shapes the DEFAULT greeting only: an inbound caller dialed us, so the
     outbound "calling on behalf of…" opener is wrong for them. A tenant's custom
     welcome_greeting is used verbatim for both directions (their wording, their choice)."""
     cfg = config_for(tenant)
     name = f" {lead.first_name}" if lead and getattr(lead, "first_name", "") else ""
-    disclosure = ""
-    if cfg and getattr(cfg, "recording_disclosure", ""):
-        disclosure = cfg.recording_disclosure.strip()
-        if disclosure and not disclosure.endswith((".", "!", "?")):
-            disclosure += "."
-        disclosure += " "
+    disclosure = ((getattr(cfg, "recording_disclosure", "") or "").strip() if cfg else "") or DEFAULT_DISCLOSURE
+    if not disclosure.endswith((".", "!", "?")):
+        disclosure += "."
+    disclosure += " "
     if cfg and cfg.welcome_greeting:
         # Allow a {name} placeholder in the tenant's custom greeting.
         return disclosure + cfg.welcome_greeting.replace("{name}", name.strip())

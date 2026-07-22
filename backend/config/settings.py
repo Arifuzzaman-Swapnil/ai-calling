@@ -204,7 +204,11 @@ REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ],
-    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
+    # Default-CLOSED: a new endpoint is authenticated unless it opts out. Genuinely public routes
+    # (health, leads_intake, carrier/Stripe webhooks, /api/functions/*, the token-authed manage_*
+    # self-serve pages, google_callback, login/signup) set @permission_classes([AllowAny]) explicitly
+    # (+ @authentication_classes([]) where a provider may send its own Authorization header).
+    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 25,
     "DEFAULT_THROTTLE_CLASSES": [

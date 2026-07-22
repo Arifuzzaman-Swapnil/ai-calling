@@ -89,6 +89,19 @@ def verify_telnyx_webhook(request) -> bool:
             return True
         logger.error("Rejecting Telnyx webhook: public key/signature missing in production")
         return False
+    # Replay guard: reject a signature older than the tolerance window even if it verifies, so a
+    # captured webhook (hangup / recording-saved / SMS-status) can't be replayed indefinitely.
+    try:
+        import time as _time
+
+        age = abs(_time.time() - int(timestamp))
+        max_age = getattr(settings, "TELNYX", {}).get("WEBHOOK_TOLERANCE_SEC", 300)
+        if age > max_age:
+            logger.error("Rejecting Telnyx webhook: timestamp too old (%.0fs > %ss)", age, max_age)
+            return False
+    except (ValueError, TypeError):
+        logger.error("Rejecting Telnyx webhook: unparseable timestamp %r", timestamp)
+        return False
     try:
         import base64
 

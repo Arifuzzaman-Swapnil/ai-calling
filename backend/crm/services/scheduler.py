@@ -149,15 +149,22 @@ def _run_due_retries(now):
     due = Lead.objects.filter(next_retry_at__lte=now, is_dnc=False, voice_consent=True,
                               is_archived=False)
     dialed = 0
-    for lead in due[:10]:  # safety cap per tick
-        lead.next_retry_at = None
-        lead.save(update_fields=["next_retry_at", "updated_at"])
+    for lead in list(due[:10]):  # safety cap per tick
+        # Atomically CLAIM the lead first so a second scheduler thread / run_scheduler process can't
+        # double-dial it: only the updater that flips next_retry_at from due→None proceeds.
+        claimed = Lead.objects.filter(id=lead.id, next_retry_at__lte=now).update(next_retry_at=None)
+        if not claimed:
+            continue  # another worker already claimed this due lead
         try:
             result = trigger_outbound_call(lead, call_type="follow-up")
             logger.info("scheduler: retry dial lead %s → %s", lead.id, result.get("reason"))
             dialed += 1
         except Exception:
             logger.exception("scheduler: retry dial failed for lead %s", lead.id)
+            # Don't lose the retry on a dial failure — reschedule a short backoff (only if nothing
+            # else re-armed it in the meantime).
+            Lead.objects.filter(id=lead.id, next_retry_at__isnull=True).update(
+                next_retry_at=now + timedelta(minutes=15))
     return dialed
 
 
@@ -229,7 +236,7 @@ def _send_24h_reminders(now):
             "reschedule_url": appt.manage_url,
             "meet_link": appt.meet_link or "",
         }
-        send_email_task.delay(appt.lead_id, "reminder_30m", ctx, appt.id)
+        send_email_task.delay(appt.lead_id, Message.Kind.REMINDER_24H, ctx, appt.id)
         send_sms_task.delay(appt.lead_id, Message.Kind.REMINDER_24H, ctx, appt.id)
         sent += 1
     if sent:

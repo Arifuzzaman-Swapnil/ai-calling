@@ -362,6 +362,17 @@ class Appointment(models.Model):
 
     class Meta:
         ordering = ["-start_time"]
+        constraints = [
+            # DB-level double-book guard: at most one booked, non-test appointment per
+            # (tenant, event_type, start_time). Closes the empty-slot race that select_for_update
+            # can't cover (there's no existing row to lock before the first INSERT). Partial, so
+            # cancelled/rescheduled rows and test bookings never block re-booking the slot.
+            models.UniqueConstraint(
+                fields=["tenant", "event_type", "start_time"],
+                condition=models.Q(status="booked", is_test=False),
+                name="uniq_booked_slot_per_tenant_event",
+            ),
+        ]
 
     def __str__(self):
         return f"{self.event_type} for {self.lead_id} @ {self.start_time}"

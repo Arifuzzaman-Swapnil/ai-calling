@@ -145,4 +145,5 @@ class RelayConnectTwimlSafetyTests(TestCase):
         # escape-based fix (a stripping "fix" would fail it).
         self.assertIn("&amp;", xml)
         relay = ET.fromstring(xml).find(".//ConversationRelay")
-        self.assertEqual(relay.get("welcomeGreeting"), "Sales & Lettings — hi !")
+        # Greeting is now prefixed with the compliance disclosure (T0.1); the custom part is the suffix.
+        self.assertTrue(relay.get("welcomeGreeting").endswith("Sales & Lettings — hi !"))

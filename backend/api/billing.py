@@ -1,12 +1,13 @@
 import stripe
 import logging
 from django.conf import settings
-from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.decorators import api_view, authentication_classes, permission_classes
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from django.http import HttpResponse
 
 from tenants.models import Subscription
+from tenants.permissions import IsTenantAdmin
 
 logger = logging.getLogger(__name__)
 
@@ -14,13 +15,28 @@ if hasattr(settings, "STRIPE_SECRET_KEY"):
     stripe.api_key = settings.STRIPE_SECRET_KEY
 
 
+def _tenant_and_subscription(request):
+    """Resolve the caller's tenant + subscription, or (None, error-Response). Billing actions require
+    an owner/admin (enforced by IsTenantAdmin) AND an existing subscription row."""
+    membership = request.user.memberships.first()
+    if not membership:
+        return None, None, Response({"error": "no tenant membership"}, status=403)
+    tenant = membership.tenant
+    sub = getattr(tenant, "subscription", None)
+    if sub is None:
+        return None, None, Response({"error": "no subscription for this workspace"}, status=400)
+    return tenant, sub, None
+
+
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsTenantAdmin])
 def checkout_session(request):
     if not settings.STRIPE_SECRET_KEY:
         return Response({"error": "Stripe is not configured"}, status=503)
 
-    tenant = request.user.memberships.first().tenant
+    tenant, subscription, err = _tenant_and_subscription(request)
+    if err:
+        return err
     price_id = request.data.get("price_id")
 
     if not price_id:
@@ -28,8 +44,8 @@ def checkout_session(request):
 
     try:
         checkout_session = stripe.checkout.Session.create(
-            customer=tenant.subscription.stripe_customer_id or None,
-            customer_email=request.user.email if not tenant.subscription.stripe_customer_id else None,
+            customer=subscription.stripe_customer_id or None,
+            customer_email=request.user.email if not subscription.stripe_customer_id else None,
             payment_method_types=["card"],
             line_items=[{"price": price_id, "quantity": 1}],
             mode="subscription",
@@ -44,13 +60,15 @@ def checkout_session(request):
 
 
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsTenantAdmin])
 def customer_portal(request):
     if not settings.STRIPE_SECRET_KEY:
         return Response({"error": "Stripe is not configured"}, status=503)
 
-    tenant = request.user.memberships.first().tenant
-    customer_id = tenant.subscription.stripe_customer_id
+    tenant, subscription, err = _tenant_and_subscription(request)
+    if err:
+        return err
+    customer_id = subscription.stripe_customer_id
     if not customer_id:
         return Response({"error": "no active stripe customer"}, status=400)
 
@@ -66,6 +84,7 @@ def customer_portal(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # provider webhook: verified by Stripe signature, never JWT
 @permission_classes([AllowAny])
 def stripe_webhook(request):
     if not settings.STRIPE_WEBHOOK_SECRET:

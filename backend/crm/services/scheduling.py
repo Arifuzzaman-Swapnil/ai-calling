@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone as dj_tz
 
 from crm.models import Appointment, EventType, TimeOff
@@ -357,16 +357,21 @@ def create_booking(*, lead, start, event_type: str, tz: str, notes: str = "",
                      _busy_intervals(start_utc - timedelta(hours=4), end_utc, tenant=tenant)):
             raise BookingError("slot already booked", code="slot_conflict")
 
-        return Appointment.objects.create(
-            tenant=tenant,
-            lead=lead,
-            event_type=event_type,
-            start_time=start_utc,
-            timezone=tz or settings.TIME_ZONE,
-            notes=notes or "",
-            status="booked",
-            is_test=is_test,
-        )
+        try:
+            return Appointment.objects.create(
+                tenant=tenant,
+                lead=lead,
+                event_type=event_type,
+                start_time=start_utc,
+                timezone=tz or settings.TIME_ZONE,
+                notes=notes or "",
+                status="booked",
+                is_test=is_test,
+            )
+        except IntegrityError:
+            # Lost the empty-slot race to a concurrent booking — the DB unique constraint
+            # (uniq_booked_slot_per_tenant_event) is the backstop the row lock can't provide.
+            raise BookingError("slot already booked", code="slot_conflict")
 
 
 def reschedule_booking(appt, new_start, tz: str):
@@ -406,7 +411,11 @@ def reschedule_booking(appt, new_start, tz: str):
         appt.start_time = start_utc
         appt.timezone = tz or settings.TIME_ZONE
         appt.status = "booked"
-        appt.save(update_fields=["start_time", "timezone", "status"])
+        try:
+            appt.save(update_fields=["start_time", "timezone", "status"])
+        except IntegrityError:
+            # Concurrent booking took this slot first (uniq_booked_slot_per_tenant_event).
+            raise BookingError("slot already booked", code="slot_conflict")
     return appt
 
 

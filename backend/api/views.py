@@ -233,6 +233,8 @@ def calls_start(request):
 # ───────────────────────── retell post-call webhook ─────────────────────────
 
 @api_view(["POST"])
+@authentication_classes([])  # provider webhook: verified by signature, never JWT
+@permission_classes([AllowAny])
 def retell_webhook(request):
     """
     Handle Retell call lifecycle events. We act on `call_analyzed` (post-call):
@@ -307,6 +309,7 @@ def retell_webhook(request):
 # ───────────────────────── telnyx call-events webhook ─────────────────────────
 
 @api_view(["POST"])
+@authentication_classes([])  # provider webhook: verified by signature, never JWT (avoid Bearer-header 401)
 @permission_classes([AllowAny])
 def telnyx_webhook(request):
     """Telnyx call lifecycle events (call.initiated / call.answered / call.hangup).
@@ -399,6 +402,7 @@ def _apply_sms_status(provider_sid: str, sms_status: str) -> None:
 
 
 @api_view(["POST"])
+@authentication_classes([])  # provider webhook: verified by signature, never JWT
 @permission_classes([AllowAny])
 def sms_status_webhook_twilio(request):
     """Twilio SMS status callback (Part P1.12): flips Message.status to the carrier's
@@ -410,6 +414,7 @@ def sms_status_webhook_twilio(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # provider webhook: verified by signature, never JWT
 @permission_classes([AllowAny])
 def sms_status_webhook_telnyx(request):
     """Telnyx SMS delivery webhook (Phase 6 follow-up to P1.12): same shape as the call-
@@ -425,6 +430,7 @@ def sms_status_webhook_telnyx(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # provider webhook: verified by signature, never JWT
 @permission_classes([AllowAny])
 def recording_webhook_twilio(request):
     """Twilio's recording-status-callback — fired once a call recording finishes processing."""
@@ -436,6 +442,7 @@ def recording_webhook_twilio(request):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # provider webhook: verified by signature, never JWT
 @permission_classes([AllowAny])
 def recording_webhook_telnyx(request):
     """Telnyx TeXML RecordingStatusCallback — the URL voice/recording.py stamps when starting
@@ -1373,6 +1380,8 @@ def _get_appt_or_404(token):
 
 
 @api_view(["GET"])
+@authentication_classes([])  # public self-serve page, authenticated by the reschedule_token in the URL
+@permission_classes([AllowAny])
 def manage_detail(request, token):
     """GET /api/appointments/manage/<token> — masked booking info for the manage page."""
     appt = _get_appt_or_404(token)
@@ -1391,6 +1400,8 @@ def manage_detail(request, token):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # public self-serve, authenticated by the reschedule_token in the URL
+@permission_classes([AllowAny])
 def manage_verify(request, token):
     """POST /api/appointments/manage/<token>/verify — confirm identity by email or phone."""
     appt = _get_appt_or_404(token)
@@ -1400,6 +1411,8 @@ def manage_verify(request, token):
 
 
 @api_view(["GET"])
+@authentication_classes([])  # public self-serve, authenticated by the reschedule_token in the URL
+@permission_classes([AllowAny])
 def manage_slots(request, token):
     """GET /api/appointments/manage/<token>/slots — available slots to move to."""
     appt = _get_appt_or_404(token)
@@ -1414,6 +1427,8 @@ def manage_slots(request, token):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # public self-serve, authenticated by the reschedule_token in the URL
+@permission_classes([AllowAny])
 def manage_reschedule(request, token):
     """POST /api/appointments/manage/<token>/reschedule — move to a new slot (identity-checked)."""
     appt = _get_appt_or_404(token)
@@ -1436,6 +1451,8 @@ def manage_reschedule(request, token):
 
 
 @api_view(["POST"])
+@authentication_classes([])  # public self-serve, authenticated by the reschedule_token in the URL
+@permission_classes([AllowAny])
 def manage_cancel(request, token):
     """POST /api/appointments/manage/<token>/cancel — cancel (identity-checked)."""
     appt = _get_appt_or_404(token)
