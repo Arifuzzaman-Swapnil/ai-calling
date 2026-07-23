@@ -20,8 +20,9 @@ def _client(account_sid: str, auth_token: str):
     return Client(account_sid, auth_token)
 
 
-def start_outbound_call(lead, call_type: str = "qualify") -> dict:
-    """Gate → dial via the tenant's Twilio → connect to /voice/twiml (ConversationRelay) → log."""
+def start_outbound_call(lead, call_type: str = "qualify", brain: str = "") -> dict:
+    """Gate → dial via the tenant's Twilio → connect to /voice/twiml (ConversationRelay) → log.
+    `brain` optionally overrides the reasoning brain for THIS call (Phase 1.5); "" = system default."""
     allowed, reason = can_call(lead)
     if not allowed:
         logger.info("Voice call skipped for lead %s: %s", lead.id, reason)
@@ -44,12 +45,27 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
     if not base or not from_number:
         return {"started": False, "reason": "VOICE_PUBLIC_BASE or tenant Twilio from-number not configured"}
 
+    # Multi-brain (Phase 1.5, T3.4): resolve the reasoning brain and carry it on the TwiML URL, same as
+    # the Telnyx path. A manual choice for an unconfigured provider is refused; an unconfigured default
+    # degrades to openai so the CallLog snapshot matches what runs.
+    from voice import brains
+
+    bres = brains.resolve_brain(manual_override=brain, tenant=tenant)
+    if brain and not bres["available"]:
+        return {"started": False, "reason": f"{bres['provider']} is not configured for this account"}
+    if not bres["available"]:
+        logger.warning("resolved brain %s unavailable for lead %s — falling back to openai",
+                       bres["provider"], lead.id)
+        bres = brains.resolve_brain(manual_override="openai", tenant=tenant)
+        bres["source"] = "platform_default"
+
     tenant_q = f"&tenant_id={tenant.id}" if tenant else ""
+    brain_q = f"&brain={bres['provider']}" + (f"&brain_model={bres['model']}" if bres["model"] else "")
     try:
         call = _client(account_sid, auth_token).calls.create(
             to=lead.phone,
             from_=from_number,
-            url=f"{base}/voice/twiml?lead_id={lead.id}{tenant_q}",
+            url=f"{base}/voice/twiml?lead_id={lead.id}{tenant_q}{brain_q}",
         )
     except Exception as exc:
         logger.exception("Twilio call creation failed for lead %s", lead.id)
@@ -68,7 +84,9 @@ def start_outbound_call(lead, call_type: str = "qualify") -> dict:
         call_script = {}
     call_log = CallLog.objects.create(tenant=tenant, lead=lead, retell_call_id=f"twilio:{sid}",
                                       provider="twilio", call_type=call_type, status="ongoing",
-                                      script=call_script)
+                                      script=call_script,
+                                      brain_provider=bres["provider"], brain_model=bres["model"],
+                                      brain_selection_source=bres["source"], voice_runtime=bres["runtime"])
     usage.record(tenant, "call", 1, call_log=call_log)
     from tenants import audit
 

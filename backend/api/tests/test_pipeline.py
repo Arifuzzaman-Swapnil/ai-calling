@@ -2196,7 +2196,10 @@ class SearchRouterStubTests(TestCase):
         from voice.tools import _lookup_current_info
 
         session = _voice_session(self.tenant, self.lead)
-        with override_settings(WEB_SEARCH_API_KEY="fake-key"), \
+        # A configured backend now means a key AND an implemented provider (T3.2) — patch both so the
+        # wired path is exercised.
+        with override_settings(WEB_SEARCH_API_KEY="fake-key", WEB_SEARCH_PROVIDER="serper"), \
+             patch("crm.services.web_search._IMPLEMENTED_PROVIDERS", {"serper"}), \
              patch("crm.services.web_search._search_impl", return_value="Rates are 6.5%."):
             result = _lookup_current_info(session, query="today's mortgage rates")
         self.assertEqual(result.status, "success")
@@ -2209,9 +2212,23 @@ class SearchRouterStubTests(TestCase):
 
         from crm.services import web_search
 
-        with override_settings(WEB_SEARCH_API_KEY="fake-key"), \
+        with override_settings(WEB_SEARCH_API_KEY="fake-key", WEB_SEARCH_PROVIDER="serper"), \
+             patch("crm.services.web_search._IMPLEMENTED_PROVIDERS", {"serper"}), \
              patch("crm.services.web_search._search_impl", side_effect=RuntimeError("boom")):
             self.assertIsNone(web_search.search("anything"))  # never raises to the caller
+
+    def test_api_key_alone_does_not_arm_search(self):
+        # T3.2: a stray WEB_SEARCH_API_KEY with no implemented provider must NOT invoke the
+        # unwired backend (which would log a traceback on every lookup_current_info).
+        from unittest.mock import patch
+
+        from django.test import override_settings
+
+        from crm.services import web_search
+        with override_settings(WEB_SEARCH_API_KEY="fake-key", WEB_SEARCH_PROVIDER=""):
+            self.assertFalse(web_search.is_configured())
+            with patch("crm.services.web_search._search_impl", side_effect=AssertionError("must not run")):
+                self.assertIsNone(web_search.search("anything"))
 
     def test_kb_hit_never_needs_the_search_tool(self):
         from voice.tools import _lookup_info

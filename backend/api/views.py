@@ -1517,19 +1517,24 @@ def availability(request):
 @permission_classes([IsAuthenticated])
 def metrics(request):
     """GET /api/metrics — KPI aggregates for the Overview dashboard (spec §11, §12)."""
+    from django.db.models import Count
+
     from crm.models import Appointment as Appt
     from crm.models import LeadStatus, UrgencyScore
 
     tenant = require_tenant(request)
     leads = Lead.objects.filter(tenant=tenant)
     total = leads.count()
-    by_status = {s: leads.filter(status=s).count() for s, _ in LeadStatus.choices}
-    by_score = {s: leads.filter(urgency_score=s).count() for s, _ in UrgencyScore.choices}
+    # One grouped aggregate each instead of a COUNT per choice (T3.5): ~14 queries → 2.
+    status_counts = {r["status"]: r["n"] for r in leads.values("status").annotate(n=Count("id"))}
+    score_counts = {r["urgency_score"]: r["n"] for r in leads.values("urgency_score").annotate(n=Count("id"))}
+    by_status = {s: status_counts.get(s, 0) for s, _ in LeadStatus.choices}
+    by_score = {s: score_counts.get(s, 0) for s, _ in UrgencyScore.choices}
 
     today = timezone.now().date()
     calls_today = CallLog.objects.filter(tenant=tenant, created_at__date=today).count()
-    booked = leads.filter(status=LeadStatus.BOOKED).count()
-    contacted = leads.exclude(status=LeadStatus.NEW).count()
+    booked = by_status.get(LeadStatus.BOOKED, 0)
+    contacted = total - status_counts.get(LeadStatus.NEW, 0)
     conversion = round((booked / total) * 100, 1) if total else 0.0
 
     return Response({
@@ -1647,7 +1652,7 @@ def calendar_feed(request):
             "title": a.get_event_type_display(),
             "subtitle": a.lead.full_name or a.lead.phone if a.lead_id else "",
             "start": a.start_time.isoformat() if a.start_time else None,
-            "end": (a.start_time + timedelta(minutes=scheduling.duration_minutes(a.event_type))).isoformat() if a.start_time else None,
+            "end": (a.start_time + timedelta(minutes=scheduling.duration_minutes(a.event_type, tenant=tenant))).isoformat() if a.start_time else None,
             "all_day": False,
             "status": a.status,
             "lead": a.lead_id,

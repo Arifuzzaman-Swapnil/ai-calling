@@ -54,7 +54,7 @@ def trigger_outbound_call(lead, call_type: str = "qualify", brain: str = "") -> 
     if settings.VOICE["PROVIDER"] == "twilio":
         from crm.services.telephony import start_outbound_call
 
-        return start_outbound_call(lead, call_type=call_type)
+        return start_outbound_call(lead, call_type=call_type, brain=brain)
 
     if settings.VOICE["PROVIDER"] == "telnyx":
         from crm.services.telephony_telnyx import start_outbound_call

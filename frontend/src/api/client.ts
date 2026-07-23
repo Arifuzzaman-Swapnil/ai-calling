@@ -185,6 +185,7 @@ export interface AgentSettings {
   primary_color: string;
   email_footer: string;
   custom_domain: string;
+  brain_provider: string; // "" = inherit platform default | "openai" | "gemini"
 }
 export interface VoiceOption {
   id: string;

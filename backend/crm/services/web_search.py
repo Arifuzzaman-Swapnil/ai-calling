@@ -15,8 +15,19 @@ from django.conf import settings
 logger = logging.getLogger(__name__)
 
 
+# Providers whose `_search_impl` is ACTUALLY wired. Empty until one is chosen — so setting the API
+# key alone can't arm the unimplemented path (which would log a full traceback on every
+# lookup_current_info). To enable, wire `_search_impl`, add the provider here, and set
+# WEB_SEARCH_PROVIDER=<name> alongside WEB_SEARCH_API_KEY.
+_IMPLEMENTED_PROVIDERS: set[str] = set()  # e.g. {"serper", "bing"}
+
+
 def is_configured() -> bool:
-    return bool(getattr(settings, "WEB_SEARCH_API_KEY", "") or "")
+    key = getattr(settings, "WEB_SEARCH_API_KEY", "") or ""
+    provider = (getattr(settings, "WEB_SEARCH_PROVIDER", "") or "").strip().lower()
+    # Require BOTH a key and a provider that's actually implemented — a stray key must not arm the
+    # not-yet-wired backend (T3.2). Today no provider is implemented, so this stays False.
+    return bool(key) and provider in _IMPLEMENTED_PROVIDERS
 
 
 def search(query: str) -> str | None:

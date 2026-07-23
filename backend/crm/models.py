@@ -362,6 +362,11 @@ class Appointment(models.Model):
 
     class Meta:
         ordering = ["-start_time"]
+        indexes = [
+            # Hot path (T3.5): reminder sweeps (every 60s), availability checks, calendar reconcile,
+            # and the calendar feed all range-filter booked appointments by tenant + start_time.
+            models.Index(fields=["tenant", "status", "start_time"], name="appt_tenant_status_start_idx"),
+        ]
         constraints = [
             # DB-level double-book guard: at most one booked, non-test appointment per
             # (tenant, event_type, start_time). Closes the empty-slot race that select_for_update

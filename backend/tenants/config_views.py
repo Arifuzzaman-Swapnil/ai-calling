@@ -30,7 +30,13 @@ class AgentConfigSerializer(serializers.ModelSerializer):
             # restored (Wave 3): recording disclosure, onboarding facts, QA-scoring gate, branding
             "recording_disclosure", "business_facts", "enable_ai_scoring",
             "logo_url", "primary_color", "email_footer", "custom_domain",
+            "brain_provider",  # T3.3: workspace-default reasoning brain ("" = inherit platform default)
         ]
+
+    def validate_brain_provider(self, v):
+        if v and v not in ("openai", "gemini"):
+            raise serializers.ValidationError("Must be '', 'openai', or 'gemini'.")
+        return v
 
     def validate_tts_voice(self, v):
         if v and v not in VALID_IDS:

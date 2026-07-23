@@ -543,6 +543,13 @@ function AgentCard() {
           onChange={(e) => upd({ enable_ai_scoring: e.target.checked })} />
         Run post-call AI quality scoring + deep lead extraction
       </label>
+      <Labeled label="Reasoning brain" hint="Which AI reasons through your calls. 'System default' follows the platform setting; you can still override per call.">
+        <select className="input" value={form.brain_provider || ""} onChange={(e) => upd({ brain_provider: e.target.value })}>
+          <option value="">System default</option>
+          <option value="openai">OpenAI</option>
+          <option value="gemini">Gemini</option>
+        </select>
+      </Labeled>
 
       <h3 className="section-title pt-1">Branding</h3>
       <div className="grid gap-4 sm:grid-cols-2">
