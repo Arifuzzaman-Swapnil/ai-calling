@@ -35,9 +35,14 @@ const LEVEL_CLASS: Record<string, string> = {
 };
 
 const STATUS_CLASS: Record<string, string> = {
+  ended: "bg-success/15 text-success",       // success terminal state (CallStatus.ENDED)
   completed: "bg-success/15 text-success",
   ongoing: "bg-accent/15 text-accent",
+  registered: "bg-accent/15 text-accent",
+  calling: "bg-accent/15 text-accent",
+  no_answer: "bg-warning/15 text-warning",
   failed: "bg-danger/15 text-danger",
+  error: "bg-danger/15 text-danger",
 };
 
 export default function Logs() {

@@ -15,7 +15,7 @@ function dur(seconds: number | null): string {
 }
 
 export default function LiveCalls() {
-  const { data, isLoading, isError, refetch, isFetching } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["live-calls"],
     queryFn: api.getLiveCalls,
     refetchInterval: 5000, // live board — refresh every 5s
@@ -30,9 +30,10 @@ export default function LiveCalls() {
           </h1>
           <p className="mt-1 text-sm text-muted">Conversations in progress right now — refreshes every 5 seconds.</p>
         </div>
+        {/* Reflect ACTUAL active calls, not the 5s poll flicker (T4.2). */}
         <span className="chip">
-          <Radio className={`h-3.5 w-3.5 ${isFetching ? "text-success" : "text-faint"}`} />
-          {isFetching ? "Live" : "Idle"}
+          <Radio className={`h-3.5 w-3.5 ${data && data.length ? "text-success" : "text-faint"}`} />
+          {data && data.length ? `${data.length} live` : "Idle"}
         </span>
       </div>
 

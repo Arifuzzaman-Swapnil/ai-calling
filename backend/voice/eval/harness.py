@@ -309,7 +309,7 @@ def run_harness(scenarios, *, agent_model, judge_model, samples, judge_samples,
 
 def estimate_calls(scenarios, samples, judge_samples, no_judge) -> dict:
     turns = sum(len(s.turns) for s in scenarios)
-    # up to _MAX_TOOL_HOPS(=3) agent calls per turn, ~1.4 typical
+    # up to _MAX_TOOL_HOPS(=5) agent calls per turn, ~1.4 typical
     agent_calls = int(turns * samples * 1.4)
     judge_calls = 0 if no_judge else sum(1 for s in scenarios if s.judge_dims) * samples * judge_samples
     return {"agent_calls_est": agent_calls, "judge_calls_est": judge_calls,

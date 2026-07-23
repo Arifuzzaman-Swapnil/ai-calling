@@ -19,6 +19,7 @@ import KpiCard from "../components/KpiCard";
 import ScoreBadge from "../components/ScoreBadge";
 import { KpiCardSkeleton } from "../components/Skeleton";
 import StatusBadge from "../components/StatusBadge";
+import { useToast } from "../components/Toast";
 import { timeAgo } from "../lib/format";
 
 const STATUS_LABELS: Record<string, string> = {
@@ -272,7 +273,9 @@ function StatRow({ label, value }: { label: string; value: string }) {
 
 
 function ConversionFunnel() {
-  const { data, isLoading } = useQuery({ queryKey: ["funnel"], queryFn: api.getFunnel });
+  const toast = useToast();
+  // Keep the funnel in sync with the KPI cards + recent leads (both 30s) — it drifted before (T4.2).
+  const { data, isLoading } = useQuery({ queryKey: ["funnel"], queryFn: api.getFunnel, refetchInterval: 30000 });
 
   async function downloadCsv() {
     try {
@@ -284,7 +287,7 @@ function ConversionFunnel() {
       a.click();
       URL.revokeObjectURL(url);
     } catch {
-      /* no-op; a toast provider isn't in scope here */
+      toast.error("Couldn’t export the CSV — please try again.");
     }
   }
 

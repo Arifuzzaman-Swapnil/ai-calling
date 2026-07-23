@@ -100,8 +100,6 @@ def _substitutions(lead: Lead | None, tenant) -> dict:
 
 def _render(template: str, subs: dict) -> str:
     """Replace {{key}} placeholders; leave unknown ones blank rather than literal."""
-    import re
-
     return re.sub(r"\{\{\s*([a-z_]+)\s*\}\}", lambda m: str(subs.get(m.group(1), "")), template)
 
 
