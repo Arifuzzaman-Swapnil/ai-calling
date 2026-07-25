@@ -1,15 +1,15 @@
 """
-Tier-3: OpenAI Realtime (speech-to-speech) port + wiring. The live audio bridge
-(voice/realtime.py handle_stream) needs a real carrier media stream + OpenAI Realtime WS, so it
-can't run in CI. These cover the no-network seams that were the actual port gaps:
-  * tenancy.realtime_voice
+Transfer / carrier-redirect seams that the fork's OpenAI Realtime port introduced. The realtime
+media-stream routes themselves (relay_server /voice/twiml-realtime + /voice/relay-realtime and
+voice/realtime.py) were removed on the multi-brain side — the audio bridge was orphaned/broken —
+so those route/markup assertions are gone. What remains still exists in the codebase and is
+worth pinning:
+  * tenancy.realtime_voice (voice-id resolver)
   * tools.perform_transfer (carrier REST redirect, mocked)
-  * transfer_call arming session.pending_transfer
-  * relay_server._stream_twiml markup + the new routes being registered
+  * transfer_call arming session.pending_transfer / pending_end
 
 Run with:  python manage.py test api.tests.test_realtime
 """
-import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -87,33 +87,12 @@ class PerformTransferTests(TestCase):
             self.assertFalse(tools.perform_transfer(self._session()))
 
 
-class StreamTwimlTests(TestCase):
-    def test_stream_markup_is_wellformed_and_targets_realtime_ws(self):
-        from voice.relay_server import _stream_twiml
-
-        xml = _stream_twiml(lead_id=42, tenant_id=7, provider="twilio")
-        root = ET.fromstring(xml)
-        stream = root.find(".//Stream")
-        self.assertIsNotNone(stream)
-        self.assertTrue(stream.get("url").endswith("/voice/relay-realtime"))
-        params = {p.get("name"): p.get("value") for p in stream.findall("Parameter")}
-        self.assertEqual(params["lead_id"], "42")
-        self.assertEqual(params["tenant_id"], "7")
-        self.assertEqual(params["provider"], "twilio")
-
-    def test_unknown_provider_falls_back_to_allowlist(self):
-        from voice.relay_server import _stream_twiml
-
-        xml = _stream_twiml(lead_id=1, tenant_id=1, provider='"/><Dial>evil</Dial>')
-        self.assertNotIn("<Dial>", xml)          # injection can't escape the attribute
-        self.assertIsNotNone(ET.fromstring(xml)) # still well-formed
-
-
-class RealtimeRoutesRegisteredTests(TestCase):
-    def test_relay_app_exposes_realtime_routes(self):
+class RelayRoutesTests(TestCase):
+    def test_default_conversationrelay_route_present_realtime_removed(self):
         from voice.relay_server import app
 
         paths = {getattr(r, "path", None) for r in app.routes}
-        self.assertIn("/voice/twiml-realtime", paths)
-        self.assertIn("/voice/relay-realtime", paths)
-        self.assertIn("/voice/twiml", paths)   # the original ConversationRelay path is untouched
+        self.assertIn("/voice/twiml", paths)             # default ConversationRelay path intact
+        self.assertIn("/voice/relay", paths)
+        self.assertNotIn("/voice/twiml-realtime", paths)  # orphaned realtime routes removed
+        self.assertNotIn("/voice/relay-realtime", paths)

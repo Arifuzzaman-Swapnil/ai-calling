@@ -19,11 +19,16 @@ Secret VALUES are never printed — only model/pk/field names and counts.
 """
 from django.core.management.base import BaseCommand, CommandError
 
-# Every EncryptedTextField in the schema (Phase 2 audit: 7 fields, 4 models).
+# Every EncryptedTextField in the schema (post-merge audit: 10 fields, 5 models). Must stay in
+# sync with the EncryptedTextField columns in tenants/models.py + crm/models.py — a missing field
+# is never re-encrypted, so after a key rotation + ENCRYPTION_ALLOW_LEGACY_PLAINTEXT=False it
+# becomes undecryptable. telnyx_api_key / gemini_api_key / TenantWebhook.secret were the
+# multi-brain-side additions the fork's original list didn't know about.
 ENCRYPTED_FIELDS = [
     ("tenants", "TenantConfig", ["twilio_account_sid", "twilio_auth_token",
-                                 "google_client_secret"]),
-    ("tenants", "PlatformSetting", ["openai_api_key"]),
+                                 "google_client_secret", "telnyx_api_key"]),
+    ("tenants", "PlatformSetting", ["openai_api_key", "gemini_api_key"]),
+    ("tenants", "TenantWebhook", ["secret"]),
     ("crm", "SheetSource", ["service_account_json"]),
     ("crm", "GoogleAccount", ["access_token", "refresh_token"]),
 ]
