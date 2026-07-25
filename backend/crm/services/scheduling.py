@@ -184,6 +184,15 @@ def _overlaps(s: datetime, e: datetime, intervals: list[tuple[datetime, datetime
     return any(s < ie and e > is_ for (is_, ie) in intervals)
 
 
+def _lock_tenant_bookings(tenant) -> None:
+    """Serialize a tenant's concurrent bookings via a Postgres transaction advisory lock so the
+    conflict re-check in create_booking/reschedule_booking is authoritative even for a still-free
+    slot (Phase 2, 2B). No-op on SQLite. Must be called inside transaction.atomic()."""
+    from crm.utils.pg_locks import advisory_xact_lock
+
+    advisory_xact_lock("booking", getattr(tenant, "id", None) or 0)
+
+
 _PERIOD_BOUNDS = {
     "morning": (0, 12),
     "afternoon": (12, 17),
@@ -342,8 +351,14 @@ def create_booking(*, lead, start, event_type: str, tz: str, notes: str = "",
         raise BookingError("too far out — beyond the booking window", code="too_far_out")
 
     with transaction.atomic():
-        # Lock real booked rows overlapping this window so concurrent bookings serialize.
-        # (No-op on SQLite; enforced on Postgres in production.)
+        # Serialize a tenant's concurrent bookings so the conflict re-check below is
+        # authoritative (Phase 2, 2B). select_for_update alone is insufficient: when the slot is
+        # still free there are NO overlapping booked rows to lock, so two concurrent connections
+        # would both pass the re-check and both insert. The advisory lock (Postgres; no-op on
+        # SQLite) closes that true-concurrency double-book race.
+        _lock_tenant_bookings(tenant)
+
+        # Lock any real booked rows overlapping this window (secondary guard once one exists).
         lock_qs = Appointment.objects.select_for_update().filter(
             status="booked", is_test=False,
             start_time__lt=end_utc, start_time__gte=start_utc - timedelta(hours=4),
@@ -367,6 +382,9 @@ def create_booking(*, lead, start, event_type: str, tz: str, notes: str = "",
                 notes=notes or "",
                 status="booked",
                 is_test=is_test,
+                # Manage links stop working 30 days after the appointment (Phase 2, 2J) — long
+                # enough for any legitimate reschedule, not valid forever if the email leaks.
+                manage_token_expires_at=start_utc + timedelta(days=30),
             )
         except IntegrityError:
             # Lost the empty-slot race to a concurrent booking — the DB unique constraint
@@ -395,6 +413,10 @@ def reschedule_booking(appt, new_start, tz: str):
     end_utc = start_utc + timedelta(minutes=dur)
 
     with transaction.atomic():
+        # Same tenant-level serialization as create_booking (see there) — the row lock alone
+        # can't prevent a concurrent reschedule/booking from both winning an empty slot.
+        _lock_tenant_bookings(tenant)
+
         lock_qs = Appointment.objects.select_for_update().filter(
             status="booked", is_test=False,
             start_time__lt=end_utc, start_time__gte=start_utc - timedelta(hours=4),

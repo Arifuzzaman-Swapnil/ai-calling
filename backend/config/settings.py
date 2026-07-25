@@ -3,6 +3,7 @@ Django settings for the Jahid Khan AI Calling System backend.
 
 Env-driven via django-environ. See `.env.example`.
 """
+import sys
 from pathlib import Path
 
 import environ
@@ -26,6 +27,11 @@ SECRET_KEY = env("DJANGO_SECRET_KEY", default="dev-insecure-change-me")
 DEBUG = env("DJANGO_DEBUG")
 ALLOWED_HOSTS = env("DJANGO_ALLOWED_HOSTS")
 
+# Deployment environment marker (Phase 2, 2A): local | staging | production. Distinct from
+# DEBUG so that DEBUG=True in a staging/production env is itself a detectable misconfiguration
+# (see config/validation.py). Also reused for Sentry environment/release tagging (2K).
+ENVIRONMENT = env("DJANGO_ENV", default="local")
+
 # Refuse to boot in production with the insecure dev SECRET_KEY (security fix, Part P).
 if not DEBUG and SECRET_KEY == "dev-insecure-change-me":
     from django.core.exceptions import ImproperlyConfigured
@@ -42,6 +48,18 @@ if not DEBUG and FIELD_ENCRYPTION_KEY == "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD
     from django.core.exceptions import ImproperlyConfigured
 
     raise ImproperlyConfigured("FIELD_ENCRYPTION_KEY must be set in production.")
+
+# Key rotation (Phase 2, 2I): previous keys may still DECRYPT rows not yet re-encrypted;
+# the primary alone encrypts. Rotate = move the old primary here, set a new primary, run
+# `manage.py rotate_encrypted_fields --execute --confirm=rotate`. Validated at prod boot
+# (config/validation.py).
+FIELD_ENCRYPTION_KEYS_PREVIOUS = [
+    k.strip() for k in env("FIELD_ENCRYPTION_KEYS_PREVIOUS", default="").split(",") if k.strip()
+]
+# TEMPORARY migration flag: tolerate pre-encryption plaintext in encrypted columns. Flip to
+# False after rotate_encrypted_fields has run so invalid values fail visibly (2I).
+ENCRYPTION_ALLOW_LEGACY_PLAINTEXT = env("ENCRYPTION_ALLOW_LEGACY_PLAINTEXT", default=True,
+                                        cast=bool)
 
 # Public URL of this backend (Retell calls our function/webhook endpoints here).
 PUBLIC_BASE_URL = env("PUBLIC_BASE_URL", default="http://localhost:8000")
@@ -61,6 +79,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    # First: stamp/ingest the correlation id so every later log line carries it (Phase 2, 2K).
+    "utils.middleware.CorrelationIdMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -69,10 +89,16 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
-    # Brackets each request to reset the tenant log-context so a worker thread never leaks
-    # the previous request's tenant into SystemLog rows (require_tenant sets it in the view).
+    # Brackets each request to reset the tenant log-context so a worker thread never leaks the
+    # previous request's tenant into SystemLog rows (require_tenant sets it per request in the view).
     "tenants.logctx.TenantLogContextMiddleware",
 ]
+
+# Release identity (Phase 2, 2K/2M): stamped into images at build time, surfaced in logs,
+# Sentry tags, and /api/meta.
+RELEASE = env("GIT_SHA", default="")
+SERVICE_NAME = env("SERVICE_NAME", default="django")
+BUILD_TIME = env("BUILD_TIME", default="")
 
 ROOT_URLCONF = "config.urls"
 
@@ -103,6 +129,12 @@ else:
             "NAME": BASE_DIR / "db.sqlite3",
         }
     }
+
+# Production Postgres hardening (SSL, timeouts, persistent connections + health checks) —
+# no-op in local dev / CI (DEBUG=True) and for SQLite. See config/db.py (Phase 2, 2B).
+from config.db import apply_postgres_hardening  # noqa: E402
+
+apply_postgres_hardening(DATABASES, env, DEBUG)
 
 # Redis — shared voice-session store (Part P2) + Celery broker. Empty = in-memory dev fallback.
 REDIS_URL = env("REDIS_URL", default="")
@@ -165,10 +197,21 @@ if _RECORDINGS_S3_BUCKET:
         },
         "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
     }
+
+# Protected media (recordings, KB uploads) on local disk is safe ONLY when nginx serves
+# `location /media/` as `internal;` (X-Accel-Redirect only) so it is never publicly
+# downloadable — see nginx/nginx.conf. Set ALLOW_LOCAL_MEDIA=True to acknowledge that in a
+# staging/production deploy that isn't using private object storage (RECORDINGS_S3_BUCKET).
+# validate_production_config() refuses to boot without one of the two (Phase 2, 2A).
+ALLOW_LOCAL_MEDIA = env("ALLOW_LOCAL_MEDIA", default=False, cast=bool)
+
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Frontend base URL (public SPA) — used to build reschedule/manage links in emails.
 FRONTEND_BASE_URL = env("FRONTEND_BASE_URL", default="http://localhost:5173")
+# Alias used by the team-invite flow (tenants/team_views.py). Same value as FRONTEND_BASE_URL
+# unless overridden — the parked module referenced FRONTEND_URL, which didn't exist.
+FRONTEND_URL = env("FRONTEND_URL", default=FRONTEND_BASE_URL)
 
 # ─── Email (confirmations / reminders / reschedule links) ───
 # Dev default = console backend (prints emails to the terminal, no creds needed).
@@ -218,14 +261,41 @@ REST_FRAMEWORK = {
     # self-serve pages, google_callback, login/signup) set @permission_classes([AllowAny]) explicitly
     # (+ @authentication_classes([]) where a provider may send its own Authorization header).
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
+    # Structured failure taxonomy (Phase 2, 2F): adds {code, category, retryable,
+    # safe_message, correlation_id} to every error response WITHOUT renaming the legacy
+    # keys the frontend parses; unhandled exceptions become structured 500s, never raw
+    # tracebacks. See api/errors.py.
+    "EXCEPTION_HANDLER": "api.errors.drf_exception_handler",
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 25,
     "DEFAULT_THROTTLE_CLASSES": [
         "rest_framework.throttling.AnonRateThrottle",
         "rest_framework.throttling.UserRateThrottle",
     ],
-    "DEFAULT_THROTTLE_RATES": {"anon": "60/min", "user": "600/min", "public_write": "20/min"},
+    # Per-surface rate policies (Phase 2, 2J) — attached via ScopedRateThrottle on the views.
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": "60/min", "user": "600/min", "public_write": "20/min",
+        "login": env("THROTTLE_LOGIN", default="10/min"),          # brute-force guard
+        "signup": env("THROTTLE_SIGNUP", default="5/min"),
+        "manage_public": env("THROTTLE_MANAGE", default="15/min"),  # last-4 identity checks
+        "kb_upload": env("THROTTLE_KB_UPLOAD", default="30/hour"),
+        "test_agent": env("THROTTLE_TEST_AGENT", default="60/hour"),
+    },
+    # Trusted-proxy depth for client-IP resolution: with nginx in front set NUM_PROXIES=1 so
+    # throttle keys use the real client IP, not an attacker-rotated X-Forwarded-For.
+    "NUM_PROXIES": env("DRF_NUM_PROXIES", default=None, cast=lambda v: int(v) if v else None),
 }
+
+# ─── Request/upload size limits (Phase 2, 2J) ───
+DATA_UPLOAD_MAX_MEMORY_SIZE = env("DATA_UPLOAD_MAX_MEMORY_SIZE", default=5 * 1024 * 1024, cast=int)
+DATA_UPLOAD_MAX_NUMBER_FIELDS = env("DATA_UPLOAD_MAX_NUMBER_FIELDS", default=500, cast=int)
+FILE_UPLOAD_MAX_MEMORY_SIZE = env("FILE_UPLOAD_MAX_MEMORY_SIZE", default=5 * 1024 * 1024, cast=int)
+
+# Cross-origin admin/session POSTs (Django 4+ requires the scheme-qualified origin).
+CSRF_TRUSTED_ORIGINS = env("CSRF_TRUSTED_ORIGINS", default=[], cast=list)
+
+# Trusted proxy hops for audit-log client IPs (tenants/audit.py). 0 = trust REMOTE_ADDR only.
+TRUSTED_PROXY_COUNT = env("TRUSTED_PROXY_COUNT", default=0, cast=int)
 
 from datetime import timedelta  # noqa: E402
 
@@ -331,6 +401,11 @@ VOICE = {
     "PROVIDER": env("VOICE_PROVIDER", default="twilio"),       # twilio | telnyx | retell
     "OPENAI_API_KEY": env("OPENAI_API_KEY", default=""),
     "OPENAI_MODEL": env("OPENAI_MODEL", default="gpt-4o-mini"),
+    # Dependency timeout/retry strategy (Phase 2, 2K): every external dependency needs an
+    # explicit timeout. Live-call turns can't afford long hangs — fail fast and let the
+    # agent recover conversationally.
+    "OPENAI_TIMEOUT": env("OPENAI_TIMEOUT", default=30, cast=int),
+    "OPENAI_MAX_RETRIES": env("OPENAI_MAX_RETRIES", default=1, cast=int),
     # Public base of the FastAPI relay server (ngrok). https:// for TwiML, wss:// derived.
     "PUBLIC_BASE": env("VOICE_PUBLIC_BASE", default=""),       # e.g. https://abc.ngrok-free.dev
     "TTS_VOICE": env("VOICE_TTS_VOICE", default="en-US-Journey-O"),  # ConversationRelay voice
@@ -385,17 +460,64 @@ if not DEBUG and not CELERY_ENABLED:
     )
 CELERY_TASK_ALWAYS_EAGER = not CELERY_ENABLED
 
+# ─── Celery execution safety (Phase 2, 2C) ───
+# At-least-once delivery: a worker SIGKILL mid-task requeues the task instead of losing it.
+# Every task this enables redelivery for carries its own idempotency guard (SMS/email window
+# dedup, usage external_ref, recording_file guard, next_retry_at claim) — guards FIRST, then
+# acks_late, or redelivery would duplicate side effects.
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1          # no hoarding: a busy worker doesn't starve others
+CELERY_TASK_SOFT_TIME_LIMIT = env("CELERY_TASK_SOFT_TIME_LIMIT", default=300, cast=int)
+CELERY_TASK_TIME_LIMIT = env("CELERY_TASK_TIME_LIMIT", default=360, cast=int)
+CELERY_RESULT_EXPIRES = env("CELERY_RESULT_EXPIRES", default=24 * 3600, cast=int)
+# visibility_timeout MUST exceed the longest countdown/ETA ever scheduled (historically 24h
+# no-answer retries) — below it, Redis redelivers the still-waiting task to another worker and
+# the retry dials twice (finding #3). Retries now flow through the durable next_retry_at sweep
+# (crm/tasks.schedule_retry), so this is defense-in-depth, not the primary guard.
+CELERY_BROKER_TRANSPORT_OPTIONS = {
+    "visibility_timeout": env("CELERY_VISIBILITY_TIMEOUT", default=90000, cast=int),  # 25h
+}
+
+# Logical queues (Phase 2, 2C): route by workload so a slow recording download can't starve
+# messaging. One worker consumes them all today (see docker-compose celery_worker -Q) — split
+# into per-queue workers only when volume justifies it.
+CELERY_TASK_DEFAULT_QUEUE = "default"
+CELERY_TASK_ROUTES = {
+    "crm.tasks.send_sms_task": {"queue": "messaging"},
+    "crm.tasks.send_email_task": {"queue": "messaging"},
+    "crm.tasks.notify_booking_task": {"queue": "calendar"},
+    "crm.tasks.retry_call_task": {"queue": "calls"},
+    "crm.tasks.analyze_call_task": {"queue": "analytics"},
+    "crm.tasks.sync_sheets_task": {"queue": "maintenance"},
+    "crm.tasks.run_scheduler_tick_task": {"queue": "maintenance"},
+    "voice.recording.*": {"queue": "recordings"},
+}
+
+# LOG_FORMAT=json switches the console handler to structured JSON (Phase 2, 2K) with the
+# full operational field set (environment/service/release/correlation_id/tenant_id/...).
+# Plain text stays the default so dev terminals and existing log consumers are unchanged.
+_LOG_FORMAT = env("LOG_FORMAT", default="plain")
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
     "filters": {
-        # PII redaction (Part P2.8): mask phone numbers before any log line is emitted.
+        # PII redaction (Part P2.8 + Phase 2 2K): masks phones, emails, bearer tokens, and
+        # secret-looking key=value pairs before any log line is emitted.
         "redact_phones": {"()": "crm.utils.log_redaction.PhoneRedactionFilter"},
     },
+    "formatters": {
+        "json": {"()": "utils.logging.JSONFormatter"},
+    },
     "handlers": {
-        "console": {"class": "logging.StreamHandler", "filters": ["redact_phones"]},
-        # Persist WARNING+ (configurable) to the SystemLog table for the in-app Logs viewer.
-        # DBLogHandler swallows all failures (incl. pre-migrate) so it can never break a request.
+        "console": {
+            "class": "logging.StreamHandler",
+            "filters": ["redact_phones"],
+            **({"formatter": "json"} if _LOG_FORMAT == "json" else {}),
+        },
+        # Persist WARNING+ (configurable via SYSTEM_LOG_LEVEL) to the SystemLog table for the in-app
+        # Logs viewer (api/log_views.py). Self-guarding + fail-silent (tenants.log_handler); swallows
+        # all failures (incl. pre-migrate) so it can never break a request.
         "db": {
             "class": "tenants.log_handler.DBLogHandler",
             "level": env("SYSTEM_LOG_LEVEL", default="WARNING"),
@@ -412,23 +534,54 @@ if _SENTRY_DSN:
         import sentry_sdk
         from sentry_sdk.integrations.django import DjangoIntegration
         from sentry_sdk.integrations.logging import LoggingIntegration
+        import logging as _logging
     except ImportError as exc:
-        # sentry-sdk is an optional dependency (commented pin in requirements.txt). Setting
-        # SENTRY_DSN without it installed must fail with a clear, actionable message rather
-        # than a raw ImportError deep in settings import.
+        # sentry-sdk is an optional dependency. Setting SENTRY_DSN without it installed must fail
+        # with a clear, actionable message rather than a raw ImportError deep in settings import.
         from django.core.exceptions import ImproperlyConfigured
         raise ImproperlyConfigured(
             "SENTRY_DSN is set but sentry-sdk is not installed — run `pip install sentry-sdk` "
             "(or uncomment the pin in requirements.txt), or unset SENTRY_DSN."
         ) from exc
-    import logging as _logging
+
+    try:
+        from sentry_sdk.integrations.celery import CeleryIntegration
+
+        _celery_integrations = [CeleryIntegration()]
+    except Exception:
+        _celery_integrations = []
 
     sentry_sdk.init(
         dsn=_SENTRY_DSN,
+        # environment/release tags so events are filterable by deploy (Phase 2, 2K).
+        environment=ENVIRONMENT,
+        release=env("SENTRY_RELEASE", default="") or RELEASE or None,
         integrations=[
             DjangoIntegration(transaction_style="url"),
             LoggingIntegration(level=_logging.INFO, event_level=_logging.ERROR),
+            *_celery_integrations,
         ],
-        traces_sample_rate=0.05,
+        traces_sample_rate=env("SENTRY_TRACES_SAMPLE_RATE", default=0.05, cast=float),
         send_default_pii=False,
     )
+
+
+# ─── Production configuration validation (Phase 2, 2A) ───
+# Runs for staging/production (or any DEBUG=False boot); skipped for local dev and the offline
+# CI suite (DJANGO_DEBUG=True, DJANGO_ENV unset). Fails fast on unsafe config so a
+# misconfigured deploy never silently starts. See config/validation.py.
+if ENVIRONMENT in ("staging", "production") or not DEBUG:
+    import warnings as _warnings
+
+    from django.core.exceptions import ImproperlyConfigured
+
+    from config.validation import validate_production_config
+
+    _config_problems, _config_warnings = validate_production_config(sys.modules[__name__])
+    for _w in _config_warnings:
+        _warnings.warn(f"[production-config] {_w}")
+    if _config_problems:
+        raise ImproperlyConfigured(
+            "Unsafe production configuration — fix these before booting:\n  - "
+            + "\n  - ".join(_config_problems)
+        )

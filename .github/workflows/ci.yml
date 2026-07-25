@@ -69,6 +69,65 @@ jobs:
           coverage report
           coverage report --fail-under=68
 
+  # Migration-safety gate (Phase 2, 2M): print the SQL plan for every migration on this
+  # branch and fail on destructive/locking operations (DROP TABLE/COLUMN, NOT NULL on
+  # existing columns) unless the commit message carries [migration-ack]. Index/constraint
+  # adds are allowed (small tables today) — the expand/contract policy for large tables
+  # lives in docs/operations/DEPLOYMENT.md.
+  migration-safety:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DJANGO_DEBUG: "True"
+      CELERY_ENABLED: "False"
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5432/ci"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Show migration plan
+        run: python manage.py migrate --plan
+      - name: Emit SQL for repo migrations and flag destructive operations
+        run: |
+          set -euo pipefail
+          plan=""
+          for app in crm tenants; do
+            for mig in $(python manage.py showmigrations --plan "$app" 2>/dev/null | awk '{print $2}' | grep "^${app}\."); do
+              name="${mig#${app}.}"
+              plan+=$'\n'"$(python manage.py sqlmigrate "$app" "$name" 2>/dev/null || true)"
+            done
+          done
+          echo "$plan" > /tmp/migration-plan.sql
+          echo "── SQL plan (crm + tenants) ──"; cat /tmp/migration-plan.sql
+          if grep -Eiq 'DROP TABLE|DROP COLUMN|ALTER COLUMN .* SET NOT NULL' /tmp/migration-plan.sql; then
+            if git log -1 --pretty=%B | grep -q '\[migration-ack\]'; then
+              echo "destructive SQL present but acknowledged via [migration-ack]"
+            else
+              echo "::error::Destructive migration SQL detected — add [migration-ack] to the commit message after review."
+              exit 1
+            fi
+          fi
+
   frontend:
     runs-on: ubuntu-latest
     defaults:

@@ -39,8 +39,28 @@ def looks_like_dnc(text: str) -> bool:
     return any(not _DNC_QUALIFIER.match(t[m.end():]) for m in _DNC_RE.finditer(t))
 
 
+def _tenant_operable(tenant) -> tuple[bool, str]:
+    """Suspended tenants can't produce outbound side effects (Phase 2, 2G / finding #5) —
+    the admin suspend switch is now actually enforced on the call/message hot path."""
+    if tenant is not None and getattr(tenant, "status", "") == "suspended":
+        return False, "tenant is suspended"
+    return True, "ok"
+
+
 def can_call(lead) -> tuple[bool, str]:
-    """Gate an outbound voice call. Returns (allowed, reason)."""
+    """Gate an outbound voice call. Returns (allowed, reason).
+
+    Layering (Phase 2, 2G): operator kill switches (feature flags, tenant suspension) run
+    FIRST and can only ever deny; the compliance gates below (DNC, consent, suppression,
+    calling window) remain the always-on inner layer no flag can bypass."""
+    from tenants import flags
+
+    tenant = getattr(lead, "tenant", None)
+    if not flags.is_enabled("outbound_calls", tenant=tenant):
+        return False, "outbound calls disabled by operator"
+    ok, reason = _tenant_operable(tenant)
+    if not ok:
+        return False, reason
     if lead.is_dnc:
         return False, "lead marked do-not-contact"
     if getattr(lead, "is_archived", False):
@@ -51,7 +71,7 @@ def can_call(lead) -> tuple[bool, str]:
     # purged DNC number can never be dialed again no matter how it re-enters the CRM.
     from crm.models import SuppressedNumber
 
-    if SuppressedNumber.is_suppressed(lead.phone, tenant=getattr(lead, "tenant", None)):
+    if SuppressedNumber.is_suppressed(lead.phone, tenant=tenant):
         return False, "number is on the suppression list"
     allowed, reason = is_within_calling_window(lead)
     if not allowed:
@@ -66,12 +86,26 @@ def can_sms(lead, respect_quiet_hours: bool = False) -> tuple[bool, str]:
     (Part P1.12) — for marketing-adjacent kinds (recaps, follow-ups), not for
     appointment confirmations/reminders: a 30-minute reminder before an appointment the
     caller chose must not be silenced by the window."""
+    from tenants import flags
+
+    tenant = getattr(lead, "tenant", None)
+    if not flags.is_enabled("messaging", tenant=tenant):
+        return False, "messaging disabled by operator"
+    ok, reason = _tenant_operable(tenant)
+    if not ok:
+        return False, reason
     if lead.is_dnc:
         return False, "lead marked do-not-contact"
     if not lead.sms_consent:
         return False, "no SMS consent on record"
     if not lead.phone:
         return False, "no phone number"
+    # Suppression covers SMS too (Phase 2, 2G): a purged/operator-suppressed number must be
+    # unreachable on EVERY channel, not just voice.
+    from crm.models import SuppressedNumber
+
+    if SuppressedNumber.is_suppressed(lead.phone, tenant=tenant):
+        return False, "number is on the suppression list"
     if respect_quiet_hours:
         allowed, reason = is_within_calling_window(lead)
         if not allowed:
@@ -81,6 +115,14 @@ def can_sms(lead, respect_quiet_hours: bool = False) -> tuple[bool, str]:
 
 def can_email(lead) -> tuple[bool, str]:
     """Gate an email send. Returns (allowed, reason)."""
+    from tenants import flags
+
+    tenant = getattr(lead, "tenant", None)
+    if not flags.is_enabled("messaging", tenant=tenant):
+        return False, "messaging disabled by operator"
+    ok, reason = _tenant_operable(tenant)
+    if not ok:
+        return False, reason
     if lead.is_dnc:
         return False, "lead marked do-not-contact"
     if not lead.email_consent:

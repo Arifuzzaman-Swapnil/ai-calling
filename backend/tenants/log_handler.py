@@ -36,8 +36,14 @@ class DBLogHandler(logging.Handler):
             if record.exc_info:
                 tb = "".join(_tb.format_exception(*record.exc_info))[:20000]
 
-            # Snapshot everything (incl. the current tenant context) HERE — a worker thread
-            # won't inherit this thread's contextvar.
+            # Snapshot everything (incl. the current tenant/correlation context) HERE — a
+            # worker thread won't inherit this thread's contextvars.
+            try:
+                from utils.correlation import _correlation_id
+
+                cid = _correlation_id.get() or ""
+            except Exception:
+                cid = ""
             data = dict(
                 tenant_id=get_current_tenant_id(),
                 level=(record.levelname or "")[:10],
@@ -47,6 +53,7 @@ class DBLogHandler(logging.Handler):
                 module=(record.module or "")[:120],
                 func=(record.funcName or "")[:120],
                 line=record.lineno,
+                correlation_id=cid[:64],
             )
 
             # On an asyncio event-loop thread (the voice relay), the ORM is sync-only and a

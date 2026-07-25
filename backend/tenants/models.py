@@ -56,6 +56,10 @@ class TenantMembership(models.Model):
 
     class Meta:
         unique_together = ("tenant", "user")
+        # Deterministic .first() (Phase 2, 2H): tenant_for_user and the permission classes
+        # resolve role via memberships.first() — without ordering, a multi-membership user's
+        # resolved tenant/role was database-whim. Oldest membership wins.
+        ordering = ["created_at", "id"]
 
     def __str__(self):
         return f"{self.user} @ {self.tenant} ({self.role})"
@@ -178,6 +182,10 @@ class KnowledgeSource(models.Model):
     title = models.CharField(max_length=255, blank=True)
     chunks = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=40, default="pending")  # pending/ingested/error
+    # Upload integrity (Phase 2, 2D): sha256 + size captured at upload so corruption after a
+    # storage migration/outage is detectable, matching CallLog.recording_sha256.
+    file_sha256 = models.CharField(max_length=64, blank=True)
+    file_size = models.PositiveBigIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -256,13 +264,61 @@ class UsageRecord(models.Model):
     call_log = models.ForeignKey(
         "crm.CallLog", on_delete=models.SET_NULL, null=True, blank=True, related_name="usage"
     )
+    # Stable external reference for idempotent metering (Phase 2, 2B / finding #4): one usage
+    # event per (tenant, kind, external_ref) so a retried save_call / re-dial can't double-count
+    # minutes/calls and corrupt the quota. Blank for accumulating kinds (llm_tokens) — those stay
+    # additive and are excluded from the uniqueness constraint below.
+    external_ref = models.CharField(max_length=200, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         indexes = [models.Index(fields=["tenant", "kind", "created_at"])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "kind", "external_ref"],
+                condition=~models.Q(external_ref=""),
+                name="uniq_usage_external_ref",
+            ),
+            # Billing sanity (Phase 2, 2B constraint audit): a metered quantity can never be
+            # negative — a bug can't silently refund/corrupt quota accounting.
+            models.CheckConstraint(check=models.Q(quantity__gte=0),
+                                   name="usage_quantity_non_negative"),
+        ]
 
     def __str__(self):
         return f"{self.tenant_id} {self.kind} {self.quantity}"
+
+
+class FeatureFlag(models.Model):
+    """A server-enforced feature flag / kill switch row (Phase 2, 2G).
+
+    Scopes: tenant=NULL & user=NULL → global/platform; tenant set → that tenant; user set →
+    that user (rare). environment="" applies to all environments, else only when it matches
+    settings.ENVIRONMENT. rollout_percent (0-100) gates an enabled flag to a stable hash
+    bucket. Resolution precedence lives in tenants/flags.py:
+    platform emergency stop → environment → provider/global key → tenant → user → rollout →
+    default. Flag WRITES are audited (flags.set_flag → AuditLog). The special key
+    "emergency_stop" (global, enabled=True) turns every gated surface off at once.
+    Compliance gates (consent/DNC/quota) remain the innermost always-on layer — flags add
+    kills, they can never bypass those. (A future per-agent scope is a placeholder only.)"""
+
+    key = models.CharField(max_length=60, db_index=True)
+    tenant = models.ForeignKey(Tenant, null=True, blank=True, on_delete=models.CASCADE,
+                               related_name="feature_flags")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                             on_delete=models.CASCADE, related_name="feature_flags")
+    environment = models.CharField(max_length=20, blank=True)  # "" = every environment
+    enabled = models.BooleanField(default=True)
+    rollout_percent = models.PositiveSmallIntegerField(null=True, blank=True)
+    note = models.CharField(max_length=200, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["key", "tenant"])]
+
+    def __str__(self):
+        scope = self.tenant.slug if self.tenant_id else ("user:" + str(self.user_id) if self.user_id else "global")
+        return f"Flag<{self.key} {scope} {'on' if self.enabled else 'OFF'}>"
 
 
 class AuditLog(models.Model):
@@ -310,6 +366,9 @@ class SystemLog(models.Model):
     module = models.CharField(max_length=120, blank=True)
     func = models.CharField(max_length=120, blank=True)
     line = models.PositiveIntegerField(null=True, blank=True)
+    # Correlation id (Phase 2, 2K): ties a persisted log row to the request/task trail. Written by
+    # tenants.log_handler.DBLogHandler; forward-only — historical rows simply carry "".
+    correlation_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
     class Meta:

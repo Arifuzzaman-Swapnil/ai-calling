@@ -73,7 +73,9 @@ def save_call(session):
         "trace": trace,
         "prompt_version": llm_meta.get("prompt_version", ""),
         # A/B attribution: the exact AgentPrompt version this call ran on (set in agent.init_session).
-        "prompt_id": getattr(session, "agent_prompt_id", None),
+        # Read from session.agent_prompt_id (our live path) OR llm_meta["agent_prompt_id"] (the trace
+        # copy) — whichever a caller populated — so attribution never silently drops.
+        "prompt_id": getattr(session, "agent_prompt_id", None) or llm_meta.get("agent_prompt_id"),
         # Brain attribution (Phase 2 T1.1): stamp what ACTUALLY ran, from the session. Outbound-Telnyx
         # already snapshots this at dial time, but inbound + Twilio have no dial-time CallLog — without
         # this they'd record no brain, leaving holes in the OpenAI-vs-Gemini comparison.
@@ -105,7 +107,8 @@ def save_call(session):
     if tenant is not None:
         from tenants import usage
 
-        usage.record(tenant, "call_minutes", round(seconds / 60.0, 2), call_log=call_log)
+        usage.record(tenant, "call_minutes", round(seconds / 60.0, 2), call_log=call_log,
+                     external_ref=f"call_minutes:{call_log.id}")
 
     # Score from disposition (booking already handled inline by the tool). Statuses that a
     # TOOL set mid-call as the caller's explicit choice — dnc (mark_dnc) and callback

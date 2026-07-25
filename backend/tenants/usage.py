@@ -10,14 +10,26 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 
-def record(tenant, kind: str, quantity: float = 1, call_log=None) -> None:
-    """Write a UsageRecord. Best-effort; never raises."""
+def record(tenant, kind: str, quantity: float = 1, call_log=None, external_ref: str = "") -> None:
+    """Write a UsageRecord. Best-effort; never raises.
+
+    When `external_ref` is given, the write is idempotent: a retried save_call / re-dial with
+    the same (tenant, kind, external_ref) is a no-op instead of double-counting (Phase 2, 2B /
+    finding #4). get_or_create is race-safe against the uniq_usage_external_ref constraint.
+    Ref-less callers (llm_tokens/embedding_tokens accumulate per turn) keep the additive insert.
+    """
     if tenant is None:
         return
     try:
         from tenants.models import UsageRecord
 
-        UsageRecord.objects.create(tenant=tenant, kind=kind, quantity=quantity, call_log=call_log)
+        if external_ref:
+            UsageRecord.objects.get_or_create(
+                tenant=tenant, kind=kind, external_ref=external_ref,
+                defaults={"quantity": quantity, "call_log": call_log},
+            )
+        else:
+            UsageRecord.objects.create(tenant=tenant, kind=kind, quantity=quantity, call_log=call_log)
     except Exception:
         logger.exception("usage.record failed (%s, %s)", kind, quantity)
 

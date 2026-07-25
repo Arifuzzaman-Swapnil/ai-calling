@@ -66,12 +66,17 @@ def _base_prompt(tenant=None, override_content=None) -> str:
 
 
 def _client():
+    from django.conf import settings
     from openai import OpenAI
 
     key = tenancy.openai_key()
     if not key:
         raise RuntimeError("OPENAI_API_KEY is not configured")
-    return OpenAI(api_key=key)
+    # Explicit dependency timeout/retry strategy (Phase 2, 2K): a live-call turn must fail
+    # fast and recover conversationally, not hang the websocket on a wedged upstream.
+    return OpenAI(api_key=key,
+                  timeout=settings.VOICE.get("OPENAI_TIMEOUT", 30),
+                  max_retries=settings.VOICE.get("OPENAI_MAX_RETRIES", 1))
 
 
 def _tz_for(tenant) -> str:
@@ -396,9 +401,14 @@ def init_session(session):
                            override_content=(ap.content if ap else None),
                            likely_language=getattr(session, "likely_language", "en") or "en")
     session.messages = [{"role": "system", "content": prompt}]
-    # Decision trace (Part P2.4): tie the call to the exact prompt text that was live.
+    # Decision trace (Part P2.4): tie the call to the exact prompt text that was live, and to
+    # the AgentPrompt version id (stamped onto CallLog.prompt by postcall.save_call → the
+    # per-version live report in tenants.prompt_views.prompt_report).
     if hasattr(session, "llm_meta"):
         session.llm_meta["prompt_version"] = hashlib.sha256(prompt.encode()).hexdigest()[:12]
+        # Stamp the A/B version id into the trace too (belt-and-suspenders alongside
+        # session.agent_prompt_id, which postcall reads to attribute CallLog.prompt).
+        session.llm_meta["agent_prompt_id"] = getattr(session, "agent_prompt_id", None)
     # The carrier speaks the welcome greeting (welcomeGreeting, from tenancy.greeting) BEFORE the
     # model's first turn. Seed it as the assistant's opening turn so the model knows it already greeted
     # (and disclosed) — otherwise it re-greets ("Hi, am I speaking with X?"), which sounds like a second

@@ -28,7 +28,7 @@ listed under Remaining work) · **N/A** (does not apply to this repository) ·
 |---|---|
 | "July 13 work exists only locally — push it" | It was already committed AND pushed (`a8131c5` on `origin/swapnil/v-1.1`). The real gap: `main` was frozen at the first commit. Fixed by Phase 0's consolidation + PR #1. |
 | P0.2: broken field names, missing `CallAnalysis`, tenant leaks in scheduling | None reproduced. Field names were already correct; `CallAnalysis`/`tasks_analysis.py` never existed *in this repository pre-merge* (built fresh in Phase 5; the fork's parked design now lives in-tree — see post-merge note); scheduling queries were already tenant-scoped. The two real P0.2 sub-claims (voice-path tenant scoping, Celery gaps) were folded into P0.3/P0.5. |
-| "Dual voice engines (ConversationRelay + OpenAI Realtime)" as existing foundation | No Realtime code existed in this repository pre-merge (it lived in the fork — since merged and parked, unrouted, as `voice/realtime.py`; see post-merge note). P1.6/P1.7 were N/A here. |
+| "Dual voice engines (ConversationRelay + OpenAI Realtime)" as existing foundation | No Realtime code existed in this repository pre-merge. The multi-brain runtime (OpenAI + Gemini text brains) ships instead; the fork's `voice/realtime.py` was reviewed and removed (unrouted/unported). P1.6/P1.7 remain N/A. |
 
 ## P0 — merge and production blockers
 
@@ -49,7 +49,7 @@ listed under Remaining work) · **N/A** (does not apply to this repository) ·
 | P1.3 Hold → read-back → finalize gate | **done** | `6665304` | `SlotHoldConfirmationGateTests`, `Scenario04…` | `SlotHold` model (crm/0013); expiry; one active hold per lead; conflict authority stays in `create_booking`'s transactional lock |
 | P1.4 Per-tenant scheduling policy + safe reschedule | **done** | `6665304` | `TenantSchedulingPolicyTests`, `RaceSafeRescheduleTests` | workdays/notice/window/step/buffers/durations/holidays on TenantConfig (tenants/0005); reschedule now atomic + self-conflict-safe |
 | P1.5 Ambiguous-date + repair | **done** | `6665304` | `Scenario03…`, `PromptBookingFlowTests`, `Scenario05…` | `validate_date_string` code gate; prompt repair section; bonus fix: prompt referenced 3 nonexistent Retell-era tool names — now regression-tested against `OPENAI_TOOLS` |
-| P1.6 Realtime modernization | **N/A** | — | — | No Realtime code in the pre-merge repo (fork code now parked in-tree — see post-merge note) |
+| P1.6 Realtime modernization | **N/A** | — | — | No Realtime code in the repo; superseded by the multi-brain (OpenAI + Gemini) text runtime. The fork's `voice/realtime.py` was reviewed and removed (unrouted/unported). |
 | P1.7 Realtime interruption/lifecycle | **N/A** (text-mode barge-in IS covered) | `dc1dfa2`/Phase 7 | `ApplyInterruptTests`, `Scenario05…` | ConversationRelay text-mode interrupt repair tested; Realtime itself out of scope |
 | P1.8 Structured, idempotent tool contract | **done** | `0de414e` | `StructuredToolContractTests` | `ToolResult` {status, code, user_message, data}; per-`tool_call_id` replay cache (proved by Consent-row counting); latency logged + traced |
 | P1.9 Missing operational tools | **done** | `0de414e` | `OperationalToolTests`, `HandoffTwimlTests`, `Scenario12…` | all six tools; `pending_end` + `<Connect action>`/`/voice/action` Dial-or-Hangup plumbing; transfer never claimed without a configured number |

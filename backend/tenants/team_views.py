@@ -3,6 +3,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from django.utils import timezone
 from datetime import timedelta
+from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.conf import settings
 
@@ -50,7 +51,9 @@ def accept_invite(request):
         
     try:
         invite = TenantInvite.objects.get(token=token, expires_at__gt=timezone.now())
-    except TenantInvite.DoesNotExist:
+    except (TenantInvite.DoesNotExist, ValueError, ValidationError):
+        # token is a UUIDField — a malformed value raises ValidationError/ValueError on lookup,
+        # not DoesNotExist. Treat any unparseable/unknown token as an invalid token (400, not 500).
         return Response({"error": "Invalid or expired token"}, status=400)
         
     if request.user.memberships.exists():

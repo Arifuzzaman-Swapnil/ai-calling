@@ -29,6 +29,37 @@ def _tenant_fk(related_name):
     )
 
 
+class TenantScopedQuerySet(models.QuerySet):
+    """Tenant-aware query helper (Phase 2, 2H): `Model.objects.for_tenant(tenant)` is the
+    standard scoping call for tenant-owned data — one greppable idiom instead of ~40
+    hand-written `.filter(tenant=...)` sites, and FAIL-CLOSED: for_tenant(None) returns an
+    empty queryset rather than silently going cross-tenant. Cross-tenant system access
+    (schedulers, platform admin) stays explicit via the plain manager methods."""
+
+    def for_tenant(self, tenant):
+        if tenant is None:
+            return self.none()
+        return self.filter(tenant=tenant)
+
+
+TenantScopedManager = models.Manager.from_queryset(TenantScopedQuerySet)
+
+
+def assert_same_tenant(lead, tenant) -> None:
+    """Defensive relationship-consistency check (Phase 2, 2H): a child row (CallLog,
+    Appointment, Message, SlotHold) must carry its lead's tenant. Logs loudly on drift —
+    runtime enforcement by design; the schema keeps nullable tenant FKs this phase."""
+    lead_tenant_id = getattr(lead, "tenant_id", None)
+    tenant_id = getattr(tenant, "id", tenant)
+    if lead_tenant_id is not None and tenant_id is not None and lead_tenant_id != tenant_id:
+        import logging
+
+        logging.getLogger(__name__).error(
+            "TENANT DRIFT: child row tenant %s != lead %s tenant %s",
+            tenant_id, getattr(lead, "id", "?"), lead_tenant_id,
+        )
+
+
 # ─────────────────────────── choices ───────────────────────────
 
 class ServiceInterest(models.TextChoices):
@@ -198,6 +229,8 @@ class Lead(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
+
     class Meta:
         ordering = ["-created_at"]
 
@@ -237,6 +270,8 @@ class Consent(models.Model):
     note = models.CharField(max_length=255, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
+
     class Meta:
         ordering = ["-created_at"]
 
@@ -256,6 +291,8 @@ class SuppressedNumber(models.Model):
     phone_hash = models.CharField(max_length=64, db_index=True)
     reason = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
 
     class Meta:
         ordering = ["-created_at"]
@@ -297,9 +334,27 @@ class CallLog(models.Model):
     transcript_turns = models.JSONField(default=list, blank=True)
     summary = models.TextField(blank=True)
     recording_url = models.URLField(blank=True)  # legacy Retell hot-link
+
+    class RecordingStatus(models.TextChoices):
+        """Recording lifecycle (Phase 2, 2D). "pending" covers both provider_pending and
+        download_pending — it is the exact token the frontend spinner keys on (LeadDetail).
+        "ready" is the pre-2D legacy completion value, still honored by purge/serving."""
+        PENDING = "pending", "Pending (provider/download)"
+        STORED = "stored", "Stored (unverified)"
+        VERIFIED = "verified", "Verified"
+        READY = "ready", "Ready (legacy)"
+        FAILED = "failed", "Failed"
+        EXPIRED = "expired", "Expired (retention purge)"
+        DELETED = "deleted", "Deleted (manual)"
+
     recording_file = models.FileField(upload_to="recordings/%Y/%m/", blank=True)
-    recording_status = models.CharField(max_length=20, blank=True)  # pending/ready/failed/expired
+    recording_status = models.CharField(max_length=20, blank=True,
+                                        choices=RecordingStatus.choices)
     recording_sha256 = models.CharField(max_length=64, blank=True)  # integrity checksum of the stored file
+    # Retention/deletion metadata (Phase 2, 2D): expiry stamped at store time drives the purge;
+    # deleted_at records when/that the audio was removed (the CallLog row itself is kept).
+    recording_expires_at = models.DateTimeField(null=True, blank=True)
+    recording_deleted_at = models.DateTimeField(null=True, blank=True)
     # Decision trace (Part P2.4): tool events (name/status/code/latency), LLM metadata
     # (model, turns, latency, interruptions), scheduling-preference snapshot, end reason —
     # written once by voice/postcall.save_call so support can diagnose a bad call without
@@ -307,6 +362,7 @@ class CallLog(models.Model):
     trace = models.JSONField(default=dict, blank=True)
     prompt_version = models.CharField(max_length=20, blank=True)  # sha256 prefix of the live prompt
     # A/B attribution (Wave 4): the AgentPrompt version this call actually ran on (if any).
+    # SET_NULL so deleting a version keeps historical calls (prompt_report shows "(deleted version)").
     prompt = models.ForeignKey("crm.AgentPrompt", null=True, blank=True,
                                on_delete=models.SET_NULL, related_name="calls")
     # Multi-brain runtime (Phase 1.5) — which reasoning brain actually ran this call, why it was
@@ -324,8 +380,20 @@ class CallLog(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     ended_at = models.DateTimeField(null=True, blank=True)
 
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
+
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            # One CallLog per provider call id (Phase 2, 2B / finding #6). Conditional so the
+            # many legitimate blank ids (inbound/relay-created logs) aren't collapsed. Makes
+            # retell_webhook's update_or_create(retell_call_id=...) race-safe on duplicate delivery.
+            models.UniqueConstraint(
+                fields=["retell_call_id"],
+                condition=~models.Q(retell_call_id=""),
+                name="uniq_calllog_retell_call_id",
+            ),
+        ]
 
     def __str__(self):
         return f"Call {self.retell_call_id or self.pk} ({self.status})"
@@ -358,13 +426,19 @@ class Appointment(models.Model):
     meet_link = models.URLField(blank=True)
     # Public token for self-serve reschedule/cancel links (spec §10).
     reschedule_token = models.UUIDField(default=uuid.uuid4, editable=False, unique=True, db_index=True)
+    # Manage-link expiry (Phase 2, 2J): stamped at booking; NULL (pre-existing rows) never
+    # expires, so already-emailed links kept working without a data migration.
+    manage_token_expires_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
 
     class Meta:
         ordering = ["-start_time"]
         indexes = [
-            # Hot path (T3.5): reminder sweeps (every 60s), availability checks, calendar reconcile,
-            # and the calendar feed all range-filter booked appointments by tenant + start_time.
+            # Hot path (T3.5 / Phase 2 2B): reminder sweeps (every 60s), availability checks,
+            # calendar reconcile, and the calendar feed all range-filter booked appointments by
+            # tenant + start_time. One index (our name) — the two forks added it under two names.
             models.Index(fields=["tenant", "status", "start_time"], name="appt_tenant_status_start_idx"),
         ]
         constraints = [
@@ -418,11 +492,100 @@ class SlotHold(models.Model):
                                     on_delete=models.SET_NULL, related_name="slot_hold")
     created_at = models.DateTimeField(auto_now_add=True)
 
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            # Active-hold cancel filter (booking.py) + future expiry sweep (Phase 2, 2B/2F).
+            models.Index(fields=["status", "expires_at"], name="idx_slothold_status_expires"),
+        ]
+
+    def __str__(self):
+        return f"SlotHold<{self.status} {self.event_type} for lead {self.lead_id} @ {self.start_time}>"
+
+
+class IdempotencyStatus(models.TextChoices):
+    PROCESSING = "PROCESSING", "Processing"
+    SUCCEEDED = "SUCCEEDED", "Succeeded"
+    FAILED_RETRYABLE = "FAILED_RETRYABLE", "Failed (retryable)"
+    FAILED_FINAL = "FAILED_FINAL", "Failed (final)"
+    EXPIRED = "EXPIRED", "Expired"
+
+
+class IdempotencyRecord(models.Model):
+    """Shared duplicate-prevention ledger (Phase 2, 2E) — ONE standard way to make a
+    duplicate-sensitive operation execute at most once and replay its original result.
+
+    Uniqueness is (operation, idempotency_key) GLOBAL — tenant is folded into the key by the
+    caller (see crm/services/idempotency.py) because the nullable tenant FK makes a composite
+    unique containing tenant unsafe on Postgres (NULLs compare distinct). Keys carry ids only,
+    never raw PII. Layered ON TOP of the existing domain guards (SlotHold confirmation gate,
+    SMS/email windows, recording_file guard, usage external_ref) — it standardizes request-level
+    replay; it does not replace them."""
+
+    tenant = _tenant_fk("idempotency_records")
+    operation = models.CharField(max_length=60, db_index=True)   # e.g. call:start, webhook:retell
+    idempotency_key = models.CharField(max_length=200)
+    request_hash = models.CharField(max_length=64, blank=True)   # sha256 of the payload, "" = n/a
+    status = models.CharField(max_length=20, choices=IdempotencyStatus.choices,
+                              default=IdempotencyStatus.PROCESSING)
+    result_type = models.CharField(max_length=40, blank=True)    # e.g. "appointment", "call_log"
+    result_id = models.CharField(max_length=40, blank=True)
+    response_code = models.PositiveSmallIntegerField(null=True, blank=True)
+    response_payload = models.JSONField(default=dict, blank=True)
+    error_code = models.CharField(max_length=60, blank=True)
+    locked_until = models.DateTimeField(null=True, blank=True)   # PROCESSING lease crash-expiry
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    expires_at = models.DateTimeField(db_index=True)             # prune horizon (beat task)
+
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["operation", "idempotency_key"],
+                                    name="uniq_idempotency_operation_key"),
+        ]
+
+    def __str__(self):
+        return f"Idem<{self.operation}:{self.idempotency_key} {self.status}>"
+
+
+class DeadLetter(models.Model):
+    """A background task that exhausted its retries (Phase 2, 2F) — captured via Celery's
+    task_failure signal (config/celery.py) so failed async work is VISIBLE and replayable
+    instead of silently lost. Replay is an authorized operation (`manage.py
+    replay_dead_letters`), not a dashboard surface; downstream task idempotency (window
+    dedup, external_ref, leases) makes replay duplicate-safe. Staff-only admin; error text
+    is truncated exception detail for ops, never shown to end users."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        REPLAYED = "replayed", "Replayed"
+        DISCARDED = "discarded", "Discarded"
+
+    tenant = _tenant_fk("dead_letters")
+    task_name = models.CharField(max_length=200, db_index=True)
+    task_id = models.CharField(max_length=155, blank=True)
+    args = models.JSONField(default=list, blank=True)
+    kwargs = models.JSONField(default=dict, blank=True)
+    error_code = models.CharField(max_length=120, blank=True)     # exception class name
+    error_message = models.CharField(max_length=300, blank=True)  # truncated, ops-only
+    correlation_id = models.CharField(max_length=64, blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING,
+                              db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    replayed_at = models.DateTimeField(null=True, blank=True)
+
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
+
     class Meta:
         ordering = ["-created_at"]
 
     def __str__(self):
-        return f"SlotHold<{self.status} {self.event_type} for lead {self.lead_id} @ {self.start_time}>"
+        return f"DeadLetter<{self.task_name} {self.status} @ {self.created_at:%Y-%m-%d %H:%M}>"
 
 
 class CallAnalysis(models.Model):
@@ -445,6 +608,8 @@ class CallAnalysis(models.Model):
     objection_handling_score = models.PositiveSmallIntegerField(null=True, blank=True)
     improvement_suggestions = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
 
     class Meta:
         ordering = ["-created_at"]
@@ -486,6 +651,8 @@ class Message(models.Model):
     provider_sid = models.CharField(max_length=120, blank=True)  # Twilio SID
     status = models.CharField(max_length=40, default="queued")  # queued/sent/failed
     created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
 
     class Meta:
         ordering = ["-created_at"]

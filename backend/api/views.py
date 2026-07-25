@@ -12,8 +12,10 @@ DRF endpoints bridging Retell AI ↔ our CRM (spec §14).
   GET  /api/health                         liveness probe
 """
 import logging
+import os
 from datetime import datetime, timedelta
 
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import generics, status
@@ -25,7 +27,7 @@ from rest_framework.decorators import (
 )
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.throttling import SimpleRateThrottle
+from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
 from api.auth import (
     verify_function_token,
@@ -59,7 +61,7 @@ from crm.services import booking, google_calendar, scheduling
 from crm.services.lead_score import score_lead
 from crm.services.retell import trigger_outbound_call
 from crm.utils.consent import revoke_all
-from crm.utils.dedupe import find_recent_duplicate
+from crm.utils.dedupe import advisory_phone_lock, find_recent_duplicate
 from crm.utils.validate import infer_timezone, normalize_email, normalize_phone
 from templates_sms.messages import render as render_sms
 
@@ -102,7 +104,104 @@ def _resolve_intake_tenant(request):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def health(request):
+    """Liveness (compat alias of /api/health/live): proves the process answers HTTP —
+    nothing more. The response shape is a stable contract for existing probes."""
     return Response({"status": "ok"})
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def health_live(request):
+    """Liveness probe (Phase 2, 2K): process is up. Never touches dependencies."""
+    return Response({"status": "ok"})
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def meta(request):
+    """Release identity (Phase 2, 2M): which build is running, where. Stamped into the
+    image at build time (Dockerfile ARGs → env). Deliberately separate from /health —
+    probes' response shapes are a stable contract. The deploy smoke compares this SHA with
+    /voice/meta's to catch a Django↔relay version skew (shared TwiML contract)."""
+    from django.conf import settings as dj_settings
+
+    return Response({
+        "service": getattr(dj_settings, "SERVICE_NAME", "django"),
+        "environment": getattr(dj_settings, "ENVIRONMENT", ""),
+        "git_sha": getattr(dj_settings, "RELEASE", ""),
+        "build_time": getattr(dj_settings, "BUILD_TIME", ""),
+    })
+
+
+def _check_db() -> tuple[bool, str]:
+    try:
+        from django.db import connection
+
+        with connection.cursor() as cur:
+            cur.execute("SELECT 1")
+        return True, "ok"
+    except Exception as exc:
+        return False, type(exc).__name__
+
+
+def _check_redis() -> tuple[bool, str]:
+    from django.conf import settings as dj_settings
+
+    url = getattr(dj_settings, "REDIS_URL", "") or ""
+    if not url:
+        return True, "not configured (in-memory fallback)"
+    try:
+        import redis as redis_lib
+
+        redis_lib.Redis.from_url(url, socket_timeout=2, socket_connect_timeout=2).ping()
+        return True, "ok"
+    except Exception as exc:
+        return False, type(exc).__name__
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def health_ready(request):
+    """Readiness probe (Phase 2, 2K): can this process do useful work RIGHT NOW? Checks the
+    required dependencies (DB, Redis when configured) and 503s when any is down, so a load
+    balancer / compose healthcheck stops routing to it. Boolean-only — details live behind
+    the protected /api/health/dependencies."""
+    db_ok, _ = _check_db()
+    redis_ok, _ = _check_redis()
+    ready = db_ok and redis_ok
+    return Response({"ready": ready, "db": db_ok, "redis": redis_ok},
+                    status=status.HTTP_200_OK if ready else status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def health_dependencies(request):
+    """Protected dependency detail (Phase 2, 2K): staff-only — names/latencies of internal
+    dependencies are operational intel, never public, and never contain secrets."""
+    if not getattr(request.user, "is_staff", False):
+        return Response({"error": "staff only"}, status=status.HTTP_403_FORBIDDEN)
+
+    from django.conf import settings as dj_settings
+
+    db_ok, db_detail = _check_db()
+    redis_ok, redis_detail = _check_redis()
+    deps = {
+        "db": {"healthy": db_ok, "detail": db_detail},
+        "redis": {"healthy": redis_ok, "detail": redis_detail},
+        "celery_enabled": dj_settings.CELERY_ENABLED,
+        "sentry_configured": bool(os.environ.get("SENTRY_DSN", "")),
+        "environment": getattr(dj_settings, "ENVIRONMENT", ""),
+        "release": getattr(dj_settings, "RELEASE", ""),
+    }
+    if dj_settings.CELERY_ENABLED:
+        try:
+            from config.celery import app as celery_app
+
+            pong = celery_app.control.inspect(timeout=2.0).ping() or {}
+            deps["workers"] = {"healthy": bool(pong), "names": sorted(pong.keys())}
+        except Exception as exc:
+            deps["workers"] = {"healthy": False, "detail": type(exc).__name__}
+    return Response(deps)
 
 
 @api_view(["GET"])
@@ -132,8 +231,13 @@ def health_workers(request):
         )
     workers = list(pong.keys())
     healthy = bool(workers)
+    # Worker hostnames are operational intel (Phase 2, 2K): anonymous probes get the boolean
+    # + count; names only for staff. Keeps the "healthy"/"celery_enabled"/"workers" keys.
+    show_names = getattr(request.user, "is_staff", False)
     return Response(
-        {"healthy": healthy, "celery_enabled": True, "workers": workers},
+        {"healthy": healthy, "celery_enabled": True,
+         "workers": sorted(workers) if show_names else [],
+         "worker_count": len(workers)},
         status=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
     )
 
@@ -161,41 +265,49 @@ def leads_intake(request):
     if not phone:
         return Response({"error": "invalid phone number"}, status=status.HTTP_400_BAD_REQUEST)
 
-    # Duplicate guard (spec §3): reuse a very recent lead instead of re-creating.
-    existing = find_recent_duplicate(phone, within_hours=24, tenant=tenant)
+    # Duplicate guard (spec §3) + suppression + create, serialized per (tenant, phone) so two
+    # simultaneous intakes for the same number can't both miss the dedupe and both insert
+    # (Phase 2, 2B). The advisory lock is Postgres-only (no-op on SQLite dev) and releases when
+    # the atomic block commits; the 24h rolling-window dedupe semantics are unchanged.
+    from crm.models import SuppressedNumber
+
+    existing = None
+    suppressed = False
+    lead = None
+    with transaction.atomic():
+        with advisory_phone_lock(tenant, phone):
+            existing = find_recent_duplicate(phone, within_hours=24, tenant=tenant)
+            if existing is None:
+                # Suppression check (Part P1.11): a purged DNC number re-entering via any intake
+                # path is created as DNC-from-birth with every consent stripped — never dialable.
+                suppressed = SuppressedNumber.is_suppressed(phone, tenant=tenant)
+                lead = Lead.objects.create(
+                    tenant=tenant,
+                    first_name=data["first_name"],
+                    last_name=data["last_name"],
+                    phone=phone,
+                    email=normalize_email(data["email"]),
+                    service_interest=data["service_interest"],
+                    message=data["message"],
+                    lead_source=data["lead_source"] or "website_form",
+                    source_page=data["source_page"],
+                    property_id=data["property_id"],
+                    listing_url=data["listing_url"],
+                    utm_source=data["utm_source"],
+                    utm_campaign=data["utm_campaign"],
+                    voice_consent=False if suppressed else data["voice_consent"],
+                    sms_consent=False if suppressed else data["sms_consent"],
+                    email_consent=False if suppressed else data["email_consent"],
+                    is_dnc=suppressed,
+                    status="dnc" if suppressed else "new",
+                    timezone=infer_timezone(phone) or "",
+                )
+
     if existing:
         return Response(
             {"lead": LeadSummarySerializer(existing).data, "deduped": True},
             status=status.HTTP_200_OK,
         )
-
-    # Suppression check (Part P1.11): a purged DNC number re-entering via any intake path
-    # is created as DNC-from-birth with every consent stripped — it can never be dialed.
-    from crm.models import SuppressedNumber
-
-    suppressed = SuppressedNumber.is_suppressed(phone, tenant=tenant)
-
-    lead = Lead.objects.create(
-        tenant=tenant,
-        first_name=data["first_name"],
-        last_name=data["last_name"],
-        phone=phone,
-        email=normalize_email(data["email"]),
-        service_interest=data["service_interest"],
-        message=data["message"],
-        lead_source=data["lead_source"] or "website_form",
-        source_page=data["source_page"],
-        property_id=data["property_id"],
-        listing_url=data["listing_url"],
-        utm_source=data["utm_source"],
-        utm_campaign=data["utm_campaign"],
-        voice_consent=False if suppressed else data["voice_consent"],
-        sms_consent=False if suppressed else data["sms_consent"],
-        email_consent=False if suppressed else data["email_consent"],
-        is_dnc=suppressed,
-        status="dnc" if suppressed else "new",
-        timezone=infer_timezone(phone) or "",
-    )
 
     call_result = {"started": False, "reason": "call_now disabled"}
     if suppressed:
@@ -263,11 +375,26 @@ def retell_webhook(request):
                        lead_id, tenant_id, call_id)
         return Response({"error": "lead not found"}, status=status.HTTP_404_NOT_FOUND)
 
+    # Provider-event ledger (Phase 2, 2E): one processing of call_analyzed per call_id.
+    # A redelivery replays the original 200 (so Retell stops retrying) without re-running the
+    # scoring/messaging side effects; a concurrent duplicate is acked without processing.
+    from crm.services import idempotency
+
+    acq = idempotency.acquire("webhook:retell", f"{call_id}:call_analyzed",
+                              tenant=lead.tenant, lease_seconds=60)
+    if acq.replay:
+        return Response(acq.response or {"ok": True, "duplicate": True},
+                        status=acq.response_code or status.HTTP_200_OK)
+    if acq.in_progress:
+        return Response({"received": event, "in_progress": True}, status=status.HTTP_200_OK)
+
     analysis = call.get("call_analysis", {}) or {}
     collected = analysis.get("custom_analysis_data", {}) or {}
     disposition = (collected.get("disposition") or _infer_disposition(analysis)).strip()
 
-    # Persist the call log.
+    # Persist the call log. The uniq_calllog_retell_call_id constraint (Phase 2, 2B / finding #6)
+    # makes this update_or_create race-safe: a duplicate call_analyzed delivery that loses the
+    # insert race hits IntegrityError and Django retries the get, yielding one CallLog, not two.
     call_log, _ = CallLog.objects.update_or_create(
         retell_call_id=call_id,
         defaults={
@@ -300,6 +427,12 @@ def retell_webhook(request):
     # Messaging side effects (spec §10).
     _post_call_messaging(lead, disposition)
 
+    idempotency.mark_succeeded(
+        acq.record,
+        payload={"ok": True, "lead_id": lead.id, "score": scored["urgency_score"],
+                 "disposition": disposition},
+        result_type="call_log", result_id=call_log.id,
+    )
     return Response(
         {"ok": True, "lead_id": lead.id, "score": scored["urgency_score"], "disposition": disposition},
         status=status.HTTP_200_OK,
@@ -434,8 +567,13 @@ def sms_status_webhook_telnyx(request):
 @permission_classes([AllowAny])
 def recording_webhook_twilio(request):
     """Twilio's recording-status-callback — fired once a call recording finishes processing."""
+    from tenants import flags
+
     if not verify_twilio_webhook(request):
         return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    if not flags.is_enabled("recording_ingestion"):
+        return Response({"received": True, "skipped": "recording_ingestion disabled"},
+                        status=status.HTTP_200_OK)
     if request.data.get("RecordingStatus", "completed") == "completed":
         _handle_recording_saved("twilio", request)
     return Response({"received": True}, status=status.HTTP_200_OK)
@@ -450,8 +588,13 @@ def recording_webhook_telnyx(request):
     Telnyx API versions), reuse the verified pull path: list the call's recordings and
     download the pre-signed mp3. Redundant with the relay's post-hangup poll — whichever
     runs first wins, the other no-ops on recording_file."""
+    from tenants import flags
+
     if not verify_telnyx_webhook(request):
         return Response({"error": "invalid signature"}, status=status.HTTP_401_UNAUTHORIZED)
+    if not flags.is_enabled("recording_ingestion"):
+        return Response({"received": True, "skipped": "recording_ingestion disabled"},
+                        status=status.HTTP_200_OK)
     call_sid = request.query_params.get("call_sid", "")
     lead_id = request.query_params.get("lead_id") or None
     if call_sid:
@@ -478,7 +621,12 @@ def call_recording(request, pk):
 
     from django.http import FileResponse, HttpResponse
 
+    from tenants import flags
+
     tenant = require_tenant(request)
+    if not flags.is_enabled("recording_downloads", tenant=tenant):
+        return Response({"error": "recording downloads are temporarily disabled"},
+                        status=status.HTTP_403_FORBIDDEN)
     call = CallLog.objects.filter(pk=pk, tenant=tenant).first()
     if not call or not call.recording_file:
         return Response({"error": "no recording available"}, status=status.HTTP_404_NOT_FOUND)
@@ -542,18 +690,31 @@ def sample_twiml(request):
     sounds like without needing the relay/OpenAI stack running."""
     from django.http import HttpResponse
 
+    from tenants import flags
     from voice.twiml_safe import SAFE_HANGUP, is_known_voice, sample_twiml_xml
+
+    # Public-surface kill switch (Phase 2, 2G): a safe hangup, not an error, so a carrier
+    # fetching TwiML mid-call still gets valid XML.
+    if not flags.is_enabled("sample_twiml"):
+        return HttpResponse(SAFE_HANGUP, content_type="text/xml")
 
     voice = request.GET.get("voice", "")
     text = request.GET.get("text", "Hello.")
     call_sid = request.GET.get("call_sid", "") or request.POST.get("CallSid", "")
-    # Validate before the Telnyx side effect — this endpoint is public and unsigned, so
-    # an unknown voice must not still buy an authenticated call to the carrier's API.
+    # Validate before the Telnyx side effect — this endpoint is public, so an unknown voice
+    # must not still buy an authenticated call to the carrier's API.
     if not is_known_voice(voice):
         logger.warning("sample_twiml: unknown voice id %r", voice[:80])
         return HttpResponse(SAFE_HANGUP, content_type="text/xml")
-    if call_sid:
+    # The recording POST hits Telnyx's API with the supplied call_sid. Only a genuinely
+    # Telnyx-signed fetch may trigger it — otherwise anyone could arm recording on an
+    # arbitrary call_sid. Still return the (harmless, static) TwiML either way so a legit
+    # announcement is never dropped over a missing signature.
+    if call_sid and verify_telnyx_webhook(request):
         _start_sample_recording(call_sid)
+    elif call_sid:
+        logger.warning("sample_twiml: unsigned/invalid request — skipping recording for %r",
+                       call_sid[:80])
     return HttpResponse(sample_twiml_xml(voice, text), content_type="text/xml")
 
 
@@ -709,6 +870,20 @@ def fn_book_appointment(request):
         first, last = _split_name(args["name"])
     event_type = args.get("event_type") or _event_type_for_lead(lead)
     tz = lead.timezone or "America/New_York"
+
+    # Function-booking idempotency (Phase 2, 2E): Retell retries a timed-out function call —
+    # the duplicate must replay the ORIGINAL confirmation (same appointment_id), not hit the
+    # conflict path and tell the caller their own booking "isn't available anymore".
+    from crm.services import idempotency
+
+    idem_key = f"t{lead.tenant_id or 0}:l{lead.id}:{event_type}:{start_iso}"
+    acq = idempotency.acquire("fn:book", idem_key, tenant=lead.tenant, lease_seconds=60)
+    if acq.replay and acq.response:
+        return Response(acq.response, status=status.HTTP_200_OK)
+    if acq.in_progress:
+        return Response({"response": "One moment — I'm confirming that booking now."},
+                        status=status.HTTP_200_OK)
+
     try:
         # Shared booking helper (same path as the live-voice tool) — persists the confirmed
         # name/email/summary, conflict-checks, books, and marks the lead booked.
@@ -720,19 +895,22 @@ def fn_book_appointment(request):
         )
     except scheduling.BookingError as exc:
         logger.info("Booking rejected for lead %s: %s", lead.id, exc)
+        idempotency.mark_failed(acq.record, error_code=getattr(exc, "code", "booking_error"),
+                                retryable=True)
         return Response({"response": "That time isn't available anymore. Could we try another slot?"},
                         status=status.HTTP_200_OK)
     except Exception:
         logger.exception("Native booking failed")
+        idempotency.mark_failed(acq.record, error_code="INTERNAL", retryable=True)
         return Response({"response": "That time didn't go through. Could we try another slot?"},
                         status=status.HTTP_200_OK)
 
     label = appt.get_event_type_display() if hasattr(appt, "get_event_type_display") else event_type
-    return Response(
-        {"response": f"You're booked for {label}. You'll get a confirmation by text and email.",
-         "appointment_id": appt.id},
-        status=status.HTTP_200_OK,
-    )
+    payload = {"response": f"You're booked for {label}. You'll get a confirmation by text and email.",
+               "appointment_id": appt.id}
+    idempotency.mark_succeeded(acq.record, payload=payload, result_type="appointment",
+                               result_id=appt.id)
+    return Response(payload, status=status.HTTP_200_OK)
 
 
 @api_view(["POST"])
@@ -856,18 +1034,33 @@ def _split_name(full: str) -> tuple[str, str]:
 
 def _resolve_lead(args: dict, *, create: bool = False):
     """
-    Find the lead by lead_id, else by phone (the agent's primary key). When create=True
-    and only a phone is known, create a new lead from whatever the agent collected —
-    but only under a deterministically resolved tenant (_tenant_for_call). A mid-call
-    create that cannot name its tenant returns None (the callers' existing controlled
-    recovery path) instead of writing a tenant=NULL orphan that no tenant-scoped view,
-    consent gate, or workflow would ever see again (Phase 1G fail-closed).
+    and only a phone is known, create a new lead from whatever the agent collected.
+
+    Tenant-scoped (Phase 2, 2H / finding #2): when the call metadata carries a tenant_id
+    (every outbound dial stamps one — crm/services/retell.py), every lookup filters by it,
+    so tenant A's live agent can never resolve or mutate tenant B's lead that shares the
+    same phone number. The unscoped lookup remains ONLY as the explicit legacy fallback for
+    calls with no tenant in their metadata (pre-multi-tenant/single-tenant deployments).
+
+    Fail-closed create (Phase 1G): a lead is created ONLY under a deterministically resolved
+    tenant (_tenant_for_call — tenant_id in metadata, else a TenantPhoneNumber match). A mid-call
+    create that cannot name its tenant returns None (the callers' controlled recovery path)
+    instead of writing a tenant=NULL orphan no tenant-scoped view/consent gate would see again.
     """
+    tenant_id = args.get("_tenant_id") or None
+    try:
+        tenant_id = int(tenant_id) if tenant_id is not None else None
+    except (TypeError, ValueError):
+        tenant_id = None
+
+    def _scoped(qs):
+        return qs.filter(tenant_id=tenant_id) if tenant_id else qs
+
     if args.get("lead_id"):
         # lead_id can come straight from the LLM's function args, so it is not
         # guaranteed numeric — a raw ORM id= lookup raises ValueError on e.g. "abc".
         try:
-            lead = Lead.objects.filter(id=int(args["lead_id"])).first()
+            lead = _scoped(Lead.objects.filter(id=int(args["lead_id"]))).first()
         except (TypeError, ValueError):
             lead = None
         if lead:
@@ -877,11 +1070,19 @@ def _resolve_lead(args: dict, *, create: bool = False):
     if not e164:
         return None
 
-    lead = Lead.objects.filter(phone=e164).order_by("-created_at").first()
+    lead = _scoped(Lead.objects.filter(phone=e164)).order_by("-created_at").first()
     if lead or not create:
         return lead
 
-    tenant = _tenant_for_call(args)
+    # Resolve the tenant for creation, fail-closed. Prefer the scoping tenant_id (from _tenant_id,
+    # which _function_args threads through and which the read-lookups above scoped by), else
+    # _tenant_for_call's number-based resolution (to_number/from_number → TenantPhoneNumber).
+    tenant = None
+    if tenant_id:
+        from tenants.models import Tenant
+        tenant = Tenant.objects.filter(id=tenant_id).first()
+    if tenant is None:
+        tenant = _tenant_for_call(args)
     if tenant is None:
         logger.warning(
             "Refusing mid-call lead creation (phone ending %s): no deterministic tenant "
@@ -892,6 +1093,8 @@ def _resolve_lead(args: dict, *, create: bool = False):
 
     first, last = _split_name(args.get("name", ""))
     return Lead.objects.create(
+        # Fail-closed: the resolved Tenant from _tenant_for_call (guaranteed non-None above),
+        # not the raw args tenant_id (which may be None → orphan).
         tenant=tenant,
         phone=e164,
         first_name=first,
@@ -1053,6 +1256,10 @@ def _function_args(request) -> dict:
     for key in ("to_number", "from_number"):
         if not args.get(key) and call.get(key):
             args[key] = call[key]
+    # Tenant scoping for mid-call lead RESOLUTION (Phase 2, 2H / finding #2): _resolve_lead reads
+    # args["_tenant_id"] to filter lookups so a live agent never crosses tenants on a shared phone.
+    # Distinct from args["tenant_id"] above, which _tenant_for_call uses for fail-closed creation.
+    args["_tenant_id"] = meta.get("tenant_id") or dyn.get("tenant_id") or None
     return args
 
 
@@ -1376,7 +1583,15 @@ def _verify_identity(appt, data) -> bool:
 
 
 def _get_appt_or_404(token):
-    return Appointment.objects.select_related("lead").filter(reschedule_token=token).first()
+    """Resolve a public manage link. Token entropy is UUID4 (122 bits); expiry (Phase 2, 2J)
+    applies only when manage_token_expires_at is set — rows from before the field existed
+    (NULL) keep working, so no already-emailed link broke without a migration."""
+    appt = Appointment.objects.select_related("lead").filter(reschedule_token=token).first()
+    if appt is not None and appt.manage_token_expires_at is not None \
+            and appt.manage_token_expires_at < timezone.now():
+        logger.info("manage link expired for appointment %s", appt.id)
+        return None
+    return appt
 
 
 @api_view(["GET"])
@@ -1402,6 +1617,7 @@ def manage_detail(request, token):
 @api_view(["POST"])
 @authentication_classes([])  # public self-serve, authenticated by the reschedule_token in the URL
 @permission_classes([AllowAny])
+@throttle_classes([ScopedRateThrottle])  # scope "manage_public" (set at file end) — brute-force guard
 def manage_verify(request, token):
     """POST /api/appointments/manage/<token>/verify — confirm identity by email or phone."""
     appt = _get_appt_or_404(token)
@@ -1429,6 +1645,7 @@ def manage_slots(request, token):
 @api_view(["POST"])
 @authentication_classes([])  # public self-serve, authenticated by the reschedule_token in the URL
 @permission_classes([AllowAny])
+@throttle_classes([ScopedRateThrottle])  # scope "manage_public" (set at file end) — brute-force guard
 def manage_reschedule(request, token):
     """POST /api/appointments/manage/<token>/reschedule — move to a new slot (identity-checked)."""
     appt = _get_appt_or_404(token)
@@ -1453,6 +1670,7 @@ def manage_reschedule(request, token):
 @api_view(["POST"])
 @authentication_classes([])  # public self-serve, authenticated by the reschedule_token in the URL
 @permission_classes([AllowAny])
+@throttle_classes([ScopedRateThrottle])  # scope "manage_public" (set at file end) — brute-force guard
 def manage_cancel(request, token):
     """POST /api/appointments/manage/<token>/cancel — cancel (identity-checked)."""
     appt = _get_appt_or_404(token)
@@ -1812,3 +2030,10 @@ def google_disconnect(request):
     if account:
         google_calendar.disconnect(account)
     return Response({"ok": True, "connected": False})
+
+
+# ScopedRateThrottle reads throttle_scope off the DRF view class api_view() builds (.cls) —
+# per-surface rate policy for the public appointment-manage identity checks (Phase 2, 2J).
+manage_verify.cls.throttle_scope = "manage_public"
+manage_reschedule.cls.throttle_scope = "manage_public"
+manage_cancel.cls.throttle_scope = "manage_public"

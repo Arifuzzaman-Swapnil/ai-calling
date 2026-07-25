@@ -33,6 +33,13 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 # Copy application code
 COPY . /app/
 
+# Release identity (Phase 2, 2M): stamped at build time, surfaced via /api/meta and
+# /voice/meta, Sentry release tags, and structured logs.
+ARG GIT_SHA=""
+ARG BUILD_TIME=""
+ENV GIT_SHA=${GIT_SHA}
+ENV BUILD_TIME=${BUILD_TIME}
+
 # Environment variables
 ENV PYTHONUNBUFFERED=1
 ENV DJANGO_SETTINGS_MODULE="config.settings"

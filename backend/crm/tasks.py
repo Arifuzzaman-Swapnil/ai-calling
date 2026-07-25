@@ -30,10 +30,15 @@ _QUIET_HOURS_KINDS = frozenset({
 _SMS_DEDUP_WINDOW_MINUTES = 10
 
 
-@shared_task
+@shared_task(autoretry_for=(Exception,), retry_backoff=True, retry_jitter=True, max_retries=3)
 def send_sms_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | None = None):
     """Consent-gated, quota-gated, quiet-hours-aware, idempotent SMS send used by all
-    messaging flows."""
+    messaging flows.
+
+    Retry note (Phase 2, 2C): provider failures are swallowed inside send_sms (persisted as
+    Message status=failed for the 2F reconciliation sweep) — autoretry_for only catches
+    infrastructure errors (DB down, template crash) with exponential backoff + jitter. The
+    window dedup below makes any redelivery/retry duplicate-safe."""
     from datetime import timedelta
 
     from django.utils import timezone as djtz
@@ -71,9 +76,18 @@ def send_sms_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | None
     usage.record(tenant, "sms", 1)
 
 
-@shared_task
+@shared_task(autoretry_for=(Exception,), retry_backoff=True, retry_jitter=True, max_retries=3)
 def send_email_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | None = None):
-    """Consent-gated email send (confirmation / reminder / reschedule)."""
+    """Consent-gated, idempotent email send (confirmation / reminder / reschedule).
+
+    Window dedup mirrors send_sms_task (Phase 2, 2C): with acks_late enabled, a worker crash
+    redelivers this task — the same (lead, mapped kind, appointment) inside the window is a
+    no-op instead of a duplicate email. Keyed on the kind send_email actually STORES (unknown
+    email kinds map to CONFIRMATION in crm/services/email_send.py)."""
+    from datetime import timedelta
+
+    from django.utils import timezone as djtz
+
     from crm.emails import render as render_email
     from crm.services.email_send import send_email
 
@@ -84,6 +98,18 @@ def send_email_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | No
     if not allowed:
         logger.info("Email skipped for lead %s: %s", lead_id, reason)
         return
+
+    stored_kind = kind if kind in dict(Message.Kind.choices) else Message.Kind.CONFIRMATION
+    recent = Message.objects.filter(
+        lead=lead, kind=stored_kind, appointment_id=appointment_id,
+        channel=Message.Channel.EMAIL,
+        created_at__gte=djtz.now() - timedelta(minutes=_SMS_DEDUP_WINDOW_MINUTES),
+    ).exclude(status="failed")
+    if recent.exists():
+        logger.info("Email deduped for lead %s (kind=%s, appointment=%s)",
+                    lead_id, kind, appointment_id)
+        return
+
     appointment = Appointment.objects.filter(id=appointment_id).first() if appointment_id else None
     subject, body = render_email(kind, ctx)
     send_email(lead, kind=kind, subject=subject, body=body, appointment=appointment)
@@ -114,8 +140,17 @@ def notify_booking_task(appointment_id: int, *, kind="confirmation", email_kind=
     lead = appointment.lead
 
     # ── Google Calendar push + Meet link (best-effort, never blocks messaging) ──
-    if not getattr(appointment, "is_test", False):
+    # The create branch is serialized on the appointment row (Phase 2, 2C): two concurrent
+    # dispatches (double webhook / acks_late redelivery) previously both saw an empty
+    # google_event_id and created two Calendar events. select_for_update + re-read makes the
+    # check-then-create atomic; the loser sees the winner's event id and skips.
+    from tenants import flags
+
+    if not getattr(appointment, "is_test", False) and flags.is_enabled(
+            "calendar_writes", tenant=appointment.tenant):
         try:
+            from django.db import transaction
+
             from crm.services import google_calendar
 
             account = google_calendar.account_for_tenant(appointment.tenant)
@@ -123,7 +158,13 @@ def notify_booking_task(appointment_id: int, *, kind="confirmation", email_kind=
                 if appointment.google_event_id and email_kind == "reschedule_confirm":
                     google_calendar.patch_event_time(account, appointment)
                 elif not appointment.google_event_id:
-                    google_calendar.create_meet_event(account, appointment)
+                    with transaction.atomic():
+                        locked = (Appointment.objects.select_for_update()
+                                  .filter(id=appointment.id).first())
+                        if locked is not None and not locked.google_event_id:
+                            google_calendar.create_meet_event(account, locked)
+                            appointment.google_event_id = locked.google_event_id
+                            appointment.meet_link = locked.meet_link
         except Exception:
             logger.exception("Google Calendar push failed for appointment %s", appointment.id)
 
@@ -171,16 +212,47 @@ def notify_booking(appointment, *, kind="confirmation", email_kind=None):
 
 @shared_task
 def sync_sheets_task():
-    """Periodic Google Sheet import (wire to Celery beat for live sync)."""
+    """Periodic Google Sheet import — the SINGLE owner of sheet sync when Celery runs
+    (ADR-002). Locked (Phase 2, 2C): a sync outliving the 300s beat cadence, or duplicate
+    workers, would otherwise overlap and double-import (and auto-dial) new rows."""
     from crm.services.sheets_sync import sync_all
+    from utils.locks import distributed_lock
 
-    return sync_all()
+    with distributed_lock("scheduler:sheets", ttl=240) as acquired:
+        if not acquired:
+            logger.info("sync_sheets_task: previous sync still running — skipped")
+            return "skipped_locked"
+        return sync_all()
 
 
 @shared_task
+def prune_idempotency_task():
+    """Beat-scheduled daily: bound the IdempotencyRecord ledger via expires_at (Phase 2, 2E)."""
+    from crm.services.idempotency import prune_expired
+
+    return prune_expired()
+
+
+@shared_task
+def reconcile_task():
+    """Beat-scheduled reconciliation pass (Phase 2, 2F): stale holds, stuck recordings/
+    messages, missing storage objects, calendar backfill, missing usage, abandoned
+    idempotency leases. Locked so overlapping passes skip."""
+    from crm.services.reconciliation import reconcile_all
+    from utils.locks import distributed_lock
+
+    with distributed_lock("scheduler:reconcile", ttl=600) as acquired:
+        if not acquired:
+            return "skipped_locked"
+        return reconcile_all()
+
+
+@shared_task(autoretry_for=(Exception,), retry_backoff=True, retry_jitter=True, max_retries=3)
 def analyze_call_task(call_log_id: int):
     """Post-call quality evaluation (Part P2.5) — deterministic rules + optional LLM
-    layer, persisted as a CallAnalysis row. Dispatched by voice/postcall.save_call."""
+    layer, persisted as a CallAnalysis row. Dispatched by voice/postcall.save_call.
+    Idempotent (CallAnalysis.update_or_create), so backoff-retry on transient failure
+    is duplicate-safe."""
     from crm.services.call_evaluator import analyze_call
 
     analyze_call(call_log_id)
@@ -203,10 +275,28 @@ _RETRY_BACKOFF_SECONDS = {2: 12 * 60, 3: 24 * 60 * 60}
 
 
 def schedule_retry(lead_id: int, attempt: int):
-    """Enqueue the next no-answer retry with an escalating delay. With CELERY_ENABLED=False
-    the task runs eagerly (the countdown is ignored in dev); in prod it honors the delay."""
-    countdown = _RETRY_BACKOFF_SECONDS.get(attempt, 12 * 60)
-    retry_call_task.apply_async(args=[lead_id, attempt], countdown=countdown)
+    """Schedule the next no-answer retry via the durable `next_retry_at` sweep (Phase 2, 2C).
+
+    Previously this enqueued a Celery ETA task with a countdown of up to 24h — longer than
+    Redis's visibility timeout, so the still-waiting task could be REDELIVERED to another
+    worker and the same lead dialed twice (finding #3). Writing next_retry_at instead makes
+    the scheduler sweep (crm/services/scheduler._run_due_retries) the single retry owner: it
+    claims each lead atomically before dialing, survives worker restarts, and re-checks
+    DNC/consent at dial time. Past max attempts, fall back to the SMS/email follow-up exactly
+    as the sweep's mark_no_answer path does."""
+    from datetime import timedelta
+
+    from django.utils import timezone as djtz
+
+    lead = Lead.objects.filter(id=lead_id, is_dnc=False).first()
+    if not lead:
+        return
+    if attempt > 3:
+        # Exhausted voice attempts → switch to SMS follow-up (was retry_call_task's branch).
+        send_sms_task.delay(lead_id, Message.Kind.NO_ANSWER, {"first_name": lead.first_name})
+        return
+    delay = _RETRY_BACKOFF_SECONDS.get(attempt, 12 * 60)
+    Lead.objects.filter(id=lead_id).update(next_retry_at=djtz.now() + timedelta(seconds=delay))
 
 
 @shared_task

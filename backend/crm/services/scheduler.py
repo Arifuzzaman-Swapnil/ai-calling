@@ -142,19 +142,33 @@ def _no_answer_followup(lead):
 
 
 def _run_due_retries(now):
-    """Re-dial leads whose retry window has arrived."""
+    """Re-dial leads whose retry window has arrived.
+
+    Each lead is CLAIMED atomically (filter().update() clearing next_retry_at) before dialing
+    (Phase 2, 2C): two overlapping passes — beat tick still running when the next fires, or
+    multiple workers — can both read the same due set, but only the one whose UPDATE clears the
+    field dials; the loser's update matches 0 rows and skips. The distributed lock in
+    run_pending is the first line of defense; this claim is the per-row guarantee.
+    """
     from crm.models import Lead
     from crm.services.retell import trigger_outbound_call
+    from tenants import flags
+
+    if not flags.is_enabled("auto_retries"):
+        return 0  # operator kill (Phase 2, 2G) — leads keep next_retry_at for when re-enabled
 
     due = Lead.objects.filter(next_retry_at__lte=now, is_dnc=False, voice_consent=True,
                               is_archived=False)
     dialed = 0
-    for lead in list(due[:10]):  # safety cap per tick
+    for lead in list(due[:10]):  # safety cap per tick; materialized so the in-loop UPDATE can't
+        # re-evaluate the sliced queryset mid-iteration.
         # Atomically CLAIM the lead first so a second scheduler thread / run_scheduler process can't
         # double-dial it: only the updater that flips next_retry_at from due→None proceeds.
-        claimed = Lead.objects.filter(id=lead.id, next_retry_at__lte=now).update(next_retry_at=None)
+        claimed = Lead.objects.filter(id=lead.id, next_retry_at__lte=now).update(
+            next_retry_at=None, updated_at=now)
         if not claimed:
             continue  # another worker already claimed this due lead
+
         try:
             result = trigger_outbound_call(lead, call_type="follow-up")
             logger.info("scheduler: retry dial lead %s → %s", lead.id, result.get("reason"))
@@ -172,6 +186,10 @@ def _send_30min_reminders(now):
     """Email (+SMS) reminder for appointments starting within REMINDER_WINDOW_MIN."""
     from crm.models import Appointment, Message
     from crm.tasks import send_email_task, send_sms_task
+    from tenants import flags
+
+    if not flags.is_enabled("auto_reminders"):
+        return 0  # operator kill (Phase 2, 2G)
 
     window_end = now + timedelta(minutes=REMINDER_WINDOW_MIN)
     upcoming = Appointment.objects.filter(
@@ -294,7 +312,18 @@ def _reconcile_calendar(now):
 # ─────────────────────────── runner ───────────────────────────
 
 def run_pending(now=None) -> dict:
-    """One scheduler pass. Never raises. Returns per-job results for tests/CLI."""
+    """One scheduler pass. Never raises. Returns per-job results for tests/CLI.
+
+    Each job runs under a distributed lock (Phase 2, 2C) so overlapping ticks — a beat tick
+    still running when the next fires, duplicate workers, or the dev relay thread racing a
+    stray beat — never double-run a sweep. A held lock SKIPS the job for this pass (jobs are
+    periodic; the next tick picks it up), preserving the "each job isolated, never raises"
+    semantics. Without Redis the lock is process-local (single-process dev topology).
+    """
+    from django.conf import settings as dj_settings
+
+    from utils.locks import distributed_lock
+
     global _tick_count
     _tick_count += 1
     now = now or timezone.now()
@@ -306,13 +335,19 @@ def run_pending(now=None) -> dict:
         ("reminders_24h", lambda: _send_24h_reminders(now)),
     ):
         try:
-            results[name] = job()
+            with distributed_lock(f"scheduler:{name}", ttl=120) as acquired:
+                results[name] = job() if acquired else "skipped_locked"
         except Exception:
             logger.exception("scheduler job %s failed", name)
             results[name] = "error"
-    if _tick_count % SHEETS_EVERY_TICKS == 1:  # first tick too, then every Nth
+
+    # Sheet sync has ONE owner per topology (ADR-002): with Celery enabled, beat's dedicated
+    # sync_sheets_task (config/celery.py) owns it — running it here too double-imported rows.
+    # The in-tick path remains only for the dev thread topology (no Celery/beat).
+    if not dj_settings.CELERY_ENABLED and _tick_count % SHEETS_EVERY_TICKS == 1:
         try:
-            results["sheets"] = _sync_sheets()
+            with distributed_lock("scheduler:sheets", ttl=240) as acquired:
+                results["sheets"] = _sync_sheets() if acquired else "skipped_locked"
         except Exception:
             logger.exception("scheduler job sheets failed")
             results["sheets"] = "error"

@@ -8,11 +8,20 @@ logger = logging.getLogger(__name__)
 
 
 def _client_ip(request):
+    """Trusted client IP (Phase 2, 2J). X-Forwarded-For is CLIENT-CONTROLLED except for the
+    entries appended by our own proxies — taking the first (leftmost) hop let any caller
+    forge the audit-log IP. With TRUSTED_PROXY_COUNT=N (nginx → 1), the N-th entry from the
+    right is the address our innermost trusted proxy actually saw; with 0 proxies only
+    REMOTE_ADDR is trusted."""
     if request is None:
         return None
-    xff = request.META.get("HTTP_X_FORWARDED_FOR", "")
-    if xff:
-        return xff.split(",")[0].strip()
+    from django.conf import settings
+
+    hops = int(getattr(settings, "TRUSTED_PROXY_COUNT", 0) or 0)
+    if hops > 0:
+        xff = [p.strip() for p in request.META.get("HTTP_X_FORWARDED_FOR", "").split(",") if p.strip()]
+        if len(xff) >= hops:
+            return xff[-hops]
     return request.META.get("REMOTE_ADDR")
 
 

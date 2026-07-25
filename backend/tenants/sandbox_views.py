@@ -82,3 +82,11 @@ def test_end(request):
     if session_id.startswith("webtest:"):
         state.pop(session_id)  # sandbox: discard, no post-call save
     return Response({"ok": True})
+
+
+# Per-surface throttle for the in-browser test agent (Phase 2, 2J): each turn spends OpenAI
+# tokens; the generic user rate is too loose for an abuse loop.
+from rest_framework.throttling import ScopedRateThrottle  # noqa: E402
+
+test_start.cls.throttle_classes = [ScopedRateThrottle]
+test_start.cls.throttle_scope = "test_agent"

@@ -333,14 +333,15 @@ def _event_body(appointment) -> dict:
 def create_meet_event(account, appointment) -> str:
     """Insert the booking into Google Calendar with a Meet link; saves ids on the
     Appointment and returns the meet link ('' on any failure — best-effort, never raises)."""
-    import uuid as _uuid
-
     try:
         creds = _credentials_for(account)
         body = _event_body(appointment)
         body["conferenceData"] = {
             "createRequest": {
-                "requestId": _uuid.uuid4().hex,
+                # STABLE per appointment (Phase 2, 2E): a retry after an ambiguous Google
+                # insert reuses the same requestId, letting Google dedupe the conference
+                # instead of minting a second Meet link (a fresh uuid4 per call did that).
+                "requestId": f"appt-{appointment.pk}",
                 "conferenceSolutionKey": {"type": "hangoutsMeet"},
             }
         }

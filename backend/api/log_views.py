@@ -20,11 +20,24 @@ from tenants.models import AuditLog, SystemLog
 from tenants.utils import tenant_for_user
 
 
+def is_platform_admin(user) -> bool:
+    """The ONE definition of platform-admin for cross-tenant read access (Phase 2, 2H)."""
+    return bool(getattr(user, "is_staff", False))
+
+
 def _scope(request, qs):
-    """Tenant-scope a queryset, or show all tenants for a staff user with ?scope=all."""
+    """Tenant-scope a queryset, or show all tenants for a staff user with ?scope=all.
+
+    The platform-admin bypass is explicit AND audited (Phase 2, 2H): every cross-tenant
+    read lands in the AuditLog so support access is traceable."""
     user = request.user
-    if getattr(user, "is_staff", False) and request.query_params.get("scope") == "all":
+    if is_platform_admin(user) and request.query_params.get("scope") == "all":
+        from tenants import audit
+
         tid = request.query_params.get("tenant_id")
+        audit.log("platform.cross_tenant_view", request=request,
+                  target_type="logs", target_id=tid or "all",
+                  path=request.path)
         if tid:
             try:
                 return qs.filter(tenant_id=int(tid))

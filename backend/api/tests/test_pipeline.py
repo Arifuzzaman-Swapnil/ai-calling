@@ -655,6 +655,24 @@ class HealthWorkersTests(TestCase):
             resp = APIClient().get("/api/health/workers")
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.data["healthy"])
+        # Phase 2 (2K): worker hostnames are staff-only — anonymous probes get the count.
+        self.assertEqual(resp.data["workers"], [])
+        self.assertEqual(resp.data["worker_count"], 1)
+
+    def test_staff_sees_worker_names(self):
+        from unittest.mock import MagicMock, patch
+
+        from django.contrib.auth.models import User
+        from rest_framework.test import APIClient
+
+        staff = User.objects.create_user(username="hw-staff", password="x", is_staff=True)
+        client = APIClient()
+        client.force_authenticate(staff)
+        mock_inspect = MagicMock()
+        mock_inspect.ping.return_value = {"worker1@host": {"ok": "pong"}}
+        with patch("django.conf.settings.CELERY_ENABLED", True), \
+             patch("config.celery.app.control.inspect", return_value=mock_inspect):
+            resp = client.get("/api/health/workers")
         self.assertEqual(resp.data["workers"], ["worker1@host"])
 
 
@@ -675,9 +693,16 @@ class CeleryProductionGuardTests(TestCase):
         env["CELERY_ENABLED"] = celery_enabled
         # Force-set (not setdefault): the inherited environment may carry the literal
         # dev-insecure defaults these settings.py guards reject in production, which would
-        # make this test fail for the wrong reason.
-        env["DJANGO_SECRET_KEY"] = "test-secret-key-not-the-dev-insecure-default-value"
+        # make this test fail for the wrong reason. Provide a COMPLETE, safe production config
+        # so validate_production_config (Phase 2, 2A) passes and only the Celery guard under
+        # test can trip — the secret is long and free of placeholder markers, Postgres is set,
+        # hosts/CORS are real, and local media is acknowledged.
+        env["DJANGO_SECRET_KEY"] = "prod-" + "z" * 55
         env["FIELD_ENCRYPTION_KEY"] = "wsGnUDknEMIqyOXUmrY6kuR0oJY9tXrPsqZ12AmNzp0="
+        env["DATABASE_URL"] = "postgres://u:p@localhost:5432/db"
+        env["DJANGO_ALLOWED_HOSTS"] = "api.example.com"
+        env["CORS_ALLOWED_ORIGINS"] = "https://app.example.com"
+        env["ALLOW_LOCAL_MEDIA"] = "True"
         return subprocess.run(
             [sys.executable, "-c", "import django; django.setup()"],
             cwd=backend_dir, env=env, capture_output=True, text=True, timeout=30,
@@ -1415,18 +1440,35 @@ class SampleTwimlInjectionTests(TestCase):
         self.assertEqual(say.text, "Tom & Jerry <hi>")  # round-trips as data
 
     def test_unknown_voice_does_not_trigger_telnyx_recording(self):
-        """Pins validate-before-side-effect: an unsigned request must not buy an
-        authenticated call to the carrier's API just by naming a call_sid."""
+        """Pins validate-before-side-effect: an unknown voice must not buy an authenticated
+        call to the carrier's API just by naming a call_sid."""
         from unittest.mock import patch
-
-        from tenants.voices import VALID_IDS
 
         with patch("api.views._start_sample_recording") as mock_rec:
             self.client.get(self.URL, {"voice": self.EVIL, "call_sid": "CA123"})
             mock_rec.assert_not_called()
 
-        with patch("api.views._start_sample_recording") as mock_rec:
-            self.client.get(self.URL, {"voice": sorted(VALID_IDS)[0], "call_sid": "CA123"})
+    def test_recording_requires_verified_telnyx_signature(self):
+        """Even a KNOWN voice must not arm a Telnyx recording on the supplied call_sid unless
+        the request is a genuinely Telnyx-signed fetch — the endpoint is public. The TwiML
+        itself is still returned either way so a legit announcement is never dropped."""
+        from unittest.mock import patch
+
+        from tenants.voices import VALID_IDS
+
+        vid = sorted(VALID_IDS)[0]
+
+        # Unsigned / invalid signature → side effect skipped, TwiML still served.
+        with patch("api.views._start_sample_recording") as mock_rec, \
+                patch("api.views.verify_telnyx_webhook", return_value=False):
+            resp = self.client.get(self.URL, {"voice": vid, "call_sid": "CA123"})
+            mock_rec.assert_not_called()
+            self.assertIn("<Say", resp.content.decode())
+
+        # Verified Telnyx fetch → recording fires.
+        with patch("api.views._start_sample_recording") as mock_rec, \
+                patch("api.views.verify_telnyx_webhook", return_value=True):
+            self.client.get(self.URL, {"voice": vid, "call_sid": "CA123"})
             mock_rec.assert_called_once_with("CA123")
 
 
@@ -1505,12 +1547,18 @@ class RecordingHardeningTests(TestCase):
                                            call_type="qualify", status="ended")
 
     def _mock_response(self, content=b"audio-bytes", ctype="audio/mpeg"):
+        """Mock supporting BOTH the legacy .content path and the Phase 2 (2D) streaming path
+        (context manager + iter_content)."""
         from unittest.mock import MagicMock
 
         resp = MagicMock()
         resp.content = content
         resp.headers = {"Content-Type": ctype}
         resp.raise_for_status = MagicMock()
+        resp.iter_content = lambda chunk_size=8192: iter(
+            [content[i:i + chunk_size] for i in range(0, len(content), chunk_size)])
+        resp.__enter__ = MagicMock(return_value=resp)
+        resp.__exit__ = MagicMock(return_value=False)
         return resp
 
     def test_store_success_records_checksum(self):
@@ -1524,9 +1572,11 @@ class RecordingHardeningTests(TestCase):
             ok = store_recording(self.call, "https://example.com/rec.mp3")
         self.assertTrue(ok)
         self.call.refresh_from_db()
-        self.assertEqual(self.call.recording_status, "ready")
+        # Phase 2 (2D): completion is "verified" — the stored object was re-read + re-hashed.
+        self.assertEqual(self.call.recording_status, "verified")
         self.assertEqual(self.call.recording_sha256, hashlib.sha256(body).hexdigest())
         self.assertTrue(self.call.recording_file)
+        self.assertIsNotNone(self.call.recording_expires_at)
 
     def test_duplicate_webhook_produces_one_file(self):
         from unittest.mock import patch
@@ -1590,12 +1640,18 @@ class RecordingHardeningTests(TestCase):
         with patch("voice.recording.requests.get", return_value=self._mock_response(b"new")):
             store_recording(fresh, "https://example.com/new.mp3")
 
+        # Backdate the old call's stamped expiry too (store_recording now stamps
+        # recording_expires_at at store time — Phase 2, 2D).
+        CallLog.objects.filter(id=self.call.id).update(
+            recording_expires_at=timezone.now() - td(days=1))
+
         purged = purge_expired_recordings(retention_days=90)
         self.assertEqual(purged, 1)
         self.call.refresh_from_db(); fresh.refresh_from_db()
         self.assertEqual(self.call.recording_status, "expired")
+        self.assertIsNotNone(self.call.recording_deleted_at)
         self.assertFalse(self.call.recording_file)
-        self.assertEqual(fresh.recording_status, "ready")
+        self.assertEqual(fresh.recording_status, "verified")
         self.assertTrue(fresh.recording_file)
 
     def test_range_request_returns_partial_content(self):

@@ -12,8 +12,10 @@ from .models import (
     Appointment,
     CallLog,
     Consent,
+    DeadLetter,
     GoogleAccount,
     GoogleCalendarEvent,
+    IdempotencyRecord,
     KnowledgeChunk,
     Lead,
     Message,
@@ -221,10 +223,18 @@ class ConsentAdmin(admin.ModelAdmin):
 
 @admin.register(SheetSource)
 class SheetSourceAdmin(admin.ModelAdmin):
-    list_display = ("name", "worksheet", "auto_call", "enabled", "last_row", "last_synced")
+    list_display = ("name", "worksheet", "auto_call", "enabled", "last_row", "last_synced",
+                    "service_account_configured")
     list_filter = ("enabled", "auto_call")
-    readonly_fields = ("last_row", "last_synced", "created_at")
+    # Never render the decrypted service-account JSON (Phase 2, 2I) — status boolean only.
+    # Replacing the credential is done by pasting a new one via the dashboard/API.
+    exclude = ("service_account_json",)
+    readonly_fields = ("service_account_configured", "last_row", "last_synced", "created_at")
     actions = ["action_sync_now"]
+
+    @admin.display(boolean=True, description="Service account configured")
+    def service_account_configured(self, obj):
+        return bool(obj.service_account_json)
 
     @admin.action(description="Sync now (import new rows → optional AI call)")
     def action_sync_now(self, request, queryset):
@@ -278,8 +288,15 @@ class GoogleAccountAdmin(admin.ModelAdmin):
     list_display = ("email", "user", "tenant", "sync_enabled", "last_synced", "connected_at")
     list_filter = ("sync_enabled", "tenant")
     search_fields = ("email",)
-    readonly_fields = ("access_token", "refresh_token", "token_expiry", "scopes",
+    # Secrets never rendered (Phase 2, 2I): "readonly" still DISPLAYS the decrypted value —
+    # exclude the token fields entirely and show configured-status booleans instead.
+    exclude = ("access_token", "refresh_token")
+    readonly_fields = ("tokens_configured", "token_expiry", "scopes",
                        "last_synced", "last_error", "connected_at")
+
+    @admin.display(boolean=True, description="OAuth tokens stored")
+    def tokens_configured(self, obj):
+        return bool(obj.access_token or obj.refresh_token)
 
 
 @admin.register(GoogleCalendarEvent)
@@ -291,3 +308,38 @@ class GoogleCalendarEventAdmin(admin.ModelAdmin):
 
     def has_add_permission(self, request):
         return False  # imported from Google Calendar
+
+
+@admin.register(DeadLetter)
+class DeadLetterAdmin(admin.ModelAdmin):
+    """Dead-letter visibility (Phase 2, 2F): searchable, tenant-scoped, correlated to an
+    error code. Replay/discard via `manage.py replay_dead_letters` (authorized, logged) —
+    not via admin edits."""
+    list_display = ("task_name", "status", "error_code", "tenant", "correlation_id",
+                    "created_at", "replayed_at")
+    list_filter = ("status", "task_name", "tenant")
+    search_fields = ("task_name", "error_code", "error_message", "correlation_id")
+    date_hierarchy = "created_at"
+    readonly_fields = [f.name for f in DeadLetter._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+
+@admin.register(IdempotencyRecord)
+class IdempotencyRecordAdmin(admin.ModelAdmin):
+    """Duplicate-prevention ledger visibility (Phase 2, 2E): ops can see per-operation
+    duplicate/replay activity, find stuck PROCESSING leases, and inspect stored results.
+    Read-only — repairs go through the authorized management commands, not hand-edits."""
+    list_display = ("operation", "idempotency_key", "status", "tenant", "result_type",
+                    "result_id", "response_code", "created_at", "locked_until", "expires_at")
+    list_filter = ("operation", "status", "tenant")
+    search_fields = ("idempotency_key", "result_id", "error_code")
+    date_hierarchy = "created_at"
+    readonly_fields = [f.name for f in IdempotencyRecord._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False

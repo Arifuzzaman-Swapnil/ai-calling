@@ -30,10 +30,12 @@ app = FastAPI()
 
 @app.on_event("startup")
 async def _start_scheduler():
-    """The relay is the long-lived process, so it hosts the DB-driven scheduler
-    (no-answer retries, 30-min reminders, Google Sheet polling). Disable with
-    SCHEDULER_ENABLED=False (e.g. when running `manage.py run_scheduler` separately)."""
-    if os.environ.get("SCHEDULER_ENABLED", "true").lower() in ("1", "true", "yes"):
+    """Dev-only in-process scheduler thread (no-answer retries, 30-min reminders, sheet
+    polling). OPT-IN via SCHEDULER_ENABLED=true (ADR-002, Phase 2 2C): Celery Beat is the
+    authoritative scheduler in staging/production, and the old default-on here meant a relay
+    started without the env var silently double-ran every sweep alongside Beat. Dev keeps the
+    thread by setting SCHEDULER_ENABLED=true in .env (the .env.example default)."""
+    if os.environ.get("SCHEDULER_ENABLED", "false").lower() in ("1", "true", "yes"):
         from crm.services import scheduler
 
         await asyncio.to_thread(scheduler.start_background)
@@ -42,6 +44,11 @@ async def _start_scheduler():
 def _wss_url() -> str:
     base = settings.VOICE["PUBLIC_BASE"].rstrip("/")
     return base.replace("https://", "wss://").replace("http://", "ws://") + "/voice/relay"
+
+
+def _wss_realtime_url() -> str:
+    base = settings.VOICE["PUBLIC_BASE"].rstrip("/")
+    return base.replace("https://", "wss://").replace("http://", "ws://") + "/voice/relay-realtime"
 
 
 def _tenant_for_number(to_number: str):
@@ -187,6 +194,27 @@ def _twiml(lead_id, tenant_id, to_number="", provider="twilio", from_number="",
     return xml, lead_id, (tenant.id if tenant is not None else None)
 
 
+def _stream_twiml(lead_id, tenant_id, provider="twilio") -> str:
+    """Media-stream markup for REALTIME (speech-to-speech) mode: <Connect><Stream> to the
+    /voice/relay-realtime WS instead of <ConversationRelay>. voice/realtime.py resolves the
+    tenant/lead/prompt/voice from these <Parameter>s (they surface as the media `start` event's
+    customParameters), so — unlike _twiml — no greeting/voice is baked into the markup here.
+    Works for both Twilio (TwiML) and Telnyx (TeXML): both accept <Stream> under <Connect>."""
+    if provider not in ("twilio", "telnyx"):
+        provider = settings.VOICE.get("PROVIDER", "twilio")
+    params = f'<Parameter name="provider" value={quoteattr(provider)}/>'
+    if lead_id:
+        params += f'<Parameter name="lead_id" value={quoteattr(str(lead_id))}/>'
+    if tenant_id:
+        params += f'<Parameter name="tenant_id" value={quoteattr(str(tenant_id))}/>'
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<Response><Connect><Stream url="{_wss_realtime_url()}">'
+        f"{params}"
+        "</Stream></Connect></Response>"
+    )
+
+
 @app.api_route("/voice/twiml", methods=["GET", "POST"])
 async def twiml(request: Request):
     """TwiML/TeXML that connects the call to ConversationRelay. Outbound passes
@@ -255,9 +283,43 @@ async def twiml(request: Request):
     return Response(content=xml, media_type="text/xml")
 
 
+@app.api_route("/voice/twiml-realtime", methods=["GET", "POST"])
+async def twiml_realtime(request: Request):
+    """Media-stream TwiML/TeXML that bridges the call to the OpenAI Realtime API (speech-to-
+    speech) instead of ConversationRelay. Opt-in and non-breaking: the outbound dialer keeps
+    using /voice/twiml; dialing here (or pointing an inbound number's webhook at it) runs the
+    call in realtime mode. Same query params as /voice/twiml (lead_id, tenant_id, provider)."""
+    lead_id = request.query_params.get("lead_id")
+    tenant_id = request.query_params.get("tenant_id")
+    provider = request.query_params.get("provider") or settings.VOICE.get("PROVIDER", "twilio")
+    xml = _stream_twiml(lead_id, tenant_id, provider)
+    return Response(content=xml, media_type="text/xml")
+
+
+@app.websocket("/voice/relay-realtime")
+async def relay_realtime(ws: WebSocket):
+    """OpenAI Realtime (speech-to-speech) media-stream bridge — see voice/realtime.py."""
+    from voice import realtime
+
+    await realtime.handle_stream(ws)
+
+
 @app.get("/voice/health")
 async def health():
     return {"status": "ok", "wss": _wss_url()}
+
+
+@app.get("/voice/meta")
+async def meta():
+    """Release identity (Phase 2, 2M). The deploy smoke asserts this git_sha equals
+    /api/meta's — Django and the relay share the voice/TwiML contract and must never run
+    from different builds."""
+    return {
+        "service": "relay",
+        "environment": os.environ.get("DJANGO_ENV", "local"),
+        "git_sha": os.environ.get("GIT_SHA", ""),
+        "build_time": os.environ.get("BUILD_TIME", ""),
+    }
 
 
 def _handoff_twiml(handoff_raw: str) -> str:
@@ -344,11 +406,13 @@ async def sample_twiml(request: Request):
     voice, then hang up. Lives on the relay (not the Django API) because in a typical
     single-tunnel dev setup only VOICE_PUBLIC_BASE is exposed — see api.views.sample_twiml
     for the Django-side twin, used if PUBLIC_BASE_URL is separately tunneled."""
+    from api.auth import verify_telnyx_signature
     from voice.twiml_safe import SAFE_HANGUP, is_known_voice, sample_twiml_xml
 
     voice = request.query_params.get("voice", "")
     text = request.query_params.get("text", "Hello.")
     call_sid = request.query_params.get("call_sid", "")
+    raw_body = await request.body()  # read once, before .form() consumes the stream
     if not call_sid:
         try:
             form = await request.form()
@@ -358,8 +422,17 @@ async def sample_twiml(request: Request):
     # Validate before the Telnyx side effect — see the Django twin in api.views.
     if not is_known_voice(voice):
         return Response(content=SAFE_HANGUP, media_type="text/xml")
-    if call_sid:
+    # Only a genuinely Telnyx-signed fetch may arm recording on the supplied call_sid.
+    signed = verify_telnyx_signature(
+        request.headers.get("telnyx-signature-ed25519", ""),
+        request.headers.get("telnyx-timestamp", ""),
+        raw_body,
+    )
+    if call_sid and signed:
         await asyncio.to_thread(_start_sample_recording, call_sid)
+    elif call_sid:
+        logger.warning("sample_twiml(relay): unsigned/invalid request — skipping recording for %r",
+                       call_sid[:80])
     return Response(content=sample_twiml_xml(voice, text), media_type="text/xml")
 
 

@@ -4,7 +4,13 @@ from api import billing, dashboard_views, log_views, views
 
 urlpatterns = [
     path("health", views.health, name="health"),
+    # Liveness / readiness / dependency split (Phase 2, 2K). /api/health stays the stable
+    # liveness alias for existing probes.
+    path("health/live", views.health_live, name="health-live"),
+    path("health/ready", views.health_ready, name="health-ready"),
+    path("health/dependencies", views.health_dependencies, name="health-dependencies"),
     path("health/workers", views.health_workers, name="health-workers"),
+    path("meta", views.meta, name="meta"),  # release identity (Phase 2, 2M)
 
     # ── Retell / intake (write) ──
     path("leads/intake", views.leads_intake, name="leads-intake"),

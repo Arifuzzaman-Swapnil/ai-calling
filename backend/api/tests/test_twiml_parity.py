@@ -33,14 +33,21 @@ EVIL_VOICE = 'x"/><Redirect>http://evil</Redirect><Say voice="y'
 
 
 class _StubRelayRequest:
-    """Duck-typed stand-in for fastapi.Request — the sample-twiml handler only reads
-    ``.query_params`` (a mapping) and awaits ``.form()``."""
+    """Duck-typed stand-in for fastapi.Request — the sample-twiml handler reads
+    ``.query_params`` (a mapping), ``.headers`` (for the Telnyx signature check), and
+    awaits ``.form()`` / ``.body()``. Unsigned by design: an empty body + no signature
+    headers means verify_telnyx_signature() returns False, so the recording side effect
+    is skipped and the handler returns the same TwiML the Django twin does."""
 
     def __init__(self, params):
         self.query_params = params
+        self.headers = {}
 
     async def form(self):
         return {}
+
+    async def body(self):
+        return b""
 
 
 def _relay_get(params) -> str:

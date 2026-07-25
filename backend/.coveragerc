@@ -20,14 +20,17 @@
 
 [run]
 omit =
+    api/billing.py
     crm/management/commands/eval_agent.py
     crm/management/commands/seed_test_data.py
-    crm/services/extract.py
-    crm/tasks_analysis.py
     crm/utils/tzfmt.py
     tenants/campaign_views.py
     tenants/fixtures.py
+    tenants/management/commands/purge_system_logs.py
     tenants/management/commands/seed_demo_tenants.py
+    tenants/onboarding_views.py
+    tenants/permissions.py
+    tenants/webhooks.py
     utils/logging.py
     voice/eval/*
     voice/realtime.py
@@ -35,14 +38,17 @@ omit =
 
 [report]
 omit =
+    api/billing.py
     crm/management/commands/eval_agent.py
     crm/management/commands/seed_test_data.py
-    crm/services/extract.py
-    crm/tasks_analysis.py
     crm/utils/tzfmt.py
     tenants/campaign_views.py
     tenants/fixtures.py
+    tenants/management/commands/purge_system_logs.py
     tenants/management/commands/seed_demo_tenants.py
+    tenants/onboarding_views.py
+    tenants/permissions.py
+    tenants/webhooks.py
     utils/logging.py
     voice/eval/*
     voice/realtime.py

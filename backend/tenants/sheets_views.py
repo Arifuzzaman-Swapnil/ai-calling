@@ -123,6 +123,15 @@ def sheet_sync(request, pk):
         from crm.services.sheets_sync import sync_source
 
         result = sync_source(source)
-    except Exception as exc:
-        return Response({"error": f"Sync failed: {exc}"}, status=status.HTTP_400_BAD_REQUEST)
+    except Exception:
+        # Redacted (Phase 2, 2F): Google API error detail stays in server logs.
+        import logging as _logging
+
+        from utils.correlation import get_correlation_id
+
+        cid = get_correlation_id()
+        _logging.getLogger(__name__).exception(
+            "Sheet sync failed for source %s (correlation_id=%s)", source.id, cid)
+        return Response({"error": "Sync failed — see logs", "correlation_id": cid},
+                        status=status.HTTP_400_BAD_REQUEST)
     return Response({**result, **_payload(tenant)})

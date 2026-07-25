@@ -67,13 +67,21 @@ def start_outbound_call(lead, call_type: str = "qualify", brain: str = "") -> di
             from_=from_number,
             url=f"{base}/voice/twiml?lead_id={lead.id}{tenant_q}{brain_q}",
         )
-    except Exception as exc:
-        logger.exception("Twilio call creation failed for lead %s", lead.id)
+    except Exception:
+        # Redacted (Phase 2, 2F): raw provider error text (URLs, SIDs, payload fragments)
+        # stays in the server logs under this correlation id — never in API responses or
+        # user-visible CallLog fields.
+        from utils.correlation import get_correlation_id
+
+        cid = get_correlation_id()
+        logger.exception("Twilio call creation failed for lead %s (correlation_id=%s)",
+                         lead.id, cid)
         CallLog.objects.create(
             tenant=tenant, lead=lead, call_type=call_type, status="failed",
-            summary=f"Twilio error: {exc}",
+            summary=f"Twilio error — call could not be placed (ref {cid[:12]})",
         )
-        return {"started": False, "reason": f"twilio error: {exc}"}
+        return {"started": False, "reason": "twilio error: call could not be placed",
+                "correlation_id": cid}
 
     sid = getattr(call, "sid", "") or ""
     try:
@@ -87,7 +95,7 @@ def start_outbound_call(lead, call_type: str = "qualify", brain: str = "") -> di
                                       script=call_script,
                                       brain_provider=bres["provider"], brain_model=bres["model"],
                                       brain_selection_source=bres["source"], voice_runtime=bres["runtime"])
-    usage.record(tenant, "call", 1, call_log=call_log)
+    usage.record(tenant, "call", 1, call_log=call_log, external_ref=f"call:{call_log.id}")
     from tenants import audit
 
     audit.log("call.started", tenant=tenant, target_type="lead", target_id=lead.id,

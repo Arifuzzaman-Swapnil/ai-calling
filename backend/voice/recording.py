@@ -212,17 +212,17 @@ def fetch_for_session(call_sid: str, lead_id=None) -> None:
 from celery import shared_task  # noqa: E402
 
 
-@shared_task(bind=True, max_retries=3, default_retry_delay=10)
+@shared_task(bind=True, max_retries=3, retry_backoff=True, retry_jitter=True)
 def start_telnyx_recording_task(self, call_sid: str, lead_id=None, tenant_id=None, account_sid_hint: str = ""):
     start_telnyx_recording(call_sid, lead_id, tenant_id=tenant_id, account_sid_hint=account_sid_hint)
 
 
-@shared_task(bind=True, max_retries=3, default_retry_delay=10)
+@shared_task(bind=True, max_retries=3, retry_backoff=True, retry_jitter=True)
 def fetch_telnyx_recording_task(self, call_sid: str, lead_id=None, timeout_s: int = 60, tenant_id=None):
     fetch_telnyx_recording(call_sid, lead_id=lead_id, timeout_s=timeout_s, tenant_id=tenant_id)
 
 
-@shared_task(bind=True, max_retries=3, default_retry_delay=10)
+@shared_task(bind=True, max_retries=3, retry_backoff=True, retry_jitter=True)
 def fetch_for_session_task(self, call_sid: str, lead_id=None):
     fetch_for_session(call_sid, lead_id=lead_id)
 
@@ -234,81 +234,167 @@ def purge_expired_recordings_task():
 
 
 def store_recording(call_log, download_url: str, auth=None, headers=None) -> bool:
-    """Download a finished recording, validate it, and attach it to `call_log`. Returns
-    True on success. Never raises — webhook handlers must still 200 so the carrier
-    doesn't retry forever.
+    """Download a finished recording, validate it, store it privately, VERIFY the stored
+    object, and attach it to `call_log`. Returns True on success. Never raises — webhook
+    handlers must still 200 so the carrier doesn't retry forever.
 
-    Hardening (Part P1.10):
-    - Idempotent: a duplicate carrier webhook (redelivery, both the callback AND the
-      post-hangup poll racing) hits the recording_file guard and produces ONE file.
-    - Size-capped (RECORDING_MAX_MB) and content-type-sanity-checked (audio/* or
-      octet-stream) so a wrong/hostile URL can't fill the disk or store an HTML error
-      page as a "recording".
-    - A sha256 of the stored bytes goes on CallLog.recording_sha256 for later integrity
-      checks (e.g. after a storage migration)."""
+    Lifecycle (Phase 2, 2D): pending → stored → verified (failure: failed / expired /
+    deleted). "pending" doubles as the provider_pending/download_pending phase — it is the
+    exact token the frontend's processing spinner keys on. "verified" means the stored bytes
+    were re-read and their sha256 matched the download's ("ready" is the pre-2D legacy value,
+    still honored by the purge/serving paths).
+
+    Hardening (Part P1.10 + Phase 2 2D/2E):
+    - Idempotent TWO ways: the recording_file guard (cheap, legacy) plus an IdempotencyRecord
+      lease ("recording:store") that makes the check-then-act atomic — the callback and the
+      post-hangup poll racing concurrently can no longer both pass the file check.
+    - STREAMED to a temp file (no 100MB body buffered in RAM), size-capped during the stream,
+      content-type-sanity-checked, sha256 computed while streaming.
+    - Post-upload verification: the stored object is re-opened and re-hashed; a mismatch (torn
+      write, storage failure) marks "failed" instead of silently serving corrupt audio.
+    - Retention stamped at store time (recording_expires_at) so purge is driven by explicit
+      metadata, not recomputed heuristics.
+    """
     import hashlib
+    import os
+    import tempfile
+    from datetime import timedelta
     from urllib.parse import urlparse
 
     from django.conf import settings as dj_settings
-    from django.core.files.base import ContentFile
+    from django.core.files import File
+    from django.utils import timezone as djtz
+
+    from crm.services import idempotency
 
     if call_log.recording_file:
         logger.info("CallLog %s already has a recording — skipping duplicate store", call_log.pk)
         return True
 
-    max_bytes = int(getattr(dj_settings, "RECORDING_MAX_MB", 100)) * 1024 * 1024
-    try:
-        resp = requests.get(download_url, auth=auth, headers=headers, timeout=30)
-        resp.raise_for_status()
+    acq = idempotency.acquire("recording:store", f"cl{call_log.pk}", tenant=call_log.tenant,
+                              lease_seconds=300, ttl_days=2)
+    if acq.replay:
+        return bool((acq.response or {}).get("stored"))
+    if acq.in_progress:
+        logger.info("CallLog %s recording store already in progress — skipping", call_log.pk)
+        return False
+    # acq.proceed (or fail-open on ledger trouble) → do the work.
 
-        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        if ctype and not (ctype.startswith("audio/") or ctype == "application/octet-stream"):
-            raise ValueError(f"unexpected content-type {ctype!r} for a recording")
-        if len(resp.content) > max_bytes:
-            raise ValueError(f"recording too large ({len(resp.content)} bytes > {max_bytes})")
-        if not resp.content:
+    # SSRF guard (Phase 2, 2J): the download URL arrives via carrier webhook/API — even
+    # signature-verified, never fetch a URL that resolves to private/loopback/metadata space.
+    try:
+        from voice.url_guard import is_safe_public_url
+
+        safe, reason = is_safe_public_url(download_url)
+        if not safe:
+            logger.error("SECURITY: refusing recording download for CallLog %s — %s",
+                         call_log.pk, reason)
+            call_log.recording_status = "failed"
+            call_log.save(update_fields=["recording_status"])
+            idempotency.mark_failed(acq.record, error_code="UNSAFE_URL", retryable=False)
+            return False
+    except ImportError:  # pragma: no cover
+        pass
+
+    max_bytes = int(getattr(dj_settings, "RECORDING_MAX_MB", 100)) * 1024 * 1024
+    tmp_path = None
+    try:
+        digest = hashlib.sha256()
+        received = 0
+        with requests.get(download_url, auth=auth, headers=headers, timeout=30,
+                          stream=True) as resp:
+            resp.raise_for_status()
+            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype and not (ctype.startswith("audio/") or ctype == "application/octet-stream"):
+                raise ValueError(f"unexpected content-type {ctype!r} for a recording")
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
+                tmp_path = tmp.name
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if not chunk:
+                        continue
+                    received += len(chunk)
+                    if received > max_bytes:
+                        raise ValueError(f"recording too large (> {max_bytes} bytes)")
+                    digest.update(chunk)
+                    tmp.write(chunk)
+        if not received:
             raise ValueError("empty recording body")
 
+        expected_sha = digest.hexdigest()
         # Name the file by its real format — Telnyx auto-recordings are .wav; the compat/native
-        # paths can hand back .mp3. The browser player decodes by content, but a correct
+        # paths can hand back .mp3. The player decodes by content regardless, but a correct
         # extension keeps the download button honest.
         ext = "wav" if urlparse(download_url).path.lower().endswith(".wav") else "mp3"
-        call_log.recording_sha256 = hashlib.sha256(resp.content).hexdigest()
-        call_log.recording_file.save(f"{call_log.pk}.{ext}", ContentFile(resp.content), save=False)
-        call_log.recording_status = "ready"
-        call_log.save(update_fields=["recording_file", "recording_status", "recording_sha256"])
+        with open(tmp_path, "rb") as fh:
+            call_log.recording_file.save(f"{call_log.pk}.{ext}", File(fh), save=False)
+        call_log.recording_sha256 = expected_sha
+        call_log.recording_status = "stored"
+        call_log.recording_expires_at = djtz.now() + timedelta(
+            days=int(getattr(dj_settings, "RECORDING_RETENTION_DAYS", 90)))
+        call_log.save(update_fields=["recording_file", "recording_status",
+                                     "recording_sha256", "recording_expires_at"])
+
+        # Object verification: re-read what storage actually persisted and re-hash it.
+        verify = hashlib.sha256()
+        with call_log.recording_file.open("rb") as stored:
+            for chunk in iter(lambda: stored.read(1024 * 256), b""):
+                verify.update(chunk)
+        if verify.hexdigest() != expected_sha:
+            raise ValueError("stored object hash mismatch — storage write not verified")
+        call_log.recording_status = "verified"
+        call_log.save(update_fields=["recording_status"])
+
+        idempotency.mark_succeeded(acq.record, payload={"stored": True},
+                                   result_type="call_log", result_id=call_log.pk)
         return True
     except Exception:
         logger.exception("Recording download failed for CallLog %s", call_log.pk)
         call_log.recording_status = "failed"
         call_log.save(update_fields=["recording_status"])
+        idempotency.mark_failed(acq.record, error_code="RECORDING_STORE_FAILED", retryable=True)
         return False
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def purge_expired_recordings(retention_days: int | None = None) -> int:
-    """Delete recording files older than the retention window (Part P1.10). The CallLog
-    row itself (transcript, summary, metadata) is kept — only the audio is removed, with
-    recording_status flipped to "expired" so the UI explains why playback is gone.
-    Returns the number of recordings purged."""
+    """Delete recording files past their retention window (Part P1.10 / Phase 2 2D). The
+    CallLog row itself (transcript, summary, metadata) is kept — only the audio is removed,
+    with recording_status flipped to "expired" and recording_deleted_at stamped so the UI
+    explains why playback is gone and audits can see when the audio left the system.
+
+    Retention source of truth: recording_expires_at when stamped (2D store path); rows from
+    before that field existed fall back to created_at + retention. Covers the new
+    stored/verified states and the legacy "ready". Returns the number purged."""
     from datetime import timedelta
 
     from django.conf import settings as dj_settings
+    from django.db.models import Q
     from django.utils import timezone as djtz
 
     from crm.models import CallLog
 
     days = retention_days if retention_days is not None else int(
         getattr(dj_settings, "RECORDING_RETENTION_DAYS", 90))
-    cutoff = djtz.now() - timedelta(days=days)
+    now = djtz.now()
+    cutoff = now - timedelta(days=days)
     purged = 0
-    qs = (CallLog.objects.filter(recording_status="ready", created_at__lt=cutoff)
+    qs = (CallLog.objects.filter(recording_status__in=["ready", "stored", "verified"])
+          .filter(Q(recording_expires_at__lt=now)
+                  | Q(recording_expires_at__isnull=True, created_at__lt=cutoff))
           .exclude(recording_file=""))
     for call_log in qs.iterator():
         try:
             call_log.recording_file.delete(save=False)
             call_log.recording_file = ""
             call_log.recording_status = "expired"
-            call_log.save(update_fields=["recording_file", "recording_status"])
+            call_log.recording_deleted_at = now
+            call_log.save(update_fields=["recording_file", "recording_status",
+                                         "recording_deleted_at"])
             purged += 1
         except Exception:
             logger.exception("Failed to purge recording for CallLog %s", call_log.pk)
