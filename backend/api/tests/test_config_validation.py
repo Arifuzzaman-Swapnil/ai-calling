@@ -52,6 +52,12 @@ class ProductionConfigValidationTests(SimpleTestCase):
         problems, _ = validate_production_config(_safe_cfg(ALLOW_LOCAL_MEDIA=False))
         self.assertTrue(any("Protected media" in p for p in problems))
 
+    def test_unverified_twilio_webhooks_rejected_outside_local(self):
+        """S0-4: the dev-only bypass for unsigned Twilio callbacks must not reach a deploy."""
+        cfg = _safe_cfg(ALLOW_UNVERIFIED_TWILIO_WEBHOOKS=True)
+        problems, _ = validate_production_config(cfg)
+        self.assertTrue(any("ALLOW_UNVERIFIED_TWILIO_WEBHOOKS" in p for p in problems))
+
     def test_private_s3_storage_satisfies_media_guard(self):
         cfg = _safe_cfg(
             ALLOW_LOCAL_MEDIA=False,

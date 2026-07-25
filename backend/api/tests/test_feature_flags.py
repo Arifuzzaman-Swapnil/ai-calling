@@ -181,14 +181,19 @@ class StaffFlagApiTests(TestCase):
         self.assertFalse(flags.is_enabled("messaging"))
 
     def test_suppress_number_add_and_remove(self):
+        from crm.utils.dedupe import phone_hash
+
         t = _tenant("supp")
         resp = self.client_api.post("/api/admin/suppress-number",
                                     {"phone": "+15550509999", "tenant_slug": "supp"},
                                     format="json")
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(SuppressedNumber.is_suppressed("+15550509999", tenant=t))
+        # Phase 3, P3-03: removal now requires the row's 12-char hash prefix as `confirm`
+        # (un-suppressing is the higher-risk direction — it puts a number back in service).
         resp = self.client_api.delete("/api/admin/suppress-number",
-                                      {"phone": "+15550509999", "tenant_slug": "supp"},
+                                      {"phone": "+15550509999", "tenant_slug": "supp",
+                                       "confirm": phone_hash("+15550509999")[:12]},
                                       format="json")
         self.assertEqual(resp.status_code, 200)
         self.assertFalse(SuppressedNumber.is_suppressed("+15550509999", tenant=t))

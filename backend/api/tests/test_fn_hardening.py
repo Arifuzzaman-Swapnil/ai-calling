@@ -185,8 +185,44 @@ class ResolveLeadFailClosedTenantTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         lead = Lead.objects.get(phone="+12025550190")
         self.assertEqual(lead.tenant_id, self.tenant.id)
-        self.assertTrue(lead.voice_consent)  # live-on-a-call consent preserved
         self.assertEqual(CallLog.objects.get(lead=lead).tenant_id, self.tenant.id)
+
+    def test_mid_call_created_lead_does_not_self_grant_voice_consent(self):
+        """Phase 3 (defect V3). This assertion was previously inverted — it asserted
+        `voice_consent is True` with the comment "live-on-a-call consent preserved", which
+        pinned the bug in place.
+
+        Being live on an inbound call is NOT consent to be dialled later. voice_consent is
+        the exact gate can_call() reads and the retry sweep dials on, so self-granting it
+        authorized a lead the agent invented mid-call for future outbound marketing. The
+        sibling path (voice/tools.py get_lead) was already fixed this way.
+        """
+        resp = self._post("fn-send-notification", {
+            "call": {"metadata": {"tenant_id": str(self.tenant.id)}},
+            "args": {"phone": "+12025550193", "name": "No Consent", "chat": "hello"},
+        })
+        self.assertEqual(resp.status_code, 200)
+        lead = Lead.objects.get(phone="+12025550193")
+        self.assertFalse(lead.voice_consent)
+
+        # …and the outbound gate actually refuses it, which is the behaviour that matters.
+        from crm.utils.consent import can_call
+
+        allowed, reason = can_call(lead)
+        self.assertFalse(allowed)
+        self.assertIn("consent", reason)
+
+    def test_mid_call_create_writes_a_consent_audit_row(self):
+        """"We never had consent" must be provable, not inferred from a blank column."""
+        from crm.models import Consent
+
+        self._post("fn-send-notification", {
+            "call": {"metadata": {"tenant_id": str(self.tenant.id)}},
+            "args": {"phone": "+12025550194", "chat": "hello"},
+        })
+        lead = Lead.objects.get(phone="+12025550194")
+        row = Consent.objects.get(lead=lead, channel=Consent.Channel.VOICE)
+        self.assertEqual(row.source, "mid-call-create")
 
     def test_inbound_to_number_resolves_tenant_via_phone_number_table(self):
         TenantPhoneNumber.objects.create(tenant=self.tenant, e164="+12025550100")
@@ -219,8 +255,9 @@ class ResolveLeadFailClosedTenantTests(TestCase):
         self.assertEqual(Lead.objects.count(), before)
 
     def test_existing_lead_by_phone_still_resolves_without_tenant_metadata(self):
-        """The fail-closed gate applies only to CREATION — phone lookups of existing
-        leads are unchanged, so live calls to known leads keep working."""
+        """The fail-closed gate applies to CREATION and to lead_id — phone lookups of
+        existing leads are unchanged, so live calls to known leads keep working. The
+        number comes from the carrier, unlike the LLM-supplied lead_id."""
         lead = Lead.objects.create(tenant=self.tenant, phone="+12025550194",
                                    first_name="Exists", voice_consent=True)
         resp = self._post("fn-send-notification", {
@@ -229,3 +266,101 @@ class ResolveLeadFailClosedTenantTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(Lead.objects.filter(phone="+12025550194").count(), 1)
         self.assertTrue(CallLog.objects.filter(lead=lead).exists())
+
+    def test_lead_id_is_ignored_when_no_tenant_can_be_resolved(self):
+        """S0-1: an unscoped id= lookup let a call with thin metadata reach any tenant's
+        lead. Without a resolvable tenant the id must be ignored entirely — falling through
+        to the phone path rather than resolving a stranger's row."""
+        other, _ = _make_tenant("fnother")
+        victim = Lead.objects.create(tenant=other, phone="+12025550197", first_name="Victim")
+        resp = self._post("fn-send-notification", {
+            "args": {"lead_id": victim.id, "chat": "note"},
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(CallLog.objects.filter(lead=victim).exists())
+
+    def test_mid_call_create_refuses_suppressed_number(self):
+        """A purged/DNC number must not return as a clean lead just by calling in."""
+        from crm.models import SuppressedNumber
+        from crm.utils.dedupe import phone_hash
+
+        SuppressedNumber.objects.create(
+            tenant=self.tenant, phone_hash=phone_hash("+12025550196"), reason="purged",
+        )
+        before = Lead.objects.count()
+        resp = self._post("fn-send-notification", {
+            "call": {"metadata": {"tenant_id": str(self.tenant.id)}},
+            "args": {"phone": "+12025550196", "chat": "hi again"},
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(Lead.objects.count(), before)
+
+
+@override_settings(RETELL=_RETELL_OVERRIDE)
+class FnLogCallbackTenantScopingTests(TestCase):
+    """S0-1: fn_log_callback was the one handler doing a raw, unscoped id= lookup and
+    then WRITING to the row it found — a cross-tenant write reachable from a live call,
+    since the LLM supplies lead_id."""
+
+    def setUp(self):
+        self.tenant_a, _ = _make_tenant("fncb-a")
+        self.tenant_b, _ = _make_tenant("fncb-b")
+        self.victim = Lead.objects.create(
+            tenant=self.tenant_b, phone="+12025550210", first_name="Victim",
+            status="new", next_action="",
+        )
+        self.client = APIClient()
+
+    def _post(self, body):
+        return self.client.post(reverse("fn-log-callback"), body, format="json",
+                                HTTP_AUTHORIZATION=f"Bearer {_FN_TOKEN}")
+
+    def test_cannot_touch_another_tenants_lead(self):
+        resp = self._post({
+            "call": {"metadata": {"tenant_id": str(self.tenant_a.id)}},
+            "args": {"lead_id": self.victim.id, "callback_datetime": "2030-01-15T10:00:00",
+                     "reason": "pwned"},
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.victim.refresh_from_db()
+        self.assertEqual(self.victim.status, "new")
+        self.assertEqual(self.victim.next_action, "")
+        self.assertIsNone(self.victim.callback_datetime)
+
+    def test_own_tenant_lead_is_updated(self):
+        mine = Lead.objects.create(tenant=self.tenant_a, phone="+12025550211", status="new")
+        resp = self._post({
+            "call": {"metadata": {"tenant_id": str(self.tenant_a.id)}},
+            "args": {"lead_id": mine.id, "callback_datetime": "2030-01-15T10:00:00",
+                     "reason": "busy now"},
+        })
+        self.assertEqual(resp.status_code, 200)
+        mine.refresh_from_db()
+        self.assertEqual(mine.status, "callback")
+        self.assertIn("busy now", mine.next_action)
+        self.assertIsNotNone(mine.callback_datetime)
+
+    def test_unparseable_datetime_does_not_500(self):
+        """callback_datetime is LLM-supplied free text; it used to be assigned straight
+        to the DateTimeField, raising mid-call."""
+        mine = Lead.objects.create(tenant=self.tenant_a, phone="+12025550212", status="new")
+        resp = self._post({
+            "call": {"metadata": {"tenant_id": str(self.tenant_a.id)}},
+            "args": {"lead_id": mine.id, "callback_datetime": "next tuesday-ish",
+                     "reason": "vague"},
+        })
+        self.assertEqual(resp.status_code, 200)
+        mine.refresh_from_db()
+        self.assertEqual(mine.status, "callback")      # the rest of the update still lands
+        self.assertIsNone(mine.callback_datetime)      # the unusable value is dropped
+
+    def test_writes_audit_row(self):
+        from tenants.models import AuditLog
+
+        mine = Lead.objects.create(tenant=self.tenant_a, phone="+12025550213", status="new")
+        self._post({
+            "call": {"metadata": {"tenant_id": str(self.tenant_a.id)}},
+            "args": {"lead_id": mine.id, "callback_datetime": "2030-01-15T10:00:00"},
+        })
+        self.assertTrue(AuditLog.objects.filter(
+            action="lead.callback_logged", target_id=str(mine.id)).exists())

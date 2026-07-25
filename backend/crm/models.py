@@ -4,12 +4,12 @@ CRM data model = system of record for leads, calls, appointments, messages.
 Maps to the spec appendix §20 (CRM fields) and §12 (lead scoring / dispositions).
 The Django admin built on these models IS the CRM dashboard (replaces Google Sheets).
 """
-import hashlib
 import uuid
 
 from django.conf import settings
 from django.db import models
 
+from crm.utils.dedupe import phone_hash
 from tenants.fields import EncryptedTextField
 
 
@@ -145,6 +145,45 @@ class AppointmentStatus(models.TextChoices):
     COMPLETED = "completed", "Completed"
 
 
+# ─────────────────────────── campaign ───────────────────────────
+
+class Campaign(models.Model):
+    """A named outreach campaign a lead can belong to (roadmap Phase 4).
+
+    Deliberately minimal. `tenants/campaign_views.py` has long imported `Campaign`,
+    `CampaignStep` and `LeadEnrollment` from here — none of which existed, so that module
+    raised on import and was never routed. Phase 4 needs ONE of those three: a campaign
+    dimension to assign AI questions to (P4-09) and to segment question analytics by
+    (P4-21). The multi-step workflow engine the other two implied is not Phase 4 scope, so
+    they stay unbuilt and the views module is trimmed to match reality.
+
+    `trigger_event` is kept as a free-text hint for the future workflow engine; nothing
+    reads it yet.
+    """
+
+    tenant = _tenant_fk("campaigns")
+    name = models.CharField(max_length=120)
+    description = models.TextField(blank=True)
+    trigger_event = models.CharField(max_length=60, blank=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            # Names are how users pick a campaign in the question builder, so they must be
+            # unambiguous within a tenant. Scoped on `tenant` only — which is nullable, so
+            # this intentionally does not constrain not-yet-backfilled rows.
+            models.UniqueConstraint(fields=["tenant", "name"], name="uniq_campaign_name_per_tenant"),
+        ]
+
+    def __str__(self):
+        return self.name
+
+
 # ─────────────────────────── lead ───────────────────────────
 
 class Lead(models.Model):
@@ -178,6 +217,14 @@ class Lead(models.Model):
     listing_url = models.URLField(blank=True)
     utm_source = models.CharField(max_length=120, blank=True)
     utm_campaign = models.CharField(max_length=120, blank=True)
+    # Structured campaign membership (Phase 4). Distinct from `utm_campaign`, which is the raw
+    # ad-network string carried in on the intake URL: this is the tenant-managed Campaign that
+    # AI question assignment (P4-09) and question analytics segmentation (P4-21) key on.
+    # SET_NULL so retiring a campaign never deletes the leads it brought in.
+    campaign = models.ForeignKey(
+        "crm.Campaign", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="leads", db_index=True,
+    )
 
     # qualification (collected on the call) — spec §5
     target_locations = models.CharField(max_length=255, blank=True)
@@ -239,8 +286,18 @@ class Lead(models.Model):
         return f"{name} <{self.phone}> [{self.get_service_interest_display()}]"
 
     def save(self, *args, **kwargs):
-        if self.phone and not self.phone_hash:
-            self.phone_hash = hashlib.sha256(self.phone.encode()).hexdigest()
+        # phone_hash is derived data, so recompute it unconditionally rather than only when
+        # blank (S0-3). Computing it once at create let an edited number keep the ORIGINAL
+        # number's hash, which silently defeats both dedupe (crm.utils.dedupe) and the
+        # SuppressedNumber tombstone lead_purge writes — a purged DNC number whose lead had
+        # been edited stayed re-dialable, because the tombstone hashed the wrong number.
+        if self.phone:
+            self.phone_hash = phone_hash(self.phone)
+            fields = kwargs.get("update_fields")
+            # A save(update_fields=["phone"]) would otherwise persist the number without the
+            # recomputed hash, making the fix a no-op on exactly the path that needs it.
+            if fields is not None and "phone" in fields and "phone_hash" not in fields:
+                kwargs["update_fields"] = list(fields) + ["phone_hash"]
         super().save(*args, **kwargs)
 
     @property
@@ -287,10 +344,26 @@ class SuppressedNumber(models.Model):
     hash Lead.phone_hash uses; the raw number is deliberately NOT stored (the purge's
     whole point is removing the PII)."""
 
+    class Source(models.TextChoices):
+        """How the row got here. Phase 3, P3-03: the automated purge path writes rows with
+        no user, so `created_by=None` alone can't distinguish "an operator did this" from
+        "the system did this" — which is exactly what an operator needs to know before
+        deciding whether removing a suppression is safe."""
+        OPERATOR = "operator", "Operator"
+        LEAD_PURGE = "lead_purge", "Lead purge"
+        COMPLAINT = "complaint", "Complaint"
+        IMPORT = "import", "Import"
+        API = "api", "API"
+
     tenant = _tenant_fk("suppressed_numbers")
     phone_hash = models.CharField(max_length=64, db_index=True)
     reason = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="suppressed_numbers",
+    )
+    source = models.CharField(max_length=20, choices=Source.choices, blank=True, db_index=True)
 
     objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
 
@@ -306,12 +379,20 @@ class SuppressedNumber(models.Model):
 
     @classmethod
     def is_suppressed(cls, phone: str, tenant=None) -> bool:
+        """A platform-wide row (tenant=NULL) blocks EVERY tenant; a tenant row blocks only that
+        tenant. `tenant=None` (system context) matches any row.
+
+        Phase 3, P3-03: the old `.filter(tenant=tenant)` meant a platform-wide suppression
+        never blocked tenant traffic at all — every enforcement call site passes a tenant, so
+        the global list the operator UI writes to was silently inert.
+        """
         if not phone:
             return False
-        h = hashlib.sha256(phone.encode()).hexdigest()
-        qs = cls.objects.filter(phone_hash=h)
+        # Same helper Lead.phone_hash uses — the two must never diverge, or a suppressed
+        # number stops matching the lead it was meant to block.
+        qs = cls.objects.filter(phone_hash=phone_hash(phone))
         if tenant is not None:
-            qs = qs.filter(tenant=tenant)
+            qs = qs.filter(models.Q(tenant=tenant) | models.Q(tenant__isnull=True))
         return qs.exists()
 
 
@@ -574,15 +655,30 @@ class DeadLetter(models.Model):
     error_code = models.CharField(max_length=120, blank=True)     # exception class name
     error_message = models.CharField(max_length=300, blank=True)  # truncated, ops-only
     correlation_id = models.CharField(max_length=64, blank=True)
+    # api.errors.ErrorCategory, stamped at capture time. FORWARD-ONLY: historical rows keep
+    # "" (same precedent as SystemLog.correlation_id), so filters operate on the column
+    # rather than trying to derive a category from message text.
+    error_category = models.CharField(max_length=40, blank=True, db_index=True)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING,
                               db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     replayed_at = models.DateTimeField(null=True, blank=True)
+    replayed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                    on_delete=models.SET_NULL, related_name="replayed_dead_letters")
+    replay_task_id = models.CharField(max_length=155, blank=True)
+    # A replayed task that fails AGAIN produces a NEW DeadLetter row via the task_failure
+    # signal, so the count on this row is the only record of operator effort spent on it.
+    replay_count = models.PositiveSmallIntegerField(default=0)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                    on_delete=models.SET_NULL, related_name="reviewed_dead_letters")
+    review_note = models.CharField(max_length=300, blank=True)
 
     objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [models.Index(fields=["tenant", "status", "-created_at"])]
 
     def __str__(self):
         return f"DeadLetter<{self.task_name} {self.status} @ {self.created_at:%Y-%m-%d %H:%M}>"

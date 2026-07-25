@@ -330,39 +330,209 @@ def _event_body(appointment) -> dict:
     return body
 
 
+def _insert_meet_event(account, appointment) -> str:
+    """The actual Google insert. RAISES on failure so the caller can tell a clean failure
+    (nothing was created) from an ambiguous one (the request may have reached Google).
+
+    `create_meet_event` is the never-raising wrapper over this; `ensure_event` calls this
+    directly because it needs the exception to decide the ledger outcome."""
+    creds = _credentials_for(account)
+    body = _event_body(appointment)
+    body["conferenceData"] = {
+        "createRequest": {
+            # STABLE per appointment (Phase 2, 2E): a retry after an ambiguous Google
+            # insert reuses the same requestId, letting Google dedupe the conference
+            # instead of minting a second Meet link (a fresh uuid4 per call did that).
+            "requestId": f"appt-{appointment.pk}",
+            "conferenceSolutionKey": {"type": "hangoutsMeet"},
+        }
+    }
+    ev = (
+        _service(creds).events()
+        .insert(calendarId="primary", body=body, conferenceDataVersion=1,
+                sendUpdates="all")
+        .execute()
+    )
+    meet = ev.get("hangoutLink", "") or next(
+        (ep.get("uri", "") for ep in (ev.get("conferenceData", {}) or {})
+         .get("entryPoints", []) if ep.get("entryPointType") == "video"),
+        "",
+    )
+    appointment.google_event_id = ev.get("id", "")
+    appointment.meet_link = meet
+    appointment.save(update_fields=["google_event_id", "meet_link"])
+    return meet
+
+
 def create_meet_event(account, appointment) -> str:
     """Insert the booking into Google Calendar with a Meet link; saves ids on the
-    Appointment and returns the meet link ('' on any failure — best-effort, never raises)."""
+    Appointment and returns the meet link ('' on any failure — best-effort, never raises).
+
+    Prefer `ensure_event(appointment)`: this entry point has no idempotency ledger, no row
+    lock and no kill-switch check, so it can create a duplicate event under concurrency.
+    Kept because it is the documented public helper and its contract is depended on."""
     try:
-        creds = _credentials_for(account)
-        body = _event_body(appointment)
-        body["conferenceData"] = {
-            "createRequest": {
-                # STABLE per appointment (Phase 2, 2E): a retry after an ambiguous Google
-                # insert reuses the same requestId, letting Google dedupe the conference
-                # instead of minting a second Meet link (a fresh uuid4 per call did that).
-                "requestId": f"appt-{appointment.pk}",
-                "conferenceSolutionKey": {"type": "hangoutsMeet"},
-            }
-        }
-        ev = (
-            _service(creds).events()
-            .insert(calendarId="primary", body=body, conferenceDataVersion=1,
-                    sendUpdates="all")
-            .execute()
-        )
-        meet = ev.get("hangoutLink", "") or next(
-            (ep.get("uri", "") for ep in (ev.get("conferenceData", {}) or {})
-             .get("entryPoints", []) if ep.get("entryPointType") == "video"),
-            "",
-        )
-        appointment.google_event_id = ev.get("id", "")
-        appointment.meet_link = meet
-        appointment.save(update_fields=["google_event_id", "meet_link"])
-        return meet
+        return _insert_meet_event(account, appointment)
     except Exception:
         logger.exception("Google Meet event creation failed for appointment %s", appointment.id)
         return ""
+
+
+def _calendar_req_hash(appointment) -> str:
+    """Identity only — deliberately NOT the schedule.
+
+    Including start_time would read more literally as "same key, different payload →
+    conflict", but it is a foot-gun: an appointment rescheduled BEFORE its first calendar
+    push ever succeeded would then conflict forever and never get an event. Identity-only
+    still fires a genuine conflict if one appointment pk ever maps to a different
+    lead/tenant, which is a real data-integrity signal."""
+    from crm.services import idempotency
+
+    return idempotency.request_hash({
+        "op": "create",
+        "appointment": appointment.pk,
+        "tenant": appointment.tenant_id,
+        "lead": appointment.lead_id,
+        "calendar_id": "primary",
+    })
+
+
+def _failure_is_clean(exc: BaseException) -> bool:
+    """True when we KNOW Google did not create anything, so the ledger row may be marked
+    FAILED_RETRYABLE. A 4xx (bad credentials, revoked grant, missing calendar) never wrote.
+    Anything else — network error, timeout, 5xx, 429 — is ambiguous: the insert may have
+    landed, so the record must stay PROCESSING and let the reconcile sweep settle it
+    (crm/services/idempotency.py:13-14)."""
+    if isinstance(exc, GoogleNotConfigured):
+        return True
+    # googleapiclient.errors.HttpError exposes the status as exc.resp.status; read it
+    # defensively so this never depends on the import being available.
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    return isinstance(status, int) and 400 <= status < 500 and status != 429
+
+
+def ensure_event(appointment, *, account=None) -> dict:
+    """THE single Google Calendar create path (Phase 3, P3-01).
+
+    Idempotent three ways: the shared ledger ("calendar:create"), the per-appointment row
+    lock, and Google's own stable requestId. Never raises.
+
+    Consolidating the three former call sites (crm/tasks.notify_booking_task,
+    reconciliation.backfill_calendar_events, scheduler._reconcile_calendar) also fixes two
+    real defects: the two reconcilers never checked the `calendar_writes` kill switch — so
+    flipping the emergency calendar stop still let them push events within 15 minutes — and
+    scheduler._reconcile_calendar had no row lock at all.
+
+    Returns {"created", "replayed", "skipped", "conflict", "google_event_id", "meet_link"}.
+    """
+    from django.db import transaction
+
+    from crm.services import idempotency
+
+    out = {"created": False, "replayed": False, "skipped": "", "conflict": False,
+           "google_event_id": appointment.google_event_id or "", "meet_link": appointment.meet_link or ""}
+
+    # Cheap pre-checks — no ledger row for work we are never going to do.
+    if appointment.google_event_id:
+        out["skipped"] = "already_linked"
+        return out
+    if getattr(appointment, "is_test", False):
+        out["skipped"] = "test_appointment"
+        return out
+
+    from tenants import flags
+
+    if not flags.is_enabled("calendar_writes", tenant=appointment.tenant):
+        out["skipped"] = "flag_disabled"
+        return out
+
+    account = account or account_for_tenant(appointment.tenant)
+    if account is None:
+        out["skipped"] = "no_google_account"
+        return out
+
+    acq = idempotency.acquire(
+        "calendar:create", f"t{appointment.tenant_id or 0}:a{appointment.pk}",
+        tenant=appointment.tenant, req_hash=_calendar_req_hash(appointment),
+        lease_seconds=120, ttl_days=7, fail_open=True,
+    )
+
+    if acq.conflict:
+        logger.error("calendar:create identity conflict for appointment %s", appointment.pk)
+        out["conflict"] = True
+        return out
+    if acq.replay:
+        payload = acq.response or {}
+        out.update(replayed=True,
+                   google_event_id=payload.get("google_event_id", ""),
+                   meet_link=payload.get("meet_link", ""))
+        # Rehydrate the row if it is blank: a duplicate task run must still be able to put a
+        # Meet link into the confirmation SMS/email it is about to render.
+        if out["google_event_id"] and not appointment.google_event_id:
+            appointment.google_event_id = out["google_event_id"]
+            appointment.meet_link = out["meet_link"]
+            appointment.save(update_fields=["google_event_id", "meet_link"])
+        return out
+    if acq.in_progress:
+        out["skipped"] = "in_progress"
+        return out
+
+    try:
+        with transaction.atomic():
+            locked = _locked_appointment(appointment.pk)
+            if locked is None:
+                out["skipped"] = "gone"
+                idempotency.mark_failed(acq.record, error_code="APPOINTMENT_MISSING",
+                                        retryable=False)
+                return out
+            if locked.google_event_id:  # a concurrent winner got there first
+                out.update(skipped="already_linked", google_event_id=locked.google_event_id,
+                           meet_link=locked.meet_link or "")
+                idempotency.mark_succeeded(
+                    acq.record, payload={"google_event_id": locked.google_event_id,
+                                         "meet_link": locked.meet_link or ""},
+                    result_type="appointment", result_id=appointment.pk)
+                return out
+            _insert_meet_event(account, locked)
+            # Copy back onto the caller's instance — callers render messages from it.
+            appointment.google_event_id = locked.google_event_id
+            appointment.meet_link = locked.meet_link
+    except Exception as exc:
+        if _failure_is_clean(exc):
+            logger.warning("calendar:create failed cleanly for appointment %s (%s)",
+                           appointment.pk, type(exc).__name__)
+            idempotency.mark_failed(acq.record, error_code=type(exc).__name__, retryable=True)
+        else:
+            # AMBIGUOUS — leave the record PROCESSING. The 120s lease expiry lets acquire()
+            # re-enter, and reconciliation.expire_abandoned_idempotency settles it after an
+            # hour. Marking it retryable here could create a second Calendar event.
+            logger.exception("calendar:create ambiguous failure for appointment %s",
+                             appointment.pk)
+        return out
+
+    if appointment.google_event_id:
+        out.update(created=True, google_event_id=appointment.google_event_id,
+                   meet_link=appointment.meet_link or "")
+        idempotency.mark_succeeded(
+            acq.record,
+            payload={"google_event_id": appointment.google_event_id,
+                     "meet_link": appointment.meet_link or ""},
+            # result_id is the appointment pk, NOT the Google event id: result_id is
+            # max_length=40 and Google ids can exceed that. The event id lives in the
+            # payload, which is exactly what the replay branch hands back.
+            result_type="appointment", result_id=appointment.pk)
+    else:
+        # Google returned 200 with no id — treat as clean, nothing usable was created.
+        idempotency.mark_failed(acq.record, error_code="NO_EVENT_ID", retryable=True)
+    return out
+
+
+def _locked_appointment(pk):
+    """Row-locked re-read of an Appointment. Split out so `ensure_event` reads linearly and
+    so tests can exercise the lock path without importing the model at module scope."""
+    from crm.models import Appointment
+
+    return Appointment.objects.select_for_update().filter(pk=pk).first()
 
 
 def patch_event_time(account, appointment) -> bool:

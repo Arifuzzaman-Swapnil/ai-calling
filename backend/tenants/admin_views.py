@@ -3,6 +3,9 @@ Platform admin REST API (Part P4-5). Staff-only (IsAdminUser): cross-tenant
 management, usage/analytics, audit feed, and the global OpenAI key status/rotation.
 Secrets are never echoed — only masked status.
 """
+from datetime import timedelta
+
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAdminUser
@@ -111,37 +114,240 @@ def feature_flags(request):
         key = (request.data.get("key") or "").strip()
         if not key:
             return Response({"error": "key required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Phase 3, P3-02: the reason is enforced HERE, not only in the UI. A client-side-only
+        # requirement is a convention, not a control — anyone with curl and a staff token
+        # bypasses it, and "every high-impact change carries a written reason" is a
+        # compliance claim we either enforce or should not make.
+        note = (request.data.get("note") or "").strip()
+        if not note:
+            return Response(
+                {"error": "a written reason is required for every flag change",
+                 "code": "reason_required"},
+                status=status.HTTP_400_BAD_REQUEST)
+
         tenant = None
         slug = (request.data.get("tenant_slug") or "").strip()
         if slug:
             tenant = Tenant.objects.filter(slug=slug).first()
             if tenant is None:
                 return Response({"error": "unknown tenant"}, status=status.HTTP_404_NOT_FOUND)
-        rollout = request.data.get("rollout_percent", None)
-        row = flags.set_flag(
-            key, bool(request.data.get("enabled", True)), tenant=tenant,
-            environment=(request.data.get("environment") or "").strip(),
-            rollout_percent=int(rollout) if rollout is not None else None,
-            note=(request.data.get("note") or "")[:200], request=request,
-        )
-        return Response({"id": row.id, "key": row.key, "enabled": row.enabled})
 
-    rows = FeatureFlag.objects.select_related("tenant").order_by("key")
-    return Response({"flags": [
-        {"id": f.id, "key": f.key, "enabled": f.enabled,
-         "tenant": f.tenant.slug if f.tenant_id else None, "user_id": f.user_id,
-         "environment": f.environment, "rollout_percent": f.rollout_percent,
-         "note": f.note, "updated_at": f.updated_at}
-        for f in rows
-    ]})
+        # User scope (Phase 3, P3-02): the resolver has always supported it
+        # (flags.py `_pick` ranks user > tenant > global) but the API had no way to create
+        # one, so the scope was unreachable in practice.
+        user = None
+        user_email = (request.data.get("user_email") or "").strip()
+        if user_email:
+            from django.contrib.auth.models import User
+
+            user = User.objects.filter(email__iexact=user_email).first()
+            if user is None:
+                return Response({"error": "unknown user"}, status=status.HTTP_404_NOT_FOUND)
+
+        rollout = request.data.get("rollout_percent", None)
+        try:
+            rollout = int(rollout) if rollout is not None and rollout != "" else None
+        except (TypeError, ValueError):
+            return Response({"error": "rollout_percent must be a whole number 0-100"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if rollout is not None and not (0 <= rollout <= 100):
+            return Response({"error": "rollout_percent must be between 0 and 100"},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        row = flags.set_flag(
+            key, bool(request.data.get("enabled", True)), tenant=tenant, user=user,
+            environment=(request.data.get("environment") or "").strip(),
+            rollout_percent=rollout, note=note[:200], request=request,
+        )
+        return Response(_flag_row(row))
+
+    rows = FeatureFlag.objects.select_related("tenant", "user", "updated_by").order_by("key")
+    return Response({"flags": [_flag_row(f) for f in rows]})
+
+
+def _flag_row(f):
+    return {
+        "id": f.id, "key": f.key, "enabled": f.enabled,
+        "tenant": f.tenant.slug if f.tenant_id else None,
+        "user_id": f.user_id,
+        "user_email": f.user.email if f.user_id else None,
+        "environment": f.environment,
+        "rollout_percent": f.rollout_percent,
+        "note": f.note,
+        "updated_at": f.updated_at,
+        "updated_by": f.updated_by.email if f.updated_by_id else None,
+        "scope": "user" if f.user_id else "tenant" if f.tenant_id else "global",
+    }
+
+
+@api_view(["DELETE"])
+@permission_classes([IsAdminUser])
+def feature_flag_delete(request, pk):
+    """Remove a flag row so the key returns to its code default (Phase 3, P3-02).
+
+    Body `{confirm}` must equal the flag key — deleting a row silently changes behaviour for
+    everyone it scoped, which is not obviously destructive from the UI, so the confirmation
+    makes the operator name what they are releasing."""
+    from tenants import flags
+    from tenants.models import FeatureFlag
+
+    row = FeatureFlag.objects.select_related("tenant").filter(pk=pk).first()
+    if row is None:
+        return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)
+    if (request.data.get("confirm") or "").strip() != row.key:
+        return Response(
+            {"error": "confirmation mismatch — type the flag key to confirm",
+             "code": "confirmation_required"},
+            status=status.HTTP_400_BAD_REQUEST)
+    flags.delete_flag(row, request=request)
+    return Response({"removed": 1})
+
+
+def _suppression_row(s):
+    """Serialize a SuppressedNumber for the operator dashboard.
+
+    Two rules the P3-03 requirements make non-negotiable, and which every caller here
+    depends on:
+      1. The raw number is never stored, so it can never be returned.
+      2. Only a 12-char hash PREFIX leaves the server — the same exposure `audit.log`
+         already accepts. The full digest is withheld because phone_hash is an unsalted
+         sha256 over E.164 and the NANP space is ~2^33, i.e. trivially enumerable.
+    """
+    return {
+        "id": s.id,
+        "phone_hash_prefix": s.phone_hash[:12],
+        "scope": "tenant" if s.tenant_id else "global",
+        "tenant": s.tenant.slug if s.tenant_id else None,
+        "reason": s.reason,
+        "source": s.source,
+        "created_by": s.created_by.email if s.created_by_id else None,
+        "created_at": s.created_at,
+    }
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+def suppressions_list(request):
+    """Search/list the suppression ledger (Phase 3, P3-03).
+
+    Filters: ?scope=global|tenant, ?tenant=<slug>, ?source=, ?hash_prefix=, ?q= (reason),
+    ?from=/?to= (ISO dates), ?limit= (<=200), ?offset=.
+    """
+    from datetime import datetime, time
+
+    from django.utils.dateparse import parse_date, parse_datetime
+
+    from crm.models import SuppressedNumber
+
+    qs = SuppressedNumber.objects.select_related("tenant", "created_by").order_by("-created_at")
+
+    scope = (request.query_params.get("scope") or "").strip()
+    if scope == "global":
+        qs = qs.filter(tenant__isnull=True)
+    elif scope == "tenant":
+        qs = qs.filter(tenant__isnull=False)
+
+    slug = (request.query_params.get("tenant") or "").strip()
+    if slug:
+        qs = qs.filter(tenant__slug=slug)
+    source = (request.query_params.get("source") or "").strip()
+    if source:
+        qs = qs.filter(source=source)
+    prefix = (request.query_params.get("hash_prefix") or "").strip()
+    if prefix:
+        qs = qs.filter(phone_hash__startswith=prefix)
+    q = (request.query_params.get("q") or "").strip()
+    if q:
+        qs = qs.filter(reason__icontains=q)
+
+    def _bound(name, end_of_day=False):
+        raw = (request.query_params.get(name) or "").strip()
+        if not raw:
+            return None
+        dt = parse_datetime(raw)
+        if dt is None:
+            d = parse_date(raw)
+            if d is None:
+                return None  # bad input is ignored, never a 500
+            dt = datetime.combine(d, time.max if end_of_day else time.min)
+        return timezone.make_aware(dt) if timezone.is_naive(dt) else dt
+
+    lo, hi = _bound("from"), _bound("to", end_of_day=True)
+    if lo:
+        qs = qs.filter(created_at__gte=lo)
+    if hi:
+        qs = qs.filter(created_at__lte=hi)
+
+    try:
+        limit = min(int(request.query_params.get("limit", 50)), 200)
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        offset = max(int(request.query_params.get("offset", 0)), 0)
+    except (TypeError, ValueError):
+        offset = 0
+
+    count = qs.count()
+    rows = qs[offset:offset + limit]
+
+    # Counts are computed over the WHOLE ledger, not the filtered page — they are a
+    # standing summary, not a description of the current filter.
+    week_ago = timezone.now() - timedelta(days=7)
+    all_rows = SuppressedNumber.objects.all()
+    counts = {
+        "total": all_rows.count(),
+        "global": all_rows.filter(tenant__isnull=True).count(),
+        "tenant": all_rows.filter(tenant__isnull=False).count(),
+        "last_7d": all_rows.filter(created_at__gte=week_ago).count(),
+    }
+    return Response({
+        "results": [_suppression_row(s) for s in rows],
+        "count": count, "limit": limit, "offset": offset, "counts": counts,
+    })
+
+
+@api_view(["POST"])
+@permission_classes([IsAdminUser])
+def suppressions_check(request):
+    """Is this number suppressed anywhere? POST {phone} → {suppressed, matches:[row]}.
+
+    Deliberately a POST for a read: a raw phone number in a query string lands in nginx
+    access logs, any CDN in front, and browser history. A JSON body does not.
+
+    Deliberately UNSCOPED — it returns every row that would block this number, global and
+    per-tenant. A tenant-scoped verdict would read "not suppressed for this workspace",
+    which is a materially different and much more dangerous sentence to put on screen.
+    """
+    from crm.models import SuppressedNumber
+    from crm.utils.dedupe import phone_hash
+
+    phone = (request.data.get("phone") or "").strip()
+    if not phone:
+        return Response({"error": "phone required"}, status=status.HTTP_400_BAD_REQUEST)
+
+    h = phone_hash(phone)
+    matches = (SuppressedNumber.objects.select_related("tenant", "created_by")
+               .filter(phone_hash=h).order_by("-created_at"))
+    rows = [_suppression_row(s) for s in matches]
+    # A staff member probing whether a specific number is suppressed is itself a
+    # PII-adjacent read. Record it — with the hash prefix only, never the number.
+    audit.log("number.suppress_lookup", request=request, phone_hash=h[:12], matched=len(rows))
+    return Response({"suppressed": bool(rows), "matches": rows})
 
 
 @api_view(["POST", "DELETE"])
 @permission_classes([IsAdminUser])
 def suppress_number(request):
-    """Operator-invokable per-number kill (Phase 2, 2G): POST {phone, tenant_slug?, reason?}
-    adds a SuppressedNumber (blocks calls AND SMS via the consent gates); DELETE removes it.
-    Only the sha256 hash is stored — the raw number never persists."""
+    """Operator-invokable per-number kill (Phase 2, 2G; extended Phase 3, P3-03).
+
+    POST {phone, tenant_slug?, reason?, confirm?} adds a SuppressedNumber (blocks calls,
+    SMS and email via the consent gates); DELETE {phone, tenant_slug?, confirm} removes it.
+    Only the sha256 hash is stored — the raw number never persists.
+
+    A GLOBAL create (no tenant_slug) requires confirm == "GLOBAL": since the P3-03
+    enforcement fix, a tenant-NULL row blocks every tenant on the platform.
+    """
     from crm.models import SuppressedNumber
     from crm.utils.dedupe import phone_hash
 
@@ -156,18 +362,176 @@ def suppress_number(request):
             return Response({"error": "unknown tenant"}, status=status.HTTP_404_NOT_FOUND)
 
     h = phone_hash(phone)
+    confirm = (request.data.get("confirm") or "").strip()
+
     if request.method == "DELETE":
+        if confirm != h[:12]:
+            return Response(
+                {"error": "confirmation mismatch — send the 12-character hash prefix as `confirm`",
+                 "code": "confirmation_required"},
+                status=status.HTTP_400_BAD_REQUEST)
         deleted, _ = SuppressedNumber.objects.filter(tenant=tenant, phone_hash=h).delete()
-        audit.log("number.unsuppress", request=request, tenant=tenant, phone_hash=h[:12])
+        audit.log("number.unsuppress", request=request, tenant=tenant, phone_hash=h[:12],
+                  reason=(request.data.get("reason") or "")[:200],
+                  scope="tenant" if tenant else "global")
         return Response({"removed": deleted})
+
+    if tenant is None and confirm != "GLOBAL":
+        return Response(
+            {"error": 'a platform-wide suppression blocks every tenant — send confirm: "GLOBAL"',
+             "code": "confirmation_required"},
+            status=status.HTTP_400_BAD_REQUEST)
 
     _, created = SuppressedNumber.objects.get_or_create(
         tenant=tenant, phone_hash=h,
-        defaults={"reason": (request.data.get("reason") or "operator suppression")[:200]},
+        defaults={"reason": (request.data.get("reason") or "operator suppression")[:200],
+                  "source": SuppressedNumber.Source.OPERATOR,
+                  "created_by": request.user if request.user.is_authenticated else None},
     )
     audit.log("number.suppress", request=request, tenant=tenant, phone_hash=h[:12],
-              created=created)
-    return Response({"suppressed": True, "created": created})
+              created=created, scope="tenant" if tenant else "global",
+              reason=(request.data.get("reason") or "")[:200])
+    return Response({"suppressed": True, "created": created,
+                     "scope": "tenant" if tenant else "global"})
+
+
+@api_view(["DELETE"])
+@permission_classes([IsAdminUser])
+def suppression_delete(request, pk):
+    """Remove one suppression by id. Body {confirm, reason?}; `confirm` must equal the row's
+    12-char hash prefix — the operator has to type back the thing they can actually see,
+    which is a real "you are looking at the right row" check rather than a rubber stamp."""
+    from crm.models import SuppressedNumber
+
+    row = SuppressedNumber.objects.select_related("tenant").filter(pk=pk).first()
+    if row is None:
+        return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)
+
+    if (request.data.get("confirm") or "").strip() != row.phone_hash[:12]:
+        return Response(
+            {"error": "confirmation mismatch — type the 12-character hash prefix to confirm",
+             "code": "confirmation_required"},
+            status=status.HTTP_400_BAD_REQUEST)
+
+    tenant, h = row.tenant, row.phone_hash
+    scope = "tenant" if row.tenant_id else "global"
+    row.delete()
+    audit.log("number.unsuppress", request=request, tenant=tenant, phone_hash=h[:12],
+              scope=scope, reason=(request.data.get("reason") or "")[:200])
+    return Response({"removed": 1})
+
+
+def _ledger_row(r, *, include_payload=False):
+    """Serialize an IdempotencyRecord. `response_payload` is withheld from list responses —
+    it can carry booking detail and Meet links — and returned only on the detail route."""
+    row = {
+        "id": r.id,
+        "operation": r.operation,
+        "idempotency_key": r.idempotency_key,
+        "status": r.status,
+        "result_type": r.result_type,
+        "result_id": r.result_id,
+        "response_code": r.response_code,
+        "error_code": r.error_code,
+        "tenant": r.tenant.slug if r.tenant_id else None,
+        "created_at": r.created_at,
+        "updated_at": r.updated_at,
+        "locked_until": r.locked_until,
+        "expires_at": r.expires_at,
+    }
+    if include_payload:
+        row["response_payload"] = r.response_payload or {}
+    return row
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+def idempotency_list(request):
+    """The shared idempotency ledger (Phase 3, P3-01).
+
+    Satisfies the acceptance criterion that all six protected operation types are *visible
+    in the audit trail* without needing Django admin. Filters: ?operation=, ?status=,
+    ?tenant=<slug>, ?key= (icontains), ?from=/?to=, ?limit= (<=200), ?offset=.
+    """
+    from datetime import datetime, time
+
+    from django.utils.dateparse import parse_date, parse_datetime
+
+    from crm.models import IdempotencyRecord
+
+    qs = IdempotencyRecord.objects.select_related("tenant").order_by("-created_at")
+
+    for param, field in (("operation", "operation"), ("status", "status")):
+        val = (request.query_params.get(param) or "").strip()
+        if val:
+            qs = qs.filter(**{field: val})
+    slug = (request.query_params.get("tenant") or "").strip()
+    if slug:
+        qs = qs.filter(tenant__slug=slug)
+    key = (request.query_params.get("key") or "").strip()
+    if key:
+        qs = qs.filter(idempotency_key__icontains=key)
+
+    def _bound(name, end_of_day=False):
+        raw = (request.query_params.get(name) or "").strip()
+        if not raw:
+            return None
+        dt = parse_datetime(raw)
+        if dt is None:
+            d = parse_date(raw)
+            if d is None:
+                return None
+            dt = datetime.combine(d, time.max if end_of_day else time.min)
+        return timezone.make_aware(dt) if timezone.is_naive(dt) else dt
+
+    lo, hi = _bound("from"), _bound("to", end_of_day=True)
+    if lo:
+        qs = qs.filter(created_at__gte=lo)
+    if hi:
+        qs = qs.filter(created_at__lte=hi)
+
+    try:
+        limit = min(int(request.query_params.get("limit", 50)), 200)
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        offset = max(int(request.query_params.get("offset", 0)), 0)
+    except (TypeError, ValueError):
+        offset = 0
+
+    count = qs.count()
+    rows = qs[offset:offset + limit]
+
+    # Facets over the WHOLE ledger so the operation filter can show which of the six
+    # protected types have actually been exercised — that is the acceptance criterion.
+    from django.db.models import Count
+
+    all_rows = IdempotencyRecord.objects.all()
+    by_operation = {r["operation"]: r["n"] for r in
+                    all_rows.values("operation").annotate(n=Count("id")).order_by("operation")}
+    by_status = {r["status"]: r["n"] for r in
+                 all_rows.values("status").annotate(n=Count("id")).order_by("status")}
+
+    return Response({
+        "results": [_ledger_row(r) for r in rows],
+        "count": count, "limit": limit, "offset": offset,
+        "facets": {"operations": by_operation, "statuses": by_status},
+        # The canonical list, so the UI can show a type with zero rows as "never exercised"
+        # instead of silently omitting it.
+        "protected_operations": ["call:start", "webhook:retell", "fn:book",
+                                 "recording:store", "calendar:create", "usage:record"],
+    })
+
+
+@api_view(["GET"])
+@permission_classes([IsAdminUser])
+def idempotency_detail(request, pk):
+    from crm.models import IdempotencyRecord
+
+    r = IdempotencyRecord.objects.select_related("tenant").filter(pk=pk).first()
+    if r is None:
+        return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)
+    return Response(_ledger_row(r, include_payload=True))
 
 
 @api_view(["GET", "PUT"])

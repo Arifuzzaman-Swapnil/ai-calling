@@ -298,12 +298,14 @@ def _reconcile_calendar(now):
         if account is None:
             continue  # skip non-Google tenants — nothing to reconcile against
         try:
-            google_calendar.create_meet_event(account, appt)  # sets google_event_id on success
+            # Phase 3, P3-01: was a bare create_meet_event with NO row lock and no
+            # `calendar_writes` check — the weakest of the three former create paths.
+            # ensure_event supplies both, plus the shared ledger.
+            if google_calendar.ensure_event(appt, account=account)["created"]:
+                fixed += 1
         except Exception:
             logger.exception("calendar reconcile failed for appointment %s", appt.id)
             continue
-        if appt.google_event_id:
-            fixed += 1
     if fixed:
         logger.info("scheduler: reconciled %d calendar event(s)", fixed)
     return fixed

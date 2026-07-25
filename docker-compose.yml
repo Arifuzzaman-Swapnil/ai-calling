@@ -110,7 +110,10 @@ services:
   celery_beat:
     build: 
       context: ./backend
-    command: celery -A config beat --loglevel=info
+    # --schedule is required now that the image runs as non-root (S0-6): beat's default is
+    # ./celerybeat-schedule, i.e. the working directory, which appuser cannot write to. In prod
+    # this service sets `volumes: []`, so /tmp is the only guaranteed-writable path.
+    command: celery -A config beat --loglevel=info --schedule=/tmp/celerybeat-schedule
     volumes:
       - ./backend:/app
     environment:

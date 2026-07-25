@@ -22,14 +22,45 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - name: Python dependency audit
-        run: pip install pip-audit && pip-audit -r backend/requirements.txt || true
-        # `|| true` initially: report-only until the baseline is clean, then make blocking.
       - uses: actions/setup-node@v4
         with: { node-version: "20" }
+      - name: Install gate dependencies
+        run: pip install pip-audit==2.9.0 pyyaml
+
+      # The scanners' own exit codes are deliberately suppressed: scripts/audit_gate.py owns
+      # the blocking policy, so a scanner "failing" just means it found something to judge.
+      - name: Python dependency audit
+        run: pip-audit -r backend/requirements.txt --format=json --output pip-audit.json || true
       - name: npm dependency audit
         working-directory: frontend
-        run: npm audit --audit-level=high || true
+        run: npm audit --json > ../npm-audit.json || true
+
+      # Lints the exception file itself — catches an entry that expired or was malformed,
+      # even when no scan finding currently matches it.
+      - name: Validate security exceptions
+        run: python scripts/audit_gate.py validate --exceptions .github/security-exceptions.yml
+
+      - name: Dependency gate
+        run: |
+          python scripts/audit_gate.py gate \
+            --exceptions .github/security-exceptions.yml \
+            --pip-audit pip-audit.json \
+            --npm-audit npm-audit.json \
+            --report-only
+        # TODO(P3-09 step 2): drop --report-only once the first baseline has been triaged and
+        # any residual findings carry an approved, expiring exception. Flipping it is a
+        # one-line change in its own commit, so `git log` records exactly when the gate went
+        # live. See docs/operations/SECURITY_SCANNING.md.
+
+      - name: Upload dependency scan reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-audit-${{ github.sha }}
+          path: |
+            pip-audit.json
+            npm-audit.json
+          retention-days: 90
 
   build:
     runs-on: ubuntu-latest
@@ -58,11 +89,59 @@ jobs:
           build-args: |
             GIT_SHA=${{ github.sha }}
             BUILD_TIME=${{ github.event.head_commit.timestamp }}
-      - name: Scan image (trivy)
+      # `scanners: vuln,secret` — the secret scan is the compensating control if a
+      # .dockerignore regression ever bakes a .env back into a GHCR-published image.
+      # exit-code stays "0": audit_gate.py decides what blocks, not the scanner.
+      - name: Scan image (trivy, JSON)
         uses: aquasecurity/trivy-action@0.28.0
         with:
           image-ref: ${{ env.REGISTRY }}/${{ matrix.name }}:${{ github.sha }}
+          format: json
+          output: trivy-${{ matrix.name }}.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          scanners: vuln,secret
+          exit-code: "0"
+
+      - name: Scan image (trivy, SARIF)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ matrix.name }}:${{ github.sha }}
+          format: sarif
+          output: trivy-${{ matrix.name }}.sarif
           severity: HIGH,CRITICAL
-          exit-code: "0"   # report-only initially; flip to "1" once the base images are clean
+          exit-code: "0"
+
+      # Needs GitHub Advanced Security on a private repo; continue-on-error so a repo
+      # without it fails on the 403 here rather than turning the whole release red. The
+      # JSON artifact below is the primary evidence channel either way.
+      - name: Upload SARIF to code scanning
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-${{ matrix.name }}.sarif
+          category: trivy-${{ matrix.name }}
+
+      - name: Upload image scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-${{ matrix.name }}-${{ github.sha }}
+          path: trivy-${{ matrix.name }}.json
+          retention-days: 90
+
+      - name: Install gate dependencies
+        run: pip install pyyaml
+      - name: Image gate
+        run: |
+          python scripts/audit_gate.py gate \
+            --exceptions .github/security-exceptions.yml \
+            --trivy trivy-${{ matrix.name }}.json \
+            --report-only
+        # TODO(P3-09 step 2): remove --report-only to make the push below unreachable on a
+        # blocking finding. That is the entire point of this task.
+
+      # Steps abort on failure, so once the gate above is enforcing, a blocking finding
+      # makes this push unreachable — the image is never published.
       - name: Push ${{ matrix.name }} image
         run: docker push ${{ env.REGISTRY }}/${{ matrix.name }}:${{ github.sha }}

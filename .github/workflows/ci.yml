@@ -17,9 +17,12 @@ name: CI
 
 on:
   push:
-    branches: [main, "swapnil/**", "merge/**"]
+    # Phase 3 (C1): `fix/**` and `integrate/**` are where work actually lands — without them
+    # this workflow had never run against the tree in its current state, so any gate added
+    # here would have gated nothing.
+    branches: [main, "swapnil/**", "merge/**", "fix/**", "integrate/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "integrate/**"]
 
 jobs:
   backend:
@@ -142,5 +145,11 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
         run: npm ci
+      # Runs before the build so a failing assertion reports in seconds rather than after
+      # a full tsc + vite build. Phase 3 (S0) added the runner: the ops pages introduce the
+      # first destructive UI in the product (emergency stop, bulk discard, recording delete),
+      # and a regression in ConfirmDialog's gating is invisible to `tsc`.
+      - name: Unit tests
+        run: npm run test
       - name: Type-check + production build
         run: npm run build

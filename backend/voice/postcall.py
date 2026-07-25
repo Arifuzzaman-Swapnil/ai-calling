@@ -126,19 +126,26 @@ def save_call(session):
     lead.save(update_fields=["urgency_score", "status", "next_action", "disposition",
                              "next_retry_at", "updated_at"])
     _post_call_sms(lead, session, summary, disposition)
-    # Call-quality evaluation (Part P2.5) — on a worker, never blocking the teardown path;
-    # skipped for test sessions (a sandbox chat isn't a call worth scoring).
+    # Call-quality evaluation (Part P2.5) + lead-intelligence extraction (Phase 4, P4-08) —
+    # both on a worker, never blocking the teardown path; skipped for test sessions (a
+    # sandbox chat isn't a call worth scoring or mining for facts).
     if not getattr(session, "is_test", False):
         try:
             from django.db import transaction as db_transaction
 
             from crm.tasks import analyze_call_task
+            from intelligence.tasks import extract_call_intelligence_task
             from voice import tenancy
 
             # Gate on the tenant's enable_ai_scoring toggle (default on).
             cfg = tenancy.config_for(getattr(call_log, "tenant", None))
             if cfg is None or getattr(cfg, "enable_ai_scoring", True):
                 db_transaction.on_commit(lambda: analyze_call_task.delay(call_log.id))
+                # Dispatched separately, NOT chained: quality scoring and relationship
+                # extraction fail independently, and a flaky extraction must not cost the
+                # call its QA score (or vice versa).
+                db_transaction.on_commit(
+                    lambda: extract_call_intelligence_task.delay(call_log.id))
         except Exception:
             logger.exception("analysis dispatch failed for call %s", call_log.id)
 

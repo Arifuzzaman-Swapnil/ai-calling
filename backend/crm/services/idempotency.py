@@ -16,6 +16,18 @@ Contract (per the Phase 2 spec):
 Keys carry ids only — never raw PII. Tenant is folded into the key (nullable tenant FK makes
 a composite unique unsafe on Postgres) and stored denormalized on the record for scoping.
 
+THE SIX PROTECTED OPERATION TYPES (P3-01 acceptance criterion — keep this list accurate;
+`api/tests/test_idempotency_adoption.py` asserts the set matches exactly):
+
+  | operation         | key format                              | call site                       |
+  |-------------------|-----------------------------------------|---------------------------------|
+  | call:start        | t{tid}:l{lead}:a{attempt}               | crm/services/retell.py          |
+  | webhook:retell    | {call_id}:call_analyzed                 | api/views.py                    |
+  | fn:book           | t{tid}:l{lead}:{event_type}:{start_iso} | api/views.py                    |
+  | recording:store   | cl{call_log_pk}                         | voice/recording.py              |
+  | calendar:create   | t{tid}:a{appt_pk}                       | crm/services/google_calendar.py |
+  | usage:record      | t{tid}:{kind}:{external_ref}            | tenants/usage.py                |
+
 `fail_open` decides behavior when the ledger itself is unreachable: True (default) proceeds —
 right for webhook processing whose downstream guards are idempotent anyway; False denies —
 right for money-spending actions (dialing) per the fail-closed rule (§3.4).

@@ -129,6 +129,13 @@ def can_email(lead) -> tuple[bool, str]:
         return False, "no email consent on record"
     if not lead.email:
         return False, "no email on file"
+    # Suppression is person-scoped, not channel-scoped (Phase 3, P3-03): an operator
+    # suppressing a number means "stop contacting this person", so email is gated on the
+    # lead's phone hash too. A lead with no phone is unaffected.
+    from crm.models import SuppressedNumber
+
+    if lead.phone and SuppressedNumber.is_suppressed(lead.phone, tenant=tenant):
+        return False, "number is on the suppression list"
     return True, "ok"
 
 

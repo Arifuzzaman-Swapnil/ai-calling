@@ -9,7 +9,7 @@ brain ⇄ the native calendar. The same OpenAI brain drives every provider.
 
 ## 1. Prerequisites
 
-- Python venv already provisioned at `backend/.venv`, Node modules at `frontend/node_modules`.
+- Python venv already provisioned at `backend/venv`, Node modules at `frontend/node_modules`.
 - An **OpenAI API key** (required for the live brain, RAG, and pre‑call script generation).
 - A carrier account: **Telnyx** (TeXML app + number) *or* **Twilio** (number).
 - **ngrok** (or any public HTTPS tunnel) — the carrier must reach the relay and webhooks.
@@ -47,11 +47,12 @@ SCRIPT_MODEL=                    # blank → uses OPENAI_MODEL
 
 ```bash
 # 1) Django API (port 8000)
-cd backend && ./.venv/Scripts/python.exe manage.py migrate
-./.venv/Scripts/python.exe manage.py runserver 0.0.0.0:8000
+cd backend && ./venv/Scripts/python.exe manage.py migrate
+./venv/Scripts/python.exe manage.py runserver 0.0.0.0:8000
 
 # 2) FastAPI relay (port 8001) — does the live text↔LLM↔tools loop
-cd backend && ./.venv/Scripts/uvicorn.exe voice.relay_server:app --port 8001
+#    Run from backend/ — relay_server.py calls django.setup() and needs this CWD.
+cd backend && ./venv/Scripts/python.exe -m uvicorn voice.relay_server:app --port 8001
 
 # 3) Frontend dashboard (port 5173)
 cd frontend && npm run dev
@@ -80,7 +81,7 @@ Either:
   panel and **Generate** (or edit) the pre‑call Q&A, then click **Call now**. — or —
 - **CLI:**
   ```bash
-  cd backend && ./.venv/Scripts/python.exe manage.py test_call --tenant-slug <slug> --phone +1XXXXXXXXXX
+  cd backend && ./venv/Scripts/python.exe manage.py test_call --tenant-slug <slug> --phone +1XXXXXXXXXX
   ```
 
 ### What happens (the full flow)

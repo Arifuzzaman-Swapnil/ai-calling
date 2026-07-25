@@ -226,11 +226,36 @@ def _kb_facts(tenant, limit_chars: int = 3200) -> str:
         return ""
 
 
-def _history_context(lead) -> str:
-    """Returning-caller memory: last call summary + upcoming appointment, so the agent
-    recognizes the caller by name and can reference / reschedule their booking."""
+def _history_context(lead, tenant=None, objective: str = "") -> str:
+    """Returning-caller memory (roadmap P4-06).
+
+    Delegates to `intelligence.services.retrieval`, which returns a BOUNDED, PRIORITISED,
+    CITED block — open commitments first, then confirmed facts, upcoming appointment, the
+    last interaction, the original enquiry, and prior objections. Previously this function
+    injected only the most recent call summary plus any upcoming appointment, so confirmed
+    qualification data (budget, timeline, locations) never reached the live prompt at all
+    and the agent re-qualified callers it had already qualified.
+
+    Falls back to the old summary-only behaviour if retrieval fails for any reason —
+    degraded memory is recoverable, a failed call is not.
+    """
     if lead is None or not lead.pk:
         return ""
+    try:
+        from intelligence.services import retrieval
+
+        block = retrieval.memory_block(lead, objective=objective, tenant=tenant)
+        if block:
+            return block
+    except Exception:
+        logger.exception("memory retrieval failed for lead %s — falling back", lead.pk)
+        return _history_context_fallback(lead)
+    return ""
+
+
+def _history_context_fallback(lead) -> str:
+    """Pre-Phase-4 behaviour: last call summary + upcoming appointment. Retained purely as
+    the degraded path so a retrieval bug can never leave a returning caller unrecognised."""
     lines = []
     try:
         from django.utils import timezone as _tz
@@ -251,7 +276,7 @@ def _history_context(lead) -> str:
                 f"(they can reschedule it — use the reschedule_appointment tool)."
             )
     except Exception:
-        logger.exception("history context failed")
+        logger.exception("history context fallback failed")
     if not lines:
         return ""
     return ("## Returning caller — known history (greet them warmly BY NAME; reference this "
@@ -301,7 +326,10 @@ def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None,
         ctx.append(f"- service interest: {lead.get_service_interest_display() if lead.service_interest else '(unknown — ask)'}")
     else:
         ctx.append("- (no caller record yet — greet warmly and ask for their name and what they need)")
-    history_block = _history_context(lead)
+    # Tenant is passed as a scoping assertion — retrieval refuses (and logs) if the lead
+    # it was handed belongs to a different tenant, so a mis-resolved lead can never leak
+    # another tenant's relationship history into a live prompt.
+    history_block = _history_context(lead, tenant=tenant, objective=direction)
     if history_block:
         ctx.append("")
         ctx.append(history_block)

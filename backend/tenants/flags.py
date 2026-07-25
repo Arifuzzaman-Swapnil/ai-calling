@@ -109,19 +109,48 @@ def is_enabled(key: str, tenant=None, user=None, default: bool = True) -> bool:
 
 
 def set_flag(key: str, enabled: bool, *, tenant=None, user=None, environment: str = "",
-             rollout_percent=None, note: str = "", request=None):
+             rollout_percent=None, note: str = "", request=None, actor=None):
     """Audited upsert used by the staff API/admin (Phase 2, 2G). Every flip lands in the
-    AuditLog so emergency actions are traceable and recoverable."""
+    AuditLog so emergency actions are traceable and recoverable.
+
+    `actor` is stamped onto the row itself (Phase 3, P3-02) so "who changed this" is a column,
+    not a fragile client-side join against the audit feed matched on target_id."""
     from tenants import audit
     from tenants.models import FeatureFlag
 
+    if actor is None and request is not None:
+        candidate = getattr(request, "user", None)
+        if candidate is not None and getattr(candidate, "is_authenticated", False):
+            actor = candidate
+
     row, created = FeatureFlag.objects.update_or_create(
         key=key, tenant=tenant, user=user, environment=environment,
-        defaults={"enabled": enabled, "rollout_percent": rollout_percent, "note": note},
+        defaults={"enabled": enabled, "rollout_percent": rollout_percent, "note": note,
+                  "updated_by": actor},
     )
     clear_cache()
     audit.log("flag.set", request=request, tenant=tenant,
               target_type="feature_flag", target_id=row.id,
               key=key, enabled=enabled, environment=environment,
-              rollout_percent=rollout_percent, created=created, note=note)
+              rollout_percent=rollout_percent, created=created, note=note,
+              scope=("user" if user else "tenant" if tenant else "global"))
     return row
+
+
+def delete_flag(row, *, request=None):
+    """Remove a flag row so the key falls back to its code default (Phase 3, P3-02).
+
+    Without this the API is GET/POST only and `set_flag` is an upsert, so an override once
+    created can be flipped forever but never returned to "no row → default". Over months that
+    accretes rows that permanently pin behaviour nobody remembers pinning."""
+    from tenants import audit
+
+    meta = {"key": row.key, "environment": row.environment,
+            "scope": "user" if row.user_id else "tenant" if row.tenant_id else "global"}
+    tenant = row.tenant
+    row_id = row.id
+    row.delete()
+    clear_cache()
+    audit.log("flag.delete", request=request, tenant=tenant,
+              target_type="feature_flag", target_id=row_id, **meta)
+    return row_id

@@ -301,6 +301,194 @@ export interface AuditEntry {
   target_type: string;
   target_id: string;
   ip: string | null;
+  /** Free-form per-action detail (scope, reason, hash prefix…). Always present server-side. */
+  metadata?: Record<string, unknown>;
+}
+
+// ── number suppression (Phase 3, P3-03) ──
+/** The raw number is never stored and never returned; only a 12-char hash prefix leaves
+ *  the server. See backend/tenants/admin_views.py::_suppression_row. */
+export interface SuppressionRow {
+  id: number;
+  phone_hash_prefix: string;
+  scope: "global" | "tenant";
+  tenant: string | null;
+  reason: string;
+  source: string;
+  created_by: string | null;
+  created_at: string;
+}
+export interface SuppressionQuery {
+  scope?: "global" | "tenant";
+  tenant?: string;
+  source?: string;
+  hash_prefix?: string;
+  q?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+export interface SuppressionPage {
+  results: SuppressionRow[];
+  count: number;
+  limit: number;
+  offset: number;
+  /** Standing totals over the whole ledger, not the current filter. */
+  counts: { total: number; global: number; tenant: number; last_7d: number };
+}
+
+// ── dead-letter queue (Phase 3, P3-05) ──
+export interface DeadLetterRow {
+  id: number;
+  task_name: string;
+  task_id: string;
+  status: "pending" | "replayed" | "discarded";
+  error_code: string;
+  error_category: string;
+  /** Already redacted server-side. */
+  error_message: string;
+  correlation_id: string;
+  tenant: { id: number; slug: string } | null;
+  created_at: string;
+  replayed_at: string | null;
+  replayed_by: string | null;
+  replay_count: number;
+  replay_task_id: string;
+  reviewed_at: string | null;
+  reviewed_by: string | null;
+  review_note: string;
+  has_args: boolean;
+  has_kwargs: boolean;
+  /** Detail route only — pre-redacted JSON strings, not structures. */
+  args?: string;
+  kwargs?: string;
+}
+export interface DeadLetterQuery {
+  status?: string;
+  task_name?: string;
+  tenant_id?: string;
+  error_code?: string;
+  error_category?: string;
+  correlation_id?: string;
+  q?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+export interface DeadLetterPage {
+  results: DeadLetterRow[];
+  count: number;
+  limit: number;
+  offset: number;
+  facets: {
+    statuses: Record<string, number>;
+    task_names: { value: string; count: number }[];
+    error_categories: Record<string, number>;
+  };
+}
+export interface DeadLetterOutcome {
+  dead_letter_id: number;
+  ok: boolean;
+  action: string;
+  detail: string;
+  task_id: string;
+  status: string;
+}
+export interface DeadLetterBulkResult {
+  requested: number;
+  applied: number;
+  results: DeadLetterOutcome[];
+}
+
+// ── feature flags & emergency controls (Phase 3, P3-02) ──
+export interface FeatureFlagRow {
+  id: number;
+  key: string;
+  enabled: boolean;
+  tenant: string | null;
+  user_id: number | null;
+  user_email: string | null;
+  environment: string;
+  rollout_percent: number | null;
+  note: string;
+  updated_at: string;
+  updated_by: string | null;
+  scope: "global" | "tenant" | "user";
+}
+export interface FlagWrite {
+  key: string;
+  enabled: boolean;
+  /** Required by the server — a blank reason is a 400. */
+  note: string;
+  tenant_slug?: string;
+  user_email?: string;
+  environment?: string;
+  rollout_percent?: number | null;
+}
+
+// ── operator health overview (Phase 3, P3-04) ──
+export type HealthState = "healthy" | "degraded" | "unavailable" | "unknown";
+export interface HealthComponent {
+  component: string;
+  state: HealthState;
+  detail: string;
+  latency_ms: number | null;
+  checked_at: string;
+  /** Non-secret extras: worker_count, tenants_configured, relay_git_sha, reason, … */
+  meta: Record<string, unknown>;
+}
+export interface HealthOverview {
+  overall: HealthState;
+  generated_at: string;
+  cached: boolean;
+  release: {
+    service?: string;
+    environment?: string;
+    git_sha?: string;
+    build_time?: string;
+    relay_git_sha?: string;
+  };
+  components: HealthComponent[];
+}
+
+// ── shared idempotency ledger (Phase 3, P3-01) ──
+export interface LedgerRow {
+  id: number;
+  operation: string;
+  idempotency_key: string;
+  status: string; // processing | succeeded | failed_retryable | failed_final | expired
+  result_type: string;
+  result_id: string;
+  response_code: number | null;
+  error_code: string;
+  tenant: string | null;
+  created_at: string;
+  updated_at: string;
+  locked_until: string | null;
+  expires_at: string;
+  /** Detail route only — withheld from list responses (can carry booking detail). */
+  response_payload?: Record<string, unknown>;
+}
+export interface LedgerQuery {
+  operation?: string;
+  status?: string;
+  tenant?: string;
+  key?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+export interface LedgerPage {
+  results: LedgerRow[];
+  count: number;
+  limit: number;
+  offset: number;
+  facets: { operations: Record<string, number>; statuses: Record<string, number> };
+  /** The canonical six, so a type with zero rows renders as "never exercised". */
+  protected_operations: string[];
 }
 export interface OpenAiKeyStatus {
   configured: boolean;
@@ -381,6 +569,198 @@ export interface CallLogRow {
   lead: { id: number; name: string; phone: string } | null;
   created_at: string;
   tenant: LogTenant | null;
+}
+
+// ── Phase 4: lead intelligence (P4-01 … P4-06) ──
+
+/** Distinguishes "we asked and they didn't know" from "we never asked" (P4-01). */
+export type KnowledgeState =
+  | "known"
+  | "unknown"
+  | "not_asked"
+  | "refused"
+  | "not_applicable";
+
+export type FactStatus = "active" | "superseded" | "disputed" | "retracted";
+
+/** `ai_inference` can never carry explicitly_confirmed — enforced by a DB check constraint. */
+export type FactSource =
+  | "call"
+  | "form"
+  | "sms"
+  | "email"
+  | "import"
+  | "manual"
+  | "ai_inference";
+
+export interface LeadFact {
+  id: number;
+  fact_key: string;
+  /** Spoken-friendly label, e.g. "budget up to" rather than "max". */
+  label: string;
+  category: string;
+  fact_value: string;
+  normalised_value: string;
+  knowledge_state: KnowledgeState;
+  source_type: FactSource;
+  source_call_id: number | null;
+  evidence_text: string;
+  evidence_turn_id: string;
+  confidence: number;
+  explicitly_confirmed: boolean;
+  status: FactStatus;
+  superseded_by_id: number | null;
+  is_active: boolean;
+  first_seen_at: string;
+  last_confirmed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FirstInteraction {
+  original_source: string;
+  original_message: string;
+  original_service_interest: string;
+  original_source_page: string;
+  campaign: string | null;
+  utm_source: string;
+  utm_campaign: string;
+  urgency: string;
+  location: string;
+  budget_text: string;
+  expectation: string;
+  objection: string;
+  consent_snapshot: Record<string, unknown>;
+  first_contact_result: string;
+  first_contact_call_id: number | null;
+  first_contact_at: string | null;
+  sealed: boolean;
+  occurred_at: string;
+}
+
+export interface LatestInteraction {
+  latest_call_id: number | null;
+  latest_outcome: string;
+  latest_channel: string;
+  latest_at: string | null;
+  confirmed_requirements: {
+    fact_key: string;
+    label: string;
+    value: string;
+    confidence: number;
+    call_id: number | null;
+    confirmed_at: string | null;
+  }[];
+  current_objection: string;
+  sentiment: string;
+  next_appointment_id: number | null;
+  promised_followup: string;
+  promised_followup_at: string | null;
+  unresolved_questions: { question: string; asked_on_call_id: number | null }[];
+  contact_preference: string;
+  next_best_action: string;
+  next_best_action_reason: string;
+  next_best_action_confidence: number;
+  relationship_stage: string;
+  updated_at: string;
+}
+
+export interface LeadFactsPayload {
+  facts: LeadFact[];
+  first_interaction: FirstInteraction | null;
+  latest_interaction: LatestInteraction | null;
+  open_reviews: number;
+}
+
+export type LeadFactAction =
+  | { action: "confirm"; evidence?: string }
+  | { action: "correct"; value: string; evidence?: string }
+  | { action: "retract"; reason?: string };
+
+export interface MemoryEvent {
+  id: number;
+  event_type: string;
+  summary: string;
+  /** {"old": …, "new": …, "evidence": …} — the diff, kept even if the facts are archived. */
+  payload: Record<string, unknown>;
+  source_type: FactSource;
+  call_id: number | null;
+  fact_id: number | null;
+  appointment_id: number | null;
+  actor: string | null;
+  occurred_at: string;
+  created_at: string;
+}
+
+export interface MemoryQuery {
+  call?: number;
+  event_type?: string;
+  since?: string;
+  until?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export type ReviewKind =
+  | "conflict"
+  | "low_confidence"
+  | "needs_readback"
+  | "unverified_identity";
+export type ReviewStatus = "open" | "accepted" | "rejected" | "superseded";
+
+export interface ReviewItem {
+  id: number;
+  kind: ReviewKind;
+  status: ReviewStatus;
+  lead: { id: number; name: string; phone: string };
+  proposed: { fact_key?: string; value?: string; category?: string; [k: string]: unknown };
+  /** What is on file today — without it the reviewer cannot adjudicate anything. */
+  conflicting: {
+    id: number;
+    fact_key: string;
+    value: string;
+    explicitly_confirmed: boolean;
+    confidence: number;
+    evidence_text: string;
+    source_call_id: number | null;
+  } | null;
+  source_call_id: number | null;
+  evidence_text: string;
+  confidence: number;
+  resolution_note: string;
+  resolved_by: string | null;
+  resolved_at: string | null;
+  created_at: string;
+}
+
+export interface ReviewQuery {
+  status?: ReviewStatus | "all";
+  kind?: ReviewKind;
+  lead?: number;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ReviewQueuePage extends LogPage<ReviewItem> {
+  open_count: number;
+}
+
+export interface CampaignRow {
+  id: number;
+  name: string;
+  description: string;
+  trigger_event: string;
+  is_active: boolean;
+  lead_count: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CampaignInput {
+  name: string;
+  description?: string;
+  trigger_event?: string;
+  is_active?: boolean;
 }
 
 export const api = {
@@ -473,8 +853,76 @@ export const api = {
     http.get<{ tenants: AdminTenant[] }>("/admin/tenants").then((r) => r.data.tenants),
   adminSuspend: (id: number) =>
     http.post<{ id: number; status: string }>(`/admin/tenants/${id}/suspend`).then((r) => r.data),
-  adminAudit: () =>
-    http.get<{ entries: AuditEntry[] }>("/admin/audit").then((r) => r.data.entries),
+  // NB: call as `() => api.adminAudit()`, never as a bare `queryFn: api.adminAudit` —
+  // React Query passes a QueryFunctionContext as arg 0, which would land in `params`.
+  adminAudit: (params: { tenant?: string; action?: string } = {}) =>
+    http.get<{ entries: AuditEntry[] }>("/admin/audit", { params }).then((r) => r.data.entries),
+
+  // ── number suppression (Phase 3, P3-03) ──
+  adminSuppressions: (params: SuppressionQuery = {}) =>
+    http.get<SuppressionPage>("/admin/suppressions", { params }).then((r) => r.data),
+  /** POST-for-read on purpose: a raw number in a query string lands in access logs,
+   *  any CDN in front, and browser history. Returns EVERY blocking row, unscoped. */
+  adminSuppressionCheck: (phone: string) =>
+    http
+      .post<{ suppressed: boolean; matches: SuppressionRow[] }>("/admin/suppressions/check", { phone })
+      .then((r) => r.data),
+  adminSuppressCreate: (body: {
+    phone: string;
+    reason: string;
+    tenant_slug?: string;
+    /** Required and equal to "GLOBAL" when tenant_slug is omitted — a platform-wide row
+     *  blocks every tenant. */
+    confirm?: string;
+  }) =>
+    http
+      .post<{ suppressed: boolean; created: boolean; scope: string }>("/admin/suppress-number", body)
+      .then((r) => r.data),
+  /** `confirm` must equal the row's 12-char hash prefix. */
+  adminSuppressionDelete: (id: number, confirm: string, reason?: string) =>
+    http
+      .delete<{ removed: number }>(`/admin/suppressions/${id}`, { data: { confirm, reason } })
+      .then((r) => r.data),
+
+  // ── dead-letter queue (Phase 3, P3-05) ──
+  deadLetters: (params: DeadLetterQuery = {}) =>
+    http.get<DeadLetterPage>("/admin/dead-letters", { params }).then((r) => r.data),
+  deadLetterDetail: (id: number) =>
+    http.get<DeadLetterRow>(`/admin/dead-letters/${id}`).then((r) => r.data),
+  deadLetterReplay: (id: number) =>
+    http.post<DeadLetterOutcome>(`/admin/dead-letters/${id}/replay`).then((r) => r.data),
+  deadLetterDiscard: (id: number, note?: string) =>
+    http.post<DeadLetterOutcome>(`/admin/dead-letters/${id}/discard`, { note }).then((r) => r.data),
+  deadLetterReview: (id: number, note: string) =>
+    http.post<DeadLetterOutcome>(`/admin/dead-letters/${id}/review`, { note }).then((r) => r.data),
+  /** `confirm` must be exactly `"REPLAY 12"` / `"DISCARD 3"`, matching the id count. */
+  deadLetterBulk: (action: "replay" | "discard", ids: number[], confirm: string, note?: string) =>
+    http
+      .post<DeadLetterBulkResult>("/admin/dead-letters/bulk", { action, ids, confirm, note })
+      .then((r) => r.data),
+
+  // ── feature flags & emergency controls (Phase 3, P3-02) ──
+  adminFlags: () =>
+    http.get<{ flags: FeatureFlagRow[] }>("/admin/flags").then((r) => r.data.flags),
+  adminSetFlag: (body: FlagWrite) =>
+    http.post<FeatureFlagRow>("/admin/flags", body).then((r) => r.data),
+  /** Removes the row so the key falls back to its code default. `confirm` is the flag key. */
+  adminDeleteFlag: (id: number, confirm: string) =>
+    http.delete<{ removed: number }>(`/admin/flags/${id}`, { data: { confirm } }).then((r) => r.data),
+
+  // ── operator health overview (Phase 3, P3-04) ──
+  // Always 200, even when overall is "unavailable" — the status code is about fetching the
+  // report, not its verdict. `fresh` bypasses the server-side cache (rate-limited there).
+  healthOverview: (fresh = false) =>
+    http
+      .get<HealthOverview>("/health/overview", { params: fresh ? { fresh: 1 } : {} })
+      .then((r) => r.data),
+
+  // ── shared idempotency ledger (Phase 3, P3-01) ──
+  adminIdempotency: (params: LedgerQuery = {}) =>
+    http.get<LedgerPage>("/admin/idempotency", { params }).then((r) => r.data),
+  adminIdempotencyDetail: (id: number) =>
+    http.get<LedgerRow>(`/admin/idempotency/${id}`).then((r) => r.data),
   adminGetOpenAiKey: () => http.get<OpenAiKeyStatus>("/admin/openai-key").then((r) => r.data),
   adminSetOpenAiKey: (openai_api_key: string, openai_model?: string) =>
     http.put<OpenAiKeyStatus>("/admin/openai-key", { openai_api_key, openai_model }).then((r) => r.data),
@@ -593,6 +1041,33 @@ export const api = {
   // ── manual outbound message (SMS / email) ──
   sendLeadMessage: (id: number, payload: { channel: "sms" | "email"; body: string; subject?: string }) =>
     http.post<Message>(`/leads/${id}/message`, payload).then((r) => r.data),
+
+  // ── Phase 4: lead memory (P4-01 … P4-06) ──
+  getLeadFacts: (id: number, params: { history?: 1; category?: string } = {}) =>
+    http.get<LeadFactsPayload>(`/leads/${id}/facts`, { params }).then((r) => r.data),
+  patchLeadFact: (leadId: number, factId: number, payload: LeadFactAction) =>
+    http
+      .patch<{ fact: LeadFact | null }>(`/leads/${leadId}/facts/${factId}`, payload)
+      .then((r) => r.data),
+  getLeadMemory: (id: number, params: MemoryQuery = {}) =>
+    http.get<LogPage<MemoryEvent>>(`/leads/${id}/memory`, { params }).then((r) => r.data),
+
+  // ── Phase 4: memory review queue (P4-05 / P4-08) ──
+  getReviewQueue: (params: ReviewQuery = {}) =>
+    http.get<ReviewQueuePage>("/review-queue", { params }).then((r) => r.data),
+  resolveReview: (id: number, payload: { accept: boolean; note?: string; value?: string }) =>
+    http
+      .post<{ item: ReviewItem; fact: LeadFact | null }>(`/review-queue/${id}/resolve`, payload)
+      .then((r) => r.data),
+
+  // ── Phase 4: campaigns ──
+  getCampaigns: () => http.get<CampaignRow[]>("/settings/campaigns").then((r) => r.data),
+  createCampaign: (payload: CampaignInput) =>
+    http.post<CampaignRow>("/settings/campaigns", payload).then((r) => r.data),
+  updateCampaign: (id: number, payload: Partial<CampaignInput>) =>
+    http.patch<CampaignRow>(`/settings/campaigns/${id}`, payload).then((r) => r.data),
+  deleteCampaign: (id: number) =>
+    http.delete(`/settings/campaigns/${id}`).then((r) => r.data),
 
   // ── public intake ──
   submitLead: (payload: Record<string, unknown>) =>

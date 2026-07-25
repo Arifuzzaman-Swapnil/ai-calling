@@ -13,23 +13,54 @@ logger = logging.getLogger(__name__)
 def record(tenant, kind: str, quantity: float = 1, call_log=None, external_ref: str = "") -> None:
     """Write a UsageRecord. Best-effort; never raises.
 
-    When `external_ref` is given, the write is idempotent: a retried save_call / re-dial with
-    the same (tenant, kind, external_ref) is a no-op instead of double-counting (Phase 2, 2B /
-    finding #4). get_or_create is race-safe against the uniq_usage_external_ref constraint.
-    Ref-less callers (llm_tokens/embedding_tokens accumulate per turn) keep the additive insert.
+    When `external_ref` is given the write is idempotent, and since Phase 3 (P3-01) it also
+    goes through the shared idempotency ledger under the `usage:record` operation, so billing
+    events appear in the same audit trail as calls, bookings, recordings and calendar writes.
+    The `uniq_usage_external_ref` constraint is retained as the secondary safeguard and
+    remains the last word on the race — which is why `fail_open=True` is correct here.
+
+    Ref-less callers (llm_tokens/embedding_tokens accumulate per turn) keep the additive
+    insert and are deliberately NOT ledgered: every turn is a distinct legitimate event with
+    no natural key, so a ledger row per turn would be pure noise.
     """
     if tenant is None:
         return
     try:
         from tenants.models import UsageRecord
 
-        if external_ref:
-            UsageRecord.objects.get_or_create(
-                tenant=tenant, kind=kind, external_ref=external_ref,
-                defaults={"quantity": quantity, "call_log": call_log},
-            )
-        else:
-            UsageRecord.objects.create(tenant=tenant, kind=kind, quantity=quantity, call_log=call_log)
+        if not external_ref:
+            UsageRecord.objects.create(tenant=tenant, kind=kind, quantity=quantity,
+                                       call_log=call_log)
+            return
+
+        from crm.services import idempotency
+
+        acq = idempotency.acquire(
+            "usage:record", f"t{tenant.id}:{kind}:{external_ref}", tenant=tenant,
+            req_hash=idempotency.request_hash(
+                {"tenant": tenant.id, "kind": kind, "quantity": quantity, "ref": external_ref}),
+            lease_seconds=30, ttl_days=3, fail_open=True,
+        )
+        if acq.conflict:
+            # This is where the ledger earns its keep. Today, re-metering the same
+            # external_ref with a DIFFERENT quantity silently keeps the first value with no
+            # signal at all. Now it is an ERROR, which DBLogHandler persists to SystemLog and
+            # the logs page surfaces. Still must not raise — metering is best-effort.
+            logger.error(
+                "usage:record conflict for %s (kind=%s): quantity %s differs from the "
+                "originally metered value; not double-counting", external_ref, kind, quantity)
+            return
+        if acq.replay or acq.in_progress:
+            return
+
+        row, created = UsageRecord.objects.get_or_create(
+            tenant=tenant, kind=kind, external_ref=external_ref,
+            defaults={"quantity": quantity, "call_log": call_log},
+        )
+        idempotency.mark_succeeded(
+            acq.record, payload={"usage_record_id": row.id, "quantity": quantity,
+                                 "created": created},
+            result_type="usage_record", result_id=row.id)
     except Exception:
         logger.exception("usage.record failed (%s, %s)", kind, quantity)
 

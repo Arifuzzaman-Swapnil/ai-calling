@@ -101,11 +101,28 @@ def tts_voice(tenant) -> str:
 # via TenantConfig.recording_disclosure.
 DEFAULT_DISCLOSURE = "Quick heads up — this call is recorded, and you're speaking with an AI assistant."
 
+# The AI-identity half of the disclosure is NOT overridable (S0-2). A tenant may reword the
+# notice — jurisdictions differ on the recording wording — but every jurisdiction we sell into
+# requires the caller be told they are talking to a machine, so a custom disclosure that omits
+# it gets this sentence appended rather than silently replacing the default outright.
+AI_IDENTITY_NOTICE = "You're also speaking with an AI assistant."
+_AI_IDENTITY_MARKERS = (
+    "ai assistant", "a.i. assistant", "ai agent", "ai representative", "artificial intelligence",
+    "automated assistant", "virtual assistant", "automated system", "digital assistant",
+)
+
+
+def discloses_ai_identity(text: str) -> bool:
+    """True when `text` already tells the caller they are speaking with an AI."""
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in _AI_IDENTITY_MARKERS)
+
 
 def greeting(tenant, lead, direction: str = "outbound") -> str:
     """The first spoken line. Per-tenant welcome, else a personalized default. A recording + AI
     disclosure is spoken FIRST, before any greeting — disclosure that comes after pleasantries isn't
-    disclosure. The tenant's own `recording_disclosure` wins; otherwise DEFAULT_DISCLOSURE is used.
+    disclosure. The tenant's own `recording_disclosure` wins for the recording wording, but the
+    AI-identity notice is always present: a custom disclosure that omits it gets it appended.
 
     `direction` shapes the DEFAULT greeting only: an inbound caller dialed us, so the
     outbound "calling on behalf of…" opener is wrong for them. A tenant's custom
@@ -115,6 +132,8 @@ def greeting(tenant, lead, direction: str = "outbound") -> str:
     disclosure = ((getattr(cfg, "recording_disclosure", "") or "").strip() if cfg else "") or DEFAULT_DISCLOSURE
     if not disclosure.endswith((".", "!", "?")):
         disclosure += "."
+    if not discloses_ai_identity(disclosure):
+        disclosure += f" {AI_IDENTITY_NOTICE}"
     disclosure += " "
     if cfg and cfg.welcome_greeting:
         # Allow a {name} placeholder in the tenant's custom greeting.

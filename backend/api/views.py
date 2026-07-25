@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from rest_framework import generics, status
 from rest_framework.decorators import (
     api_view,
@@ -756,7 +757,12 @@ def _post_call_messaging(lead, disposition: str):
         schedule_retry(lead.id, (lead.call_attempts or 1) + 1)
     elif disposition in (Disposition.QUALIFIED_MANUAL, Disposition.NOT_READY, Disposition.CALLBACK):
         ctx = {"first_name": lead.first_name, "next_step": lead.next_action, "booking_url": base}
-        send_sms_task(lead.id, Message.Kind.FOLLOWUP, ctx)
+        # Dispatch to a worker after commit, matching crm.tasks.notify_booking (S0-5): called
+        # inline this ran the carrier round-trip on the request thread, so it bypassed the
+        # queue's retry/backoff and dead-lettering and could act on an uncommitted lead.
+        transaction.on_commit(
+            lambda: send_sms_task.delay(lead.id, Message.Kind.FOLLOWUP, ctx)
+        )
 
 
 def settings_booking_url() -> str:
@@ -913,6 +919,23 @@ def fn_book_appointment(request):
     return Response(payload, status=status.HTTP_200_OK)
 
 
+def _parse_callback_datetime(raw):
+    """Parse an agent-supplied callback datetime, returning None when unusable.
+
+    The value arrives straight from the LLM's function arguments, so "next tuesday"
+    or "" are as likely as an ISO timestamp; assigning either to the DateTimeField
+    raises mid-call. Naive values are anchored to the active timezone.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    parsed = parse_datetime(raw)
+    if parsed is None:
+        return None
+    if timezone.is_naive(parsed):
+        parsed = timezone.make_aware(parsed, timezone.get_current_timezone())
+    return parsed
+
+
 @api_view(["POST"])
 @authentication_classes([])  # see fn_check_availability
 @permission_classes([AllowAny])
@@ -921,19 +944,27 @@ def fn_log_callback(request):
     if not verify_function_token(request):
         return Response({"error": "unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
     args = _function_args(request)
-    # lead_id can come straight from the LLM's function args, so it is not guaranteed
-    # numeric — a raw ORM id= lookup raises ValueError on e.g. "abc" (a 500 mid-call).
-    try:
-        lead = Lead.objects.filter(id=int(args.get("lead_id"))).first()
-    except (TypeError, ValueError):
-        lead = None
+    # Tenant-scoped via _resolve_lead like every sibling handler. The raw id= lookup this
+    # replaced let a call on tenant A resolve — and write to — tenant B's lead, since the
+    # LLM supplies lead_id and it was never checked against the call's tenant.
+    lead = _resolve_lead(args)
     if not lead:
         return Response({"response": "Noted."}, status=status.HTTP_200_OK)
-    lead.callback_datetime = args.get("callback_datetime") or None
+    fields = ["next_action", "status", "disposition", "updated_at"]
+    when = _parse_callback_datetime(args.get("callback_datetime"))
+    if when is not None:
+        lead.callback_datetime = when
+        fields.append("callback_datetime")
     lead.next_action = f"callback: {args.get('reason', 'requested')}"
     lead.status = "callback"
     lead.disposition = Disposition.CALLBACK
-    lead.save()
+    lead.save(update_fields=fields)
+
+    from tenants import audit
+
+    audit.log("lead.callback_logged", tenant=lead.tenant, target_type="lead",
+              target_id=lead.id, via="retell_function",
+              callback_at=when.isoformat() if when else "")
     return Response({"response": "Got it, we'll call you back then."}, status=status.HTTP_200_OK)
 
 
@@ -1039,8 +1070,13 @@ def _resolve_lead(args: dict, *, create: bool = False):
     Tenant-scoped (Phase 2, 2H / finding #2): when the call metadata carries a tenant_id
     (every outbound dial stamps one — crm/services/retell.py), every lookup filters by it,
     so tenant A's live agent can never resolve or mutate tenant B's lead that shares the
-    same phone number. The unscoped lookup remains ONLY as the explicit legacy fallback for
-    calls with no tenant in their metadata (pre-multi-tenant/single-tenant deployments).
+    same phone number.
+
+    Fail-closed on lead_id (S0-1): that id is LLM-supplied and trivially enumerable, so an
+    unscoped id lookup let a call on tenant A resolve — and write to — tenant B's lead. It is
+    now honoured ONLY under a resolved tenant (metadata tenant_id, else a TenantPhoneNumber
+    match on the call's numbers). The phone fallback below keeps the legacy single-tenant
+    path working: that number comes from the carrier, not from the model.
 
     Fail-closed create (Phase 1G): a lead is created ONLY under a deterministically resolved
     tenant (_tenant_for_call — tenant_id in metadata, else a TenantPhoneNumber match). A mid-call
@@ -1053,18 +1089,28 @@ def _resolve_lead(args: dict, *, create: bool = False):
     except (TypeError, ValueError):
         tenant_id = None
 
+    if tenant_id is None:
+        fallback = _tenant_for_call(args)
+        tenant_id = fallback.id if fallback is not None else None
+
     def _scoped(qs):
         return qs.filter(tenant_id=tenant_id) if tenant_id else qs
 
     if args.get("lead_id"):
-        # lead_id can come straight from the LLM's function args, so it is not
-        # guaranteed numeric — a raw ORM id= lookup raises ValueError on e.g. "abc".
-        try:
-            lead = _scoped(Lead.objects.filter(id=int(args["lead_id"]))).first()
-        except (TypeError, ValueError):
-            lead = None
-        if lead:
-            return lead
+        if tenant_id is None:
+            logger.warning(
+                "Ignoring mid-call lead_id: no tenant_id in call metadata and no "
+                "TenantPhoneNumber match for the call's numbers"
+            )
+        else:
+            # lead_id can come straight from the LLM's function args, so it is not
+            # guaranteed numeric — a raw ORM id= lookup raises ValueError on e.g. "abc".
+            try:
+                lead = _scoped(Lead.objects.filter(id=int(args["lead_id"]))).first()
+            except (TypeError, ValueError):
+                lead = None
+            if lead:
+                return lead
 
     e164 = normalize_phone(args.get("phone")) if args.get("phone") else None
     if not e164:
@@ -1091,8 +1137,18 @@ def _resolve_lead(args: dict, *, create: bool = False):
         )
         return None
 
+    # A purged/DNC number must not come back as a clean lead just because it called in
+    # again: lead_purge writes a SuppressedNumber tombstone precisely so the record can be
+    # deleted without losing the do-not-contact decision.
+    from crm.models import SuppressedNumber
+
+    if SuppressedNumber.is_suppressed(e164, tenant=tenant):
+        logger.warning("Refusing mid-call lead creation (phone ending %s): number is suppressed",
+                       e164[-4:])
+        return None
+
     first, last = _split_name(args.get("name", ""))
-    return Lead.objects.create(
+    lead = Lead.objects.create(
         # Fail-closed: the resolved Tenant from _tenant_for_call (guaranteed non-None above),
         # not the raw args tenant_id (which may be None → orphan).
         tenant=tenant,
@@ -1103,8 +1159,28 @@ def _resolve_lead(args: dict, *, create: bool = False):
         message=args.get("summary", ""),
         lead_source="manual",
         timezone=infer_timezone(e164) or "",
-        voice_consent=True,  # they are live on a call
+        # Consent on creation (Phase 3, V3): calling us is NOT consent to be marketed to.
+        # This previously set voice_consent=True ("they are live on a call"), which is the
+        # exact gate can_call() reads (crm/utils/consent.py) and the retry sweep dials on
+        # (crm/services/scheduler.py) — so a lead the agent invented mid-call became
+        # authorized for FUTURE OUTBOUND DIALING with no Consent audit row behind it.
+        # The sibling path voice/tools.py:781-791 was already fixed this way; these two
+        # creation paths for the same situation must not disagree.
+        voice_consent=False,
     )
+    # Append-only record of how this lead came to exist, so "we never had consent" is
+    # provable later rather than inferred from a blank column.
+    try:
+        from crm.models import Consent
+
+        Consent.objects.create(
+            lead=lead, channel=Consent.Channel.VOICE, action=Consent.Action.REVOKED,
+            source="mid-call-create",
+            note="Lead created mid-call; inbound contact is not outbound consent.",
+        )
+    except Exception:  # never break a live call over an audit row
+        logger.exception("could not write the creation Consent row for lead %s", lead.id)
+    return lead
 
 
 def _tenant_for_call(args: dict):
@@ -1285,7 +1361,10 @@ def messages_send(request):
 
     kind = data.get("kind", Message.Kind.FOLLOWUP)
     ctx = data.get("ctx", {"first_name": lead.first_name})
-    send_sms_task(lead.id, kind, ctx, data.get("appointment_id"))
+    appointment_id = data.get("appointment_id")
+    transaction.on_commit(
+        lambda: send_sms_task.delay(lead.id, kind, ctx, appointment_id)
+    )
     return Response({"ok": True}, status=status.HTTP_200_OK)
 
 
@@ -1398,7 +1477,9 @@ def lead_purge(request, pk):
     if lead.is_dnc and lead.phone_hash:
         SuppressedNumber.objects.get_or_create(
             tenant=tenant, phone_hash=lead.phone_hash,
-            defaults={"reason": "purged DNC lead"})
+            defaults={"reason": "purged DNC lead",
+                      "source": SuppressedNumber.Source.LEAD_PURGE,
+                      "created_by": request.user if request.user.is_authenticated else None})
 
     from tenants import audit
 
@@ -1506,7 +1587,9 @@ def lead_send_message(request, pk):
         msg = send_sms(lead, kind=Message.Kind.MANUAL, body=body)
 
     from tenants import usage
-    usage.record(getattr(lead, "tenant", None), "email" if channel == "email" else "sms", 1)
+    kind = "email" if channel == "email" else "sms"
+    usage.record(getattr(lead, "tenant", None), kind, 1,
+                 external_ref=f"{kind}:{msg.id}" if msg else "")
     code = status.HTTP_201_CREATED if msg.status != "failed" else status.HTTP_502_BAD_GATEWAY
     return Response(MessageSerializer(msg).data, status=code)
 
@@ -1681,10 +1764,16 @@ def manage_cancel(request, token):
 
     scheduling.cancel_booking(appt)
     from crm.tasks import send_email_task
-    send_email_task(appt.lead.id, "cancelled", {
+
+    ctx = {
         "first_name": appt.lead.first_name,
         "event_type": appt.get_event_type_display(),
-    }, appt.id)
+    }
+    # After commit, on a worker (S0-5) — an inline SMTP round-trip here held the request
+    # thread for the length of the mail server's response, on a public token-auth endpoint.
+    transaction.on_commit(
+        lambda: send_email_task.delay(appt.lead.id, "cancelled", ctx, appt.id)
+    )
     return Response({"ok": True, "status": "cancelled"}, status=status.HTTP_200_OK)
 
 

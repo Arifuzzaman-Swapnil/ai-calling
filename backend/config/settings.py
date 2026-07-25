@@ -76,6 +76,10 @@ INSTALLED_APPS = [
     "tenants",
     "crm",
     "api",
+    # Phase 4 — evidence-backed lead memory + custom AI questions. Its own app so the
+    # Phase 4/5/6 model growth stays out of crm's migration chain (which already has a
+    # crm.0024 ↔ tenants.0013 interdependency).
+    "intelligence",
 ]
 
 MIDDLEWARE = [
@@ -138,6 +142,39 @@ apply_postgres_hardening(DATABASES, env, DEBUG)
 
 # Redis — shared voice-session store (Part P2) + Celery broker. Empty = in-memory dev fallback.
 REDIS_URL = env("REDIS_URL", default="")
+
+# Two cache aliases on purpose (Phase 3, P3-04). Django had NO CACHES block at all, so it
+# silently used LocMemCache — which is PER PROCESS, making any cross-process signal (like a
+# Celery Beat heartbeat the web process must read) structurally impossible.
+#
+# `default` deliberately STAYS LocMem: DRF throttling uses it, and swapping the throttle
+# backend inside a health feature would be an unreviewable behaviour change. NOTE that this
+# means throttle counters are per-gunicorn-worker, i.e. the effective `login` and
+# `public_write` limits are N_workers × the configured value. That is a real pre-existing
+# weakness and is tracked separately — do not "fix" it here by accident.
+#
+# `shared` is the cross-process channel: Redis when configured, LocMem otherwise (in which
+# case the beat probe correctly reports `unknown` rather than a false negative).
+CACHES = {
+    "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},
+    "shared": (
+        {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": REDIS_URL,
+            "TIMEOUT": 300,
+        }
+        if REDIS_URL
+        else {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "shared-fallback",
+        }
+    ),
+}
+
+# Live third-party probes (OpenAI /v1/models, carrier APIs) cost money and quota and can
+# rate-limit. Off by default — the health overview reports config presence instead.
+HEALTH_LIVE_PROBES = env("HEALTH_LIVE_PROBES", default=False, cast=bool)
+HEALTH_CACHE_SECONDS = env("HEALTH_CACHE_SECONDS", default=15, cast=int)
 VOICE_SESSION_TTL = env("VOICE_SESSION_TTL", default=3600, cast=int)
 # Multi-brain (Phase 2 T2.4): if a call's brain errors mid-call, retry the other configured brain
 # once so a provider outage doesn't drop the call. Opt-in — off by default (a Gemini-selected call
@@ -205,6 +242,12 @@ if _RECORDINGS_S3_BUCKET:
 # validate_production_config() refuses to boot without one of the two (Phase 2, 2A).
 ALLOW_LOCAL_MEDIA = env("ALLOW_LOCAL_MEDIA", default=False, cast=bool)
 
+# Accept Twilio webhooks with no/invalid signature (S0-4). Local development only — it opens
+# messages_send, sms_status_webhook_twilio and recording_webhook_twilio to anyone who can reach
+# the host. This replaces an implicit fail-open on DEBUG, which CI itself ran under (so no test
+# ever exercised the real signature path). validate_production_config() refuses it outside local.
+ALLOW_UNVERIFIED_TWILIO_WEBHOOKS = env("ALLOW_UNVERIFIED_TWILIO_WEBHOOKS", default=False, cast=bool)
+
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Frontend base URL (public SPA) — used to build reschedule/manage links in emails.
@@ -223,6 +266,9 @@ EMAIL_PORT = env("EMAIL_PORT", default=587, cast=int)
 EMAIL_HOST_USER = env("EMAIL_HOST_USER", default="")
 EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", default="")
 EMAIL_USE_TLS = env("EMAIL_USE_TLS", default=True, cast=bool)
+# Django's SMTP backend blocks indefinitely without this — an unreachable mail server would
+# otherwise pin a Celery worker (and, before S0-5, a request thread) until the OS gave up.
+EMAIL_TIMEOUT = env("EMAIL_TIMEOUT", default=10, cast=int)
 DEFAULT_FROM_EMAIL = env(
     "DEFAULT_FROM_EMAIL", default="Jahid Khan <no-reply@cbamhomes.com>"
 )
@@ -379,6 +425,26 @@ TELNYX = {
     # Ed25519 public key (base64) from the Telnyx portal — verifies webhook signatures.
     "PUBLIC_KEY": env("TELNYX_PUBLIC_KEY", default=""),
 }
+
+# ─── Test-run carrier lockout (safety) ───
+# `settings.py` reads backend/.env unconditionally, including under `manage.py test`. On a
+# developer machine that .env holds REAL carrier credentials, so the suite was reaching live
+# providers: `crm.services.twilio_sms.send_sms` found Telnyx configured, POSTed to
+# api.telnyx.com, and recorded the Message as "sent" — a real, billable send to whatever
+# number the fixture used, on every local run.
+#
+# CI never saw it (no .env there), which is exactly why it survived: the only visible symptom
+# was `test_fn_hardening.test_retry_after_failed_send_still_goes_through` failing locally,
+# because that test asserts the send FAILS when no provider is configured.
+#
+# Blank the two credentials that AUTHORISE sending, and nothing else. The numbers and ids
+# stay, so configuration-shape assertions (telephony status, go-live checks, TeXML contract)
+# are unaffected — but `_twilio_configured()` / `_telnyx_configured()` both return False, so
+# send_sms takes its no-provider branch and records "failed" without touching the network.
+TESTING = "test" in sys.argv
+if TESTING:
+    TWILIO = {**TWILIO, "ACCOUNT_SID": "", "AUTH_TOKEN": ""}
+    TELNYX = {**TELNYX, "API_KEY": ""}
 
 # ─── Google Calendar (read-only import) — calendar §9 ───
 # Empty until you create an OAuth 2.0 "Web application" client in Google Cloud Console,

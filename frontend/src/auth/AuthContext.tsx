@@ -12,6 +12,10 @@ interface AuthState {
 
 const Ctx = createContext<AuthState | null>(null);
 
+/** Exported so tests can supply an auth state directly instead of booting AuthProvider
+ * (which calls api.me() on mount). Not for use in app code — use `useAuth()`. */
+export const AuthCtx = Ctx;
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<Me | null>(null);
   const [ready, setReady] = useState(false);

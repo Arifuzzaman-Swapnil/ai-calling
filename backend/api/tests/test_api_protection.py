@@ -134,3 +134,37 @@ class RequestLimitTests(TestCase):
 
         self.assertLessEqual(settings.DATA_UPLOAD_MAX_MEMORY_SIZE, 10 * 1024 * 1024)
         self.assertLessEqual(settings.DATA_UPLOAD_MAX_NUMBER_FIELDS, 1000)
+
+
+class TwilioWebhookSignatureTests(TestCase):
+    """S0-4: unsigned Twilio callbacks are rejected unless explicitly opted in.
+
+    Previously the bypass keyed off settings.DEBUG, and CI runs with DJANGO_DEBUG=True and no
+    TWILIO_AUTH_TOKEN — so every test exercised the fail-open branch and this regression was
+    structurally uncatchable.
+    """
+
+    def setUp(self):
+        self.rf = RequestFactory()
+
+    @override_settings(ALLOW_UNVERIFIED_TWILIO_WEBHOOKS=False, TWILIO={"AUTH_TOKEN": ""})
+    def test_unsigned_webhook_is_rejected_by_default(self):
+        from api.auth import verify_twilio_webhook
+
+        request = self.rf.post("/api/webhooks/sms-status/twilio", {})
+        self.assertFalse(verify_twilio_webhook(request))
+
+    @override_settings(ALLOW_UNVERIFIED_TWILIO_WEBHOOKS=True, TWILIO={"AUTH_TOKEN": ""})
+    def test_explicit_opt_in_allows_unsigned_in_dev(self):
+        from api.auth import verify_twilio_webhook
+
+        request = self.rf.post("/api/webhooks/sms-status/twilio", {})
+        self.assertTrue(verify_twilio_webhook(request))
+
+    @override_settings(ALLOW_UNVERIFIED_TWILIO_WEBHOOKS=False, TWILIO={"AUTH_TOKEN": "sekrit"})
+    def test_bad_signature_is_rejected_when_token_configured(self):
+        from api.auth import verify_twilio_webhook
+
+        request = self.rf.post("/api/webhooks/sms-status/twilio", {},
+                               HTTP_X_TWILIO_SIGNATURE="not-a-valid-signature")
+        self.assertFalse(verify_twilio_webhook(request))

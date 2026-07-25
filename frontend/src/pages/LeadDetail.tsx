@@ -31,6 +31,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import EmptyState from "../components/EmptyState";
 import ErrorState from "../components/ErrorState";
+import { LeadMemoryPanel, LeadTimelinePanel } from "../components/LeadMemory";
 import Modal from "../components/Modal";
 import { fmtDur, RecordingBlock } from "../components/RecordingPlayer";
 import ScoreBadge from "../components/ScoreBadge";
@@ -263,8 +264,15 @@ export default function LeadDetail() {
       />
 
       <div className="grid gap-6 lg:grid-cols-3">
-        {/* Left: qualification + source */}
+        {/* Left: memory, qualification, source */}
         <div className="space-y-6">
+          {/* Phase 4 (P4-01…P4-04). Deliberately ABOVE Qualification: these rows carry the
+              evidence, confidence and confirmation state, so they are the authoritative
+              view. The Qualification panel below is the same data flattened into Lead
+              columns — kept because it is compact and familiar, but it cannot show
+              provenance, so it must not be what a rep reads first. */}
+          <LeadMemoryPanel leadId={lead.id} />
+
           <Panel title="Qualification">
             <Field label="Target locations" value={lead.target_locations} />
             <Field label="Property type" value={lead.property_type} />
@@ -279,6 +287,8 @@ export default function LeadDetail() {
             <Field label="Source page" value={lead.source_page} />
             {lead.message && <Field label="Message" value={lead.message} />}
           </Panel>
+
+          <LeadTimelinePanel leadId={lead.id} />
         </div>
 
         {/* Middle+right: script, calls, appointments, messages */}

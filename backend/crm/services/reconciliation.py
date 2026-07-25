@@ -91,11 +91,14 @@ def fail_stuck_queued_messages(now=None) -> int:
 
 def backfill_calendar_events(now=None) -> int:
     """Booked, non-test appointments whose Google Calendar push failed (google_event_id empty
-    but the tenant HAS a connected account) → create the event now. CREATE-ONLY under the same
-    per-appointment row lock as notify_booking_task; deliberately does NOT re-send
-    confirmation SMS/email (their windows have long passed — resending would duplicate)."""
-    from django.db import transaction
+    but the tenant HAS a connected account) → create the event now. CREATE-ONLY; deliberately
+    does NOT re-send confirmation SMS/email (their windows have long passed — resending would
+    duplicate).
 
+    Phase 3, P3-01: delegates to google_calendar.ensure_event, which owns the row lock, the
+    idempotency ledger AND the `calendar_writes` kill switch. This path previously ignored
+    that flag entirely, so an operator's emergency calendar stop was defeated on the next
+    reconcile pass."""
     from crm.models import Appointment
     from crm.services import google_calendar
 
@@ -107,15 +110,8 @@ def backfill_calendar_events(now=None) -> int:
           .select_related("tenant", "lead"))
     for appt in qs:
         try:
-            account = google_calendar.account_for_tenant(appt.tenant)
-            if account is None:
-                continue
-            with transaction.atomic():
-                locked = Appointment.objects.select_for_update().filter(id=appt.id).first()
-                if locked is not None and not locked.google_event_id:
-                    google_calendar.create_meet_event(account, locked)
-                    if locked.google_event_id:
-                        created += 1
+            if google_calendar.ensure_event(appt)["created"]:
+                created += 1
         except Exception:
             logger.exception("calendar backfill failed for appointment %s", appt.id)
     return created

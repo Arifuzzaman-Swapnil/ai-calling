@@ -43,13 +43,15 @@ def book_for_lead(*, lead, start, event_type: str, tz: str, first_name: str | No
     if email:
         lead.email = email
         fields.append("email")
-    if summary:
-        lead.message = summary
-        fields.append("message")
     if fields:
         fields.append("updated_at")
         lead.save(update_fields=fields)
 
+    # `summary` is the agent's recap of THIS booking. It used to be written over
+    # `lead.message` — the lead's original enquiry — which destroyed the one piece of
+    # context every later call and every rep briefing depends on (roadmap P4-03; audit
+    # cross-cutting defect 2). The recap belongs to the appointment, not to the lead's
+    # intake record, so it now lives only on Appointment.notes below.
     notes = ("[test] " if is_test else "") + (summary or lead.message or "")
     appt = scheduling.create_booking(
         lead=lead, start=start, event_type=event_type, tz=tz, notes=notes, is_test=is_test,

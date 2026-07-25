@@ -44,6 +44,16 @@ ENV BUILD_TIME=${BUILD_TIME}
 ENV PYTHONUNBUFFERED=1
 ENV DJANGO_SETTINGS_MODULE="config.settings"
 
+# Drop root (S0-6). The app writes to MEDIA_ROOT (recordings, KB uploads) and STATIC_ROOT at
+# runtime, and Celery Beat writes its schedule file — create and chown those before switching
+# user. Named volumes mounted over these paths inherit the image directory's ownership, so the
+# chown has to happen here rather than at run time. Beat is pointed at a writable schedule path
+# via --schedule in docker-compose; its default is the (now non-writable) working directory.
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/media /app/staticfiles \
+    && chown -R appuser:appuser /app
+USER appuser
+
 # Expose standard port for Django/FastAPI (Gunicorn usually 8000, Uvicorn 8001)
 EXPOSE 8000 8001
 

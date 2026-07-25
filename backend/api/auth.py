@@ -44,24 +44,36 @@ def verify_retell_webhook(request) -> bool:
         return False
 
 
+def _unverified_twilio_allowed() -> bool:
+    """Whether unsigned Twilio webhooks may be accepted (S0-4).
+
+    This used to key off settings.DEBUG, which made the fail-open implicit and far wider than
+    intended: it guards THREE views (messages_send, sms_status_webhook_twilio,
+    recording_webhook_twilio), and CI runs with DJANGO_DEBUG=True and no auth token — so the
+    whole test suite exercised the fail-open path and could never catch a forged callback.
+    It is now an explicit opt-in that config.validation refuses in staging/production.
+    """
+    return bool(getattr(settings, "ALLOW_UNVERIFIED_TWILIO_WEBHOOKS", False))
+
+
 def verify_twilio_webhook(request) -> bool:
     """Verify an inbound Twilio webhook signature.
 
-    Fail-OPEN in dev (no auth_token configured) so SMS processing still works locally.
-    Fail-CLOSED in production: if auth_token is configured, any missing/invalid
-    X-Twilio-Signature is rejected.
+    Fail-CLOSED by default. Local development without carrier credentials can opt in to
+    accepting unsigned callbacks with ALLOW_UNVERIFIED_TWILIO_WEBHOOKS=True.
     """
     try:
         from twilio.request_validator import RequestValidator
     except ImportError:
         logger.warning("twilio package missing — cannot verify webhook signature")
-        return settings.DEBUG
+        return _unverified_twilio_allowed()
 
     auth_token = getattr(settings, "TWILIO", {}).get("AUTH_TOKEN") or ""
     if not auth_token:
-        if settings.DEBUG:
+        if _unverified_twilio_allowed():
             return True
-        logger.error("Rejecting Twilio webhook: TWILIO_AUTH_TOKEN not set in production")
+        logger.error("Rejecting Twilio webhook: TWILIO_AUTH_TOKEN not set and "
+                     "ALLOW_UNVERIFIED_TWILIO_WEBHOOKS is off")
         return False
 
     validator = RequestValidator(auth_token)
