@@ -1,0 +1,43 @@
+# Approved, EXPIRING suppressions for the release security gate (Phase 3, P3-09).
+#
+# Every entry here is a DEBT WITH A DUE DATE, not a permanent silence. The gate script
+# (scripts/audit_gate.py) enforces that:
+#
+#   * an exception may run at most `max_exception_days` from `approved_on`;
+#   * once `expires` passes, the finding blocks again — with a short grace window;
+#   * an entry expired by more than `stale_entry_grace_days` FAILS THE BUILD on its own,
+#     so the list gets cleaned up rather than quietly accumulating;
+#   * CRITICAL findings are NOT waivable here. They need `critical_overrides`, which
+#     demands two approvers and a <=14-day expiry.
+#
+# Adding an entry:
+#   1. Confirm there is genuinely no fix available (check the advisory first — upgrading is
+#      almost always cheaper than the review this costs).
+#   2. Explain in `reason` WHY it is not exploitable here, in terms of this codebase. "Not
+#      affected" with no argument is not a reason.
+#   3. Open a tracking issue and link it.
+#
+# Validate locally before pushing:
+#   python scripts/audit_gate.py validate --exceptions .github/security-exceptions.yml
+version: 1
+
+policy:
+  max_exception_days: 90
+  stale_entry_grace_days: 14
+
+exceptions: []
+#  - id: GHSA-xxxx-xxxx-xxxx        # CVE-…, GHSA-…, PYSEC-…, or npm:<package>
+#    scanner: trivy                 # trivy | pip-audit | npm-audit
+#    package: django
+#    severity: high
+#    reason: >-
+#      No upstream fix yet. The vulnerable code path (X) is unreachable here because Y —
+#      see <file>:<line>.
+#    approved_by: "@handle"
+#    approved_on: 2026-07-26
+#    expires: 2026-09-30
+#    tracking: https://github.com/<owner>/<repo>/issues/NN
+
+# CRITICAL findings only. Two approvers, <=14 days, and the reason must name who accepted
+# the risk. If you are reaching for this, consider rolling back the release instead.
+critical_overrides: []

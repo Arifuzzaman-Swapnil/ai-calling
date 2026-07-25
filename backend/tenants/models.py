@@ -312,6 +312,12 @@ class FeatureFlag(models.Model):
     rollout_percent = models.PositiveSmallIntegerField(null=True, blank=True)
     note = models.CharField(max_length=200, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
+    # Who last flipped this (Phase 3, P3-02). A column, not an audit-feed join: the audit
+    # index is keyed on the flag KEY, so a key with several scoped rows would attribute the
+    # most recent change to any of them.
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                   on_delete=models.SET_NULL,
+                                   related_name="feature_flag_changes")
 
     class Meta:
         indexes = [models.Index(fields=["key", "tenant"])]

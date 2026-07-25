@@ -131,6 +131,89 @@ class TrueConcurrencyTests(TransactionTestCase):
         _run_concurrently(lambda i: usage.record(tenant, "call", 1, external_ref="call:retry"), 2)
         self.assertEqual(UsageRecord.objects.filter(tenant=tenant, kind="call").count(), 1)
 
+    # ── Phase 3, P3-01: the two operations that joined the shared ledger ──
+
+    def test_9_concurrent_calendar_create_makes_one_event(self):
+        """Two dispatches racing on one appointment must produce exactly one Google event,
+        one SUCCEEDED ledger row, and one google_event_id."""
+        from unittest import mock
+
+        from crm.models import IdempotencyRecord, IdempotencyStatus
+        from crm.services import google_calendar
+
+        tenant = _tenant("cc9")
+        lead = _lead(tenant, 1)
+        appt = booking.book_for_lead(lead=lead, start=_slot(tenant),
+                                     event_type=EventType.GENERAL, tz=_TZ)
+
+        calls = []
+        lock = threading.Lock()
+
+        def fake_insert(account, appointment):
+            with lock:
+                calls.append(appointment.pk)
+            appointment.google_event_id = "gev-race"
+            appointment.meet_link = "https://meet.example/race"
+            appointment.save(update_fields=["google_event_id", "meet_link"])
+            return appointment.meet_link
+
+        def fn(i):
+            # Each thread gets its own instance, as two workers would.
+            fresh = Appointment.objects.get(pk=appt.pk)
+            return google_calendar.ensure_event(fresh)
+
+        with mock.patch.object(google_calendar, "account_for_tenant", return_value=object()), \
+             mock.patch.object(google_calendar, "_insert_meet_event", side_effect=fake_insert):
+            results = _run_concurrently(fn, 2)
+
+        self.assertEqual(len(calls), 1, results)
+        appt.refresh_from_db()
+        self.assertEqual(appt.google_event_id, "gev-race")
+        rows = IdempotencyRecord.objects.filter(operation="calendar:create")
+        self.assertEqual(rows.count(), 1)
+        self.assertEqual(rows.first().status, IdempotencyStatus.SUCCEEDED)
+
+    def test_10_replay_after_success_has_no_side_effect(self):
+        """The replay half of "concurrency AND replay tests pass": once succeeded, a further
+        call returns the stored result and never touches Google again."""
+        from unittest import mock
+
+        from crm.services import google_calendar
+
+        tenant = _tenant("cc10")
+        lead = _lead(tenant, 1)
+        appt = booking.book_for_lead(lead=lead, start=_slot(tenant),
+                                     event_type=EventType.GENERAL, tz=_TZ)
+
+        def fake_insert(account, appointment):
+            appointment.google_event_id = "gev-once"
+            appointment.meet_link = "https://meet.example/once"
+            appointment.save(update_fields=["google_event_id", "meet_link"])
+            return appointment.meet_link
+
+        with mock.patch.object(google_calendar, "account_for_tenant", return_value=object()), \
+             mock.patch.object(google_calendar, "_insert_meet_event",
+                               side_effect=fake_insert) as ins:
+            google_calendar.ensure_event(Appointment.objects.get(pk=appt.pk))
+            stale = Appointment.objects.get(pk=appt.pk)
+            stale.google_event_id = ""      # force past the cheap pre-check
+            res = google_calendar.ensure_event(stale)
+
+        self.assertEqual(ins.call_count, 1)
+        self.assertTrue(res["replayed"])
+        self.assertEqual(res["google_event_id"], "gev-once")
+
+    def test_11_concurrent_usage_record_writes_one_ledger_row(self):
+        from crm.models import IdempotencyRecord
+        from tenants import usage
+        from tenants.models import UsageRecord
+
+        tenant = _tenant("cc11")
+        _run_concurrently(
+            lambda i: usage.record(tenant, "call_minutes", 4.0, external_ref="call_minutes:1"), 2)
+        self.assertEqual(UsageRecord.objects.filter(tenant=tenant, kind="call_minutes").count(), 1)
+        self.assertEqual(IdempotencyRecord.objects.filter(operation="usage:record").count(), 1)
+
 
 class DeterministicConcurrencyTests(TestCase):
     """Scenarios whose correctness is a state transition, not a lock race — run on any DB."""

@@ -46,6 +46,7 @@ def _capture_dead_letter(sender=None, task_id=None, exception=None, args=None,
     instead of vanishing into a log line. Best-effort: capture must never mask the original
     failure (and is skipped entirely if the DB itself is the problem)."""
     try:
+        from api.errors import categorize
         from crm.models import DeadLetter
         from utils.correlation import get_correlation_id
 
@@ -56,6 +57,8 @@ def _capture_dead_letter(sender=None, task_id=None, exception=None, args=None,
             kwargs=dict(kwargs or {}),
             error_code=type(exception).__name__ if exception else "",
             error_message=str(exception)[:300] if exception else "",
+            # Phase 3, P3-05: forward-only — historical rows keep "".
+            error_category=categorize(exception),
             correlation_id=get_correlation_id(),
         )
     except Exception:  # pragma: no cover — never compound a failing task
@@ -78,15 +81,23 @@ app.conf.beat_schedule = {
         "task": "voice.recording.purge_expired_recordings_task",
         "schedule": 24 * 3600.0,
     },
-    # Bound the shared idempotency ledger (Phase 2, 2E).
+    # Bound the shared idempotency ledger (Phase 2, 2E). HOURLY since Phase 3 (P3-01):
+    # `usage:record` joined the ledger and is by far its highest-cardinality writer, and
+    # prune_expired deletes at most 5000 rows per run — a daily cadence under-drains.
     "prune-idempotency-records": {
         "task": "crm.tasks.prune_idempotency_task",
-        "schedule": 24 * 3600.0,
+        "schedule": 3600.0,
     },
     # Reconciliation sweeps: stale holds, stuck recordings/messages, missing objects,
     # calendar/usage backfill, abandoned idempotency leases (Phase 2, 2F).
     "reconcile": {
         "task": "crm.tasks.reconcile_task",
         "schedule": 15 * 60.0,
+    },
+    # Beat liveness marker (Phase 3, P3-04). Beat has no inspect API, so the health probe
+    # reads the timestamp this leaves in the shared cache. Cheap by design — one SET/minute.
+    "beat-heartbeat": {
+        "task": "crm.tasks.beat_heartbeat_task",
+        "schedule": 60.0,
     },
 }

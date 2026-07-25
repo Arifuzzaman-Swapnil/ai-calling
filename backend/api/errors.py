@@ -44,6 +44,46 @@ RETRYABLE_CATEGORIES = frozenset({
 })
 
 
+# Exception class name → category. Substring match on the class name only; deliberately not
+# on the message, which can carry PII and secrets.
+_CATEGORY_BY_CLASS_FRAGMENT = (
+    ("Timeout", ErrorCategory.TEMPORARY_EXTERNAL_FAILURE),
+    ("ConnectionError", ErrorCategory.TEMPORARY_EXTERNAL_FAILURE),
+    ("ConnectionReset", ErrorCategory.TEMPORARY_EXTERNAL_FAILURE),
+    ("ServiceUnavailable", ErrorCategory.TEMPORARY_EXTERNAL_FAILURE),
+    ("RateLimit", ErrorCategory.RATE_LIMITED),
+    ("TooManyRequests", ErrorCategory.RATE_LIMITED),
+    ("IntegrityError", ErrorCategory.DATA_INTEGRITY_FAILURE),
+    ("ValidationError", ErrorCategory.VALIDATION_ERROR),
+    ("ValueError", ErrorCategory.VALIDATION_ERROR),
+    ("PermissionDenied", ErrorCategory.AUTHORIZATION_FAILURE),
+    ("Authentication", ErrorCategory.AUTHENTICATION_FAILURE),
+    ("DoesNotExist", ErrorCategory.VALIDATION_ERROR),
+    ("HttpError", ErrorCategory.PERMANENT_EXTERNAL_FAILURE),
+    ("SMTP", ErrorCategory.TEMPORARY_EXTERNAL_FAILURE),
+)
+
+
+def categorize(exc: BaseException | None) -> str:
+    """Best-effort exception → ErrorCategory (Phase 3, P3-05).
+
+    Used to stamp DeadLetter.error_category at capture time so the dead-letter dashboard can
+    filter by "what kind of failure is this" instead of by raw exception class. An explicit
+    `.category` attribute on the exception always wins; otherwise a class-name map; else
+    INTERNAL_BUG, which is the honest default for something we did not anticipate.
+    """
+    if exc is None:
+        return ""
+    explicit = getattr(exc, "category", "")
+    if explicit in ErrorCategory.values:
+        return explicit
+    name = type(exc).__name__
+    for fragment, category in _CATEGORY_BY_CLASS_FRAGMENT:
+        if fragment.lower() in name.lower():
+            return category
+    return ErrorCategory.INTERNAL_BUG
+
+
 def structured_error(code: str, category: str, safe_message: str,
                      retryable: bool | None = None, correlation_id: str = "") -> dict:
     """The standard error body. `retryable` derives from the category unless overridden."""

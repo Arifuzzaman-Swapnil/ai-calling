@@ -28,7 +28,7 @@ export default function Admin() {
 function AiProvidersCard() {
   const qc = useQueryClient();
   const toast = useToast();
-  const { data, isLoading, isError, refetch } = useQuery({ queryKey: ["admin-openai"], queryFn: api.adminGetOpenAiKey });
+  const { data, isLoading, isError, refetch } = useQuery({ queryKey: ["admin-openai"], queryFn: () => api.adminGetOpenAiKey() });
   const [openaiKey, setOpenaiKey] = useState("");
   const [geminiKey, setGeminiKey] = useState("");
   const invalidate = () => qc.invalidateQueries({ queryKey: ["admin-openai"] });
@@ -145,7 +145,7 @@ function ProviderRow({
 function TenantsCard() {
   const qc = useQueryClient();
   const toast = useToast();
-  const { data, isLoading, isError, refetch } = useQuery({ queryKey: ["admin-tenants"], queryFn: api.adminTenants });
+  const { data, isLoading, isError, refetch } = useQuery({ queryKey: ["admin-tenants"], queryFn: () => api.adminTenants() });
   const suspend = useMutation({
     mutationFn: (id: number) => api.adminSuspend(id),
     onSuccess: (r) => {
@@ -226,7 +226,9 @@ function TenantsCard() {
 }
 
 function AuditCard() {
-  const { data, isLoading, isError, refetch } = useQuery({ queryKey: ["admin-audit"], queryFn: api.adminAudit });
+  // Wrapped, not a bare reference: adminAudit now takes params, and React Query would
+  // otherwise pass its QueryFunctionContext as arg 0 and spread it into axios `params`.
+  const { data, isLoading, isError, refetch } = useQuery({ queryKey: ["admin-audit"], queryFn: () => api.adminAudit() });
   if (isLoading) return <Card title="Audit log"><TableSkeleton rows={6} /></Card>;
   if (isError) return <Card title="Audit log"><ErrorState title="Couldn’t load audit log" onRetry={refetch} /></Card>;
   if (!data?.length) {

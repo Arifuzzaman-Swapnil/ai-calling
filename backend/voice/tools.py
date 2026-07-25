@@ -160,7 +160,10 @@ OPENAI_TOOLS = [
                     "timeline": {"type": "string", "description": "When they want to act, e.g. 'in 3 months', 'ASAP', 'just browsing'."},
                     "financing_status": {"type": "string", "description": "Financing / pre-approval status, e.g. 'pre-approved', 'paying cash', 'needs a lender'."},
                     "notes": {"type": "string", "description": "Any other useful detail with no field of its own — bedrooms/bathrooms, motivation, current situation (renting/owning), must-haves."},
+                    "evidence": {"type": "string", "description": "REQUIRED. Quote what the caller actually said, as close to their words as you can. This is stored as the proof behind the saved detail — never paraphrase into something they did not say."},
+                    "confirmed": {"type": "boolean", "description": "True ONLY if you read the value back and they explicitly agreed ('that's right', 'yes'). False if they merely mentioned it in passing. Default false."},
                 },
+                "required": ["evidence"],
             },
         },
     },
@@ -365,6 +368,186 @@ OPENAI_TOOLS = [
             },
         },
     },
+
+    # ───────────────── Phase 4 (P4-07): evidence-backed lead memory ─────────────────
+    # Every one of these requires `evidence` — a verbatim quote of what the caller said.
+    # That is not decoration: `intelligence.services.facts` refuses to mark a critical value
+    # confirmed without it, and the stored quote is what lets a disputed fact be adjudicated
+    # later instead of argued about.
+    #
+    # `confirmed` means "I read this back and they agreed", NOT "I am fairly sure". The
+    # model gets this wrong if the description is vague, so each one spells it out.
+    #
+    # Two roadmap tool names are deliberately NOT added: `request_human_followup` and
+    # `mark_do_not_contact` already exist as `create_human_followup` and `mark_dnc`. A second
+    # name for an identical action makes the model pick inconsistently and forces every
+    # downstream analytic to union the two — the capability is what the roadmap asks for.
+    {
+        "type": "function",
+        "function": {
+            "name": "update_lead_identity",
+            "description": "Save or correct the caller's own identity details — name, email, phone, "
+                           "address. Use this the moment they give or correct one. For email and "
+                           "phone you MUST spell it back and hear them agree before setting "
+                           "confirmed=true; an unconfirmed email means their booking confirmation "
+                           "never arrives.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "field": {"type": "string", "description": "One of: first_name, last_name, full_name, email, phone, address."},
+                    "value": {"type": "string", "description": "The value exactly as they gave it."},
+                    "evidence": {"type": "string", "description": "REQUIRED. Verbatim quote of what they said."},
+                    "confirmed": {"type": "boolean", "description": "True ONLY after you read it back and they agreed."},
+                },
+                "required": ["field", "value", "evidence"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_lead_fact",
+            "description": "Record something you learned about the caller that has no more specific "
+                           "tool. Prefer update_lead_details for standard qualification (budget, "
+                           "timeline, location, property type) and the dedicated tools for "
+                           "preferences, objections and commitments.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "description": "One of: need, budget, location, timeline, financing, decision_maker, communication, other."},
+                    "key": {"type": "string", "description": "Short snake_case name for the fact, e.g. 'household_size'."},
+                    "value": {"type": "string", "description": "The value, in their words."},
+                    "evidence": {"type": "string", "description": "REQUIRED. Verbatim quote of what they said."},
+                    "confirmed": {"type": "boolean", "description": "True ONLY after you read it back and they agreed."},
+                },
+                "required": ["category", "key", "value", "evidence"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "confirm_lead_fact",
+            "description": "Mark something we already had on file as confirmed, after you read it "
+                           "back and the caller agreed it is still correct. Use this instead of "
+                           "re-recording an unchanged value.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "The fact key, e.g. 'timeline' or 'budget.max'."},
+                    "evidence": {"type": "string", "description": "REQUIRED. Verbatim quote of them agreeing."},
+                },
+                "required": ["key", "evidence"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "correct_lead_fact",
+            "description": "The caller says something we have on file is WRONG. Use this rather than "
+                           "record_lead_fact — a correction is authoritative and replaces the old "
+                           "value, while keeping the old one in their history.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "The fact key being corrected, e.g. 'budget.max'."},
+                    "value": {"type": "string", "description": "The corrected value, in their words."},
+                    "evidence": {"type": "string", "description": "REQUIRED. Verbatim quote of the correction."},
+                },
+                "required": ["key", "value", "evidence"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_preference",
+            "description": "Record how the caller prefers things done — best time to reach them, "
+                           "preferred contact channel, viewing preferences, must-haves. Call it once "
+                           "per distinct preference.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Short snake_case name, e.g. 'best_time' or 'preferred_channel'."},
+                    "value": {"type": "string", "description": "The preference, in their words."},
+                    "evidence": {"type": "string", "description": "REQUIRED. Verbatim quote of what they said."},
+                    "confirmed": {"type": "boolean", "description": "True ONLY after you read it back and they agreed."},
+                },
+                "required": ["name", "value", "evidence"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_objection",
+            "description": "The caller pushed back or raised a concern — price, timing, trust, "
+                           "competition, needing to consult someone. Record it so we handle it "
+                           "properly next time instead of walking into it again.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "description": "Short snake_case type, e.g. 'price', 'timing', 'spouse', 'trust'."},
+                    "detail": {"type": "string", "description": "What they actually objected to, in their words."},
+                    "evidence": {"type": "string", "description": "REQUIRED. Verbatim quote of the objection."},
+                },
+                "required": ["kind", "detail", "evidence"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_commitment",
+            "description": "Someone promised to do something. Record BOTH directions: what the caller "
+                           "said they would do, and anything YOU promised on our behalf. Getting the "
+                           "direction wrong breaks the follow-up, so set `who` carefully.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "who": {"type": "string", "description": "'lead' if the caller promised it, 'business' if you did."},
+                    "what": {"type": "string", "description": "The promise, specifically."},
+                    "due": {"type": "string", "description": "When it is due, if stated, e.g. 'this afternoon', 'Friday'."},
+                    "evidence": {"type": "string", "description": "REQUIRED. Verbatim quote of the promise."},
+                },
+                "required": ["who", "what", "evidence"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_followup_request",
+            "description": "The caller asked something you could not fully answer, or asked to be "
+                           "sent or told something later. Record it so nothing they asked for is "
+                           "silently dropped.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "request": {"type": "string", "description": "What they asked for or asked about."},
+                    "evidence": {"type": "string", "description": "REQUIRED. Verbatim quote of the request."},
+                },
+                "required": ["request", "evidence"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_next_best_action",
+            "description": "Record what the team should do next with this lead, when the call makes "
+                           "that clear. Call it at most once, near the end.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "Short imperative, e.g. 'send fee breakdown', 'call back Tuesday'."},
+                    "reason": {"type": "string", "description": "Why — one sentence grounded in the call."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 
@@ -406,6 +589,12 @@ class _UpdateLeadDetailsArgs(_ToolArgs):
     timeline: str = ""
     financing_status: str = ""
     notes: str = ""              # freeform extras: beds/baths, motivation, situation, must-haves
+    # Phase 4: every fact write carries its evidence. These MUST be declared here as well as
+    # in the JSON schema — `model_config = extra="ignore"` means an undeclared field is
+    # silently dropped by `model_validate` in run_tool, so the handler would receive an
+    # empty `evidence` no matter what the model sent.
+    evidence: str = ""
+    confirmed: bool = False
 
 
 class _ClearSchedulingPreferenceArgs(_ToolArgs):
@@ -470,6 +659,68 @@ class _CreateHumanFollowupArgs(_ToolArgs):
     urgency: str = "normal"
 
 
+# ── Phase 4 (P4-07) memory tools ──
+# `evidence` is declared on every one of these. It is marked required in the JSON schema so
+# the model supplies it, but kept defaulted here so a model that omits it still reaches the
+# handler — which then stores the fact UNCONFIRMED rather than dropping it. Losing a fact
+# because the model forgot a quote would be a worse failure than storing it unverified.
+
+class _UpdateLeadIdentityArgs(_ToolArgs):
+    field: str = ""
+    value: str = ""
+    evidence: str = ""
+    confirmed: bool = False
+
+
+class _RecordLeadFactArgs(_ToolArgs):
+    category: str = "other"
+    key: str = ""
+    value: str = ""
+    evidence: str = ""
+    confirmed: bool = False
+
+
+class _ConfirmLeadFactArgs(_ToolArgs):
+    key: str = ""
+    evidence: str = ""
+
+
+class _CorrectLeadFactArgs(_ToolArgs):
+    key: str = ""
+    value: str = ""
+    evidence: str = ""
+
+
+class _RecordPreferenceArgs(_ToolArgs):
+    name: str = ""
+    value: str = ""
+    evidence: str = ""
+    confirmed: bool = False
+
+
+class _RecordObjectionArgs(_ToolArgs):
+    kind: str = ""
+    detail: str = ""
+    evidence: str = ""
+
+
+class _RecordCommitmentArgs(_ToolArgs):
+    who: str = "lead"
+    what: str = ""
+    due: str = ""
+    evidence: str = ""
+
+
+class _RecordFollowupRequestArgs(_ToolArgs):
+    request: str = ""
+    evidence: str = ""
+
+
+class _SetNextBestActionArgs(_ToolArgs):
+    action: str = ""
+    reason: str = ""
+
+
 _ARG_SCHEMAS = {
     "check_availability": _CheckAvailabilityArgs,
     "update_scheduling_preferences": _UpdateSchedulingPreferencesArgs,
@@ -489,6 +740,16 @@ _ARG_SCHEMAS = {
     "cancel_appointment": _CancelAppointmentArgs,
     "note_hesitation": _NoteHesitationArgs,
     "create_human_followup": _CreateHumanFollowupArgs,
+    # Phase 4 (P4-07)
+    "update_lead_identity": _UpdateLeadIdentityArgs,
+    "record_lead_fact": _RecordLeadFactArgs,
+    "confirm_lead_fact": _ConfirmLeadFactArgs,
+    "correct_lead_fact": _CorrectLeadFactArgs,
+    "record_preference": _RecordPreferenceArgs,
+    "record_objection": _RecordObjectionArgs,
+    "record_commitment": _RecordCommitmentArgs,
+    "record_followup_request": _RecordFollowupRequestArgs,
+    "set_next_best_action": _SetNextBestActionArgs,
 }
 
 
@@ -633,14 +894,41 @@ def _switch_language(session, language="", **_):
     return _success("switch_language", f"Switching to {L.label_for(lang)}.", language=lang)
 
 
+#: update_lead_details argument → (LeadFact key, fact category). The Lead columns these used
+#: to write directly are now kept in step by intelligence.services.facts._sync_lead_column,
+#: so the dashboard and the legacy prompt blocks are unaffected — but the evidence,
+#: confidence and correction history now survive, which they did not before.
+_DETAIL_FACT_KEYS = {
+    "service_interest": ("need.service_interest", "need"),
+    "target_locations": ("location.target", "location"),
+    "property_type": ("need.property_type", "need"),
+    "budget_min": ("budget.min", "budget"),
+    "budget_max": ("budget.max", "budget"),
+    "timeline": ("timeline", "timeline"),
+    "financing_status": ("financing", "financing"),
+}
+
+
 def _update_lead_details(session, service_interest="", target_locations="", property_type="",
-                         budget_min="", budget_max="", timeline="", financing_status="", notes="", **_):
-    """Save qualification details the caller volunteered onto the Lead (merge — only what's provided,
-    callable repeatedly as details emerge). Structured fields map to their Lead columns; anything
-    without a column (beds/baths, motivation, current situation, must-haves) is appended to
-    qualification_notes. Never raises out; a missing lead (unknown inbound caller) is folded into the
-    call summary so nothing is lost."""
+                         budget_min="", budget_max="", timeline="", financing_status="",
+                         notes="", evidence="", confirmed=False, **_):
+    """Save qualification details the caller volunteered (merge — only what's provided,
+    callable repeatedly as details emerge).
+
+    Phase 4 (P4-01/P4-02/P4-05): this used to assign straight onto Lead columns with
+    `save(update_fields=...)`, so a caller correcting their budget silently destroyed the
+    previous value and nothing recorded who said it or whether they had confirmed it. Every
+    field now goes through `intelligence.services.facts.record_fact`, which supersedes
+    rather than overwrites, stores the caller's own words as evidence, and routes a
+    disagreement with an already-confirmed value to the review queue instead of letting an
+    unconfirmed mid-call aside win.
+
+    A value the caller merely mentioned is stored UNCONFIRMED; `confirmed=True` requires the
+    model to have read it back and heard agreement. Never raises out; a missing lead (unknown
+    inbound caller) is folded into the call summary so nothing is lost.
+    """
     from crm.models import ServiceInterest
+    from intelligence.services import facts
 
     lead = get_lead(session)
     if lead is None:
@@ -655,39 +943,79 @@ def _update_lead_details(session, service_interest="", target_locations="", prop
     si = (service_interest or "").strip().lower()
     si_norm = _SI_SYNONYMS.get(si, si if si in valid_si else "")
 
-    fields = []
-    if si_norm:
-        lead.service_interest = si_norm
-        fields.append("service_interest")
-    if target_locations.strip():
-        lead.target_locations = target_locations.strip()[:255]
-        fields.append("target_locations")
-    if property_type.strip():
-        lead.property_type = property_type.strip()[:120]
-        fields.append("property_type")
-    bmin = _parse_money(budget_min)
-    if bmin is not None:
-        lead.budget_min = bmin
-        fields.append("budget_min")
-    bmax = _parse_money(budget_max)
-    if bmax is not None:
-        lead.budget_max = bmax
-        fields.append("budget_max")
-    if timeline.strip():
-        lead.timeline = timeline.strip()[:120]
-        fields.append("timeline")
-    if financing_status.strip():
-        lead.financing_status = financing_status.strip()[:120]
-        fields.append("financing_status")
-    if notes.strip():
+    values = {
+        "service_interest": si_norm,
+        "target_locations": (target_locations or "").strip()[:255],
+        "property_type": (property_type or "").strip()[:120],
+        "budget_min": _parse_money(budget_min),
+        "budget_max": _parse_money(budget_max),
+        "timeline": (timeline or "").strip()[:120],
+        "financing_status": (financing_status or "").strip()[:120],
+    }
+
+    call_log = _session_call_log(session)
+    evidence = (evidence or "").strip()
+    saved, queued = [], []
+    for arg, value in values.items():
+        if value in (None, ""):
+            continue
+        fact_key, category = _DETAIL_FACT_KEYS[arg]
+        try:
+            _, outcome = facts.record_fact(
+                lead=lead, fact_key=fact_key, value=value, category=category,
+                source_call=call_log, evidence_text=evidence,
+                # Volunteered-in-passing detail is genuinely middling confidence: the caller
+                # said it, but nobody checked it back. Confirmed read-backs come in at 0.95.
+                confidence=0.95 if confirmed else 0.7,
+                explicitly_confirmed=bool(confirmed),
+                tenant=getattr(lead, "tenant", None),
+            )
+        except Exception:
+            logger.exception("fact write failed for %s on lead %s", fact_key, lead.pk)
+            continue
+        (queued if outcome == "review" else saved).append(arg)
+
+    # Freeform detail with no fact key of its own stays on qualification_notes, which has
+    # always been append-only.
+    if (notes or "").strip():
         existing = (lead.qualification_notes or "").strip()
         lead.qualification_notes = (f"{existing}\n{notes.strip()}".strip() if existing
                                     else notes.strip())[:2000]
-        fields.append("qualification_notes")
-    if fields:
-        fields.append("updated_at")
-        lead.save(update_fields=fields)
-    return _success("update_lead_details", "Got it, noted.", saved=bool(fields))
+        lead.save(update_fields=["qualification_notes", "updated_at"])
+        saved.append("notes")
+
+    if queued:
+        # The caller contradicted something already confirmed. Don't pretend it's saved and
+        # don't argue — a human resolves it, and the agent moves on.
+        return _success(
+            "update_lead_details",
+            "Thanks — I've made a note of that; someone on the team will double-check it "
+            "against what we had on file.",
+            saved=bool(saved), needs_review=queued,
+        )
+    return _success("update_lead_details", "Got it, noted.", saved=bool(saved))
+
+
+def _session_call_log(session):
+    """The CallLog this live session belongs to, so facts cite their source call.
+
+    Best-effort by design: inbound/relay calls may not have a dial-time row yet, and a fact
+    without a call citation is still far better than no fact.
+    """
+    try:
+        from django.conf import settings
+
+        from crm.models import CallLog
+
+        prefix = getattr(session, "provider", "") or settings.VOICE.get("PROVIDER", "twilio")
+        sid = getattr(session, "call_sid", "")
+        if not (prefix and sid):
+            return None
+        return CallLog.objects.filter(retell_call_id=f"{prefix}:{sid}").first()
+    except Exception:
+        logger.exception("call-log lookup failed for session %s",
+                         getattr(session, "call_sid", "?"))
+        return None
 
 
 def _coerce_spoken_date(date: str, tenant) -> str:
@@ -1334,6 +1662,253 @@ def _create_human_followup(session, summary="", urgency="normal", **_):
                     task_id=task.id)
 
 
+# ─────────────────── Phase 4 (P4-07): evidence-backed memory tools ───────────────────
+# All nine share one shape: resolve the lead, hand off to intelligence.services.facts, and
+# translate the outcome into something the model can say. None of them writes a Lead column
+# directly — facts.record_fact owns that, and owns the supersede/audit/timeline side effects.
+#
+# `outcome == "review"` is the interesting branch: the caller has contradicted something
+# already confirmed, so NOTHING was written and a human has been queued. The agent must not
+# argue and must not claim it saved the value.
+
+_REVIEW_MESSAGE = ("Thanks — I've noted that. It differs from what we had on file, so someone "
+                   "on the team will double-check it. Don't argue the point; move on.")
+
+
+def _fact_lead(session):
+    """Lead + tenant for a memory write, or None when the caller is unidentified."""
+    lead = get_lead(session)
+    return (lead, getattr(lead, "tenant", None)) if lead is not None else (None, None)
+
+
+def _no_lead(code: str):
+    return _invalid(code, "I don't have their record yet — get their name and number first.")
+
+
+def _record(session, *, fact_key, value, category, evidence, confirmed=False,
+            confidence=None, code="fact_recorded", ok_message="Noted."):
+    """Shared body for the record-style tools."""
+    from intelligence.services import facts
+
+    lead, tenant = _fact_lead(session)
+    if lead is None:
+        return _no_lead("no_lead")
+    if not (evidence or "").strip():
+        # Not a hard failure: storing the fact unconfirmed beats losing it. facts.record_fact
+        # independently refuses to confirm a critical value without evidence.
+        logger.info("%s called without evidence for lead %s", code, lead.pk)
+        confirmed = False
+    try:
+        _, outcome = facts.record_fact(
+            lead=lead, tenant=tenant, fact_key=fact_key, value=value, category=category,
+            source_call=_session_call_log(session), evidence_text=evidence,
+            confidence=confidence if confidence is not None else (0.95 if confirmed else 0.7),
+            explicitly_confirmed=bool(confirmed),
+        )
+    except facts.FactWriteError as exc:
+        logger.warning("%s rejected for lead %s: %s", code, lead.pk, exc)
+        return _invalid("fact_rejected", "I couldn't save that — just carry on with the call.")
+    if outcome == "review":
+        return _success(code, _REVIEW_MESSAGE, saved=False, needs_review=True)
+    return _success(code, ok_message, saved=True, outcome=outcome)
+
+
+_IDENTITY_FIELDS = {"first_name", "last_name", "full_name", "email", "phone", "address"}
+
+
+def _update_lead_identity(session, field="", value="", evidence="", confirmed=False, **_):
+    """Save or correct an identity detail (P4-07).
+
+    Email and phone are normalised before storage so "BOB at Example dot com" and
+    "bob@example.com" are one value rather than a manufactured conflict.
+    """
+    from intelligence.models import FactCategory, make_fact_key
+
+    key = (field or "").strip().lower()
+    if key not in _IDENTITY_FIELDS:
+        return _invalid("unknown_identity_field",
+                        "I can only update their name, email, phone or address.")
+    value = (value or "").strip()
+    if not value:
+        return _invalid("missing_value", "I didn't catch the value — ask them to repeat it.")
+
+    if key == "email":
+        value = normalize_email(value)
+    elif key == "phone":
+        value = normalize_phone(value) or value
+
+    return _record(
+        session, fact_key=make_fact_key(FactCategory.IDENTITY, key), value=value,
+        category=FactCategory.IDENTITY, evidence=evidence, confirmed=confirmed,
+        code="identity_updated",
+        ok_message=("Saved. If you haven't already read it back to them, do that now."
+                    if not confirmed else "Saved and confirmed."),
+    )
+
+
+def _record_lead_fact(session, category="other", key="", value="", evidence="",
+                      confirmed=False, **_):
+    """Record a fact with no more specific tool (P4-07)."""
+    from intelligence.models import FactCategory, make_fact_key
+
+    valid = {c[0] for c in FactCategory.choices}
+    category = (category or "").strip().lower()
+    category = category if category in valid else FactCategory.OTHER
+    key = (key or "").strip().lower()
+    if not key or not (value or "").strip():
+        return _invalid("missing_fact", "I need both what it is and what they said.")
+    try:
+        fact_key = make_fact_key(category, key)
+    except ValueError:
+        fact_key = make_fact_key(FactCategory.OTHER, key)
+    return _record(session, fact_key=fact_key, value=value, category=category,
+                   evidence=evidence, confirmed=confirmed, code="fact_recorded")
+
+
+def _confirm_lead_fact(session, key="", evidence="", **_):
+    """Mark an existing fact confirmed after a read-back (P4-07)."""
+    from intelligence.models import FactStatus, LeadFact
+    from intelligence.services import facts
+
+    lead, _tenant = _fact_lead(session)
+    if lead is None:
+        return _no_lead("no_lead")
+    key = (key or "").strip().lower()
+    fact = LeadFact.objects.filter(lead=lead, fact_key=key, status=FactStatus.ACTIVE).first()
+    if fact is None:
+        return _invalid("fact_not_found",
+                        "We don't have that on file yet — record it instead of confirming it.")
+    try:
+        facts.confirm_fact(fact=fact, evidence_text=evidence,
+                           source_call=_session_call_log(session))
+    except facts.FactWriteError as exc:
+        logger.info("confirm_lead_fact refused for lead %s: %s", lead.pk, exc)
+        return _invalid("fact_not_confirmable",
+                        "I can't confirm that one — record what they just said instead.")
+    return _success("fact_confirmed", "Confirmed.", saved=True)
+
+
+def _correct_lead_fact(session, key="", value="", evidence="", **_):
+    """An explicit caller correction (P4-07).
+
+    Routed through `facts.correct_fact`, which treats a correction as authoritative — it
+    supersedes even a previously confirmed value rather than going to the review queue,
+    because the caller is the authority on their own details.
+    """
+    from intelligence.services import facts
+
+    lead, tenant = _fact_lead(session)
+    if lead is None:
+        return _no_lead("no_lead")
+    key = (key or "").strip().lower()
+    value = (value or "").strip()
+    if not key or not value:
+        return _invalid("missing_correction", "I need to know which detail and the new value.")
+    if key.endswith(".email"):
+        value = normalize_email(value)
+    elif key.endswith(".phone"):
+        value = normalize_phone(value) or value
+    try:
+        facts.correct_fact(lead=lead, tenant=tenant, fact_key=key, value=value,
+                           evidence_text=evidence, source_call=_session_call_log(session))
+    except facts.FactWriteError as exc:
+        logger.warning("correct_lead_fact failed for lead %s: %s", lead.pk, exc)
+        return _invalid("fact_rejected", "I couldn't update that — carry on with the call.")
+    return _success("fact_corrected",
+                    "Updated. Read the corrected value back so they know it's right.",
+                    saved=True)
+
+
+def _record_preference(session, name="", value="", evidence="", confirmed=False, **_):
+    from intelligence.models import FactCategory, make_fact_key
+
+    name = (name or "").strip().lower()
+    if not name or not (value or "").strip():
+        return _invalid("missing_preference", "I need to know which preference and what they said.")
+    return _record(session, fact_key=make_fact_key(FactCategory.PREFERENCE, name),
+                   value=value, category=FactCategory.PREFERENCE, evidence=evidence,
+                   confirmed=confirmed, code="preference_recorded")
+
+
+def _record_objection(session, kind="", detail="", evidence="", **_):
+    from intelligence.models import FactCategory, make_fact_key
+
+    kind = (kind or "").strip().lower() or "general"
+    if not (detail or "").strip():
+        return _invalid("missing_objection", "I need to know what they actually objected to.")
+    return _record(
+        session, fact_key=make_fact_key(FactCategory.OBJECTION, kind), value=detail,
+        category=FactCategory.OBJECTION, evidence=evidence,
+        # An objection is a report of what was said, not a claim about the world, so it is
+        # recorded confirmed — the caller definitionally said it.
+        confirmed=True, code="objection_recorded",
+        ok_message="Noted. Acknowledge it directly before moving on — don't brush past it.",
+    )
+
+
+def _record_commitment(session, who="lead", what="", due="", evidence="", **_):
+    from intelligence.models import FactCategory, make_fact_key
+
+    who = "business" if str(who).strip().lower().startswith("bus") else "lead"
+    if not (what or "").strip():
+        return _invalid("missing_commitment", "I need to know what was promised.")
+    value = f"{what.strip()}{f' (by {due.strip()})' if (due or '').strip() else ''}"
+    return _record(
+        session, fact_key=make_fact_key(FactCategory.COMMITMENT, f"{who}_{_slugify(what)}"),
+        value=value, category=FactCategory.COMMITMENT, evidence=evidence, confirmed=True,
+        code="commitment_recorded",
+        ok_message=("Noted as OUR promise — say plainly when we'll do it."
+                    if who == "business" else "Noted as their commitment."),
+    )
+
+
+def _record_followup_request(session, request="", evidence="", **_):
+    from intelligence.models import FactCategory, make_fact_key
+
+    if not (request or "").strip():
+        return _invalid("missing_request", "I need to know what they asked for.")
+    return _record(
+        session, fact_key=make_fact_key(FactCategory.FOLLOW_UP, _slugify(request)),
+        value=request, category=FactCategory.FOLLOW_UP, evidence=evidence, confirmed=True,
+        code="followup_recorded",
+        ok_message="Noted. Tell them someone will come back to them on it.",
+    )
+
+
+def _set_next_best_action(session, action="", reason="", **_):
+    """Record the recommended next step on the lead's latest-interaction snapshot (P4-07).
+
+    Writes only the snapshot, never `Lead.next_action` — that column belongs to the
+    rule-based scorer in crm.services.lead_score, and two writers disagreeing about the next
+    step is worse than one imperfect writer.
+    """
+    from intelligence.models import LeadLatestInteraction
+
+    lead, tenant = _fact_lead(session)
+    if lead is None:
+        return _no_lead("no_lead")
+    action = (action or "").strip()
+    if not action:
+        return _invalid("missing_action", "I need to know what the team should do next.")
+    try:
+        snap, _ = LeadLatestInteraction.objects.get_or_create(
+            lead=lead, defaults={"tenant": tenant})
+        snap.next_best_action = action[:120]
+        snap.next_best_action_reason = (reason or "")[:2000]
+        snap.next_best_action_confidence = 0.8
+        snap.save(update_fields=["next_best_action", "next_best_action_reason",
+                                 "next_best_action_confidence", "updated_at"])
+    except Exception:
+        logger.exception("set_next_best_action failed for lead %s", lead.pk)
+        return _temporary("nba_failed", "Noted.", internal="snapshot write failed")
+    return _success("next_action_set", "Noted for the team.", saved=True)
+
+
+def _slugify(text: str) -> str:
+    """A stable snake_case discriminator so repeated distinct items don't supersede each other."""
+    return "_".join(str(text or "").lower().split())[:40] or "item"
+
+
 _HANDLERS = {
     "check_availability": _check_availability,
     "update_scheduling_preferences": _update_scheduling_preferences,
@@ -1353,7 +1928,63 @@ _HANDLERS = {
     "cancel_appointment": _cancel_appointment,
     "note_hesitation": _note_hesitation,
     "create_human_followup": _create_human_followup,
+    # Phase 4 (P4-07)
+    "update_lead_identity": _update_lead_identity,
+    "record_lead_fact": _record_lead_fact,
+    "confirm_lead_fact": _confirm_lead_fact,
+    "correct_lead_fact": _correct_lead_fact,
+    "record_preference": _record_preference,
+    "record_objection": _record_objection,
+    "record_commitment": _record_commitment,
+    "record_followup_request": _record_followup_request,
+    "set_next_best_action": _set_next_best_action,
 }
+
+
+# ─────────────────────────── tool profiles (P4-07 / pre-builds P5-02) ───────────────────────────
+# Phase 4 takes the advertised tool count from 18 to 27, and a long tool list measurably
+# degrades a model's tool SELECTION accuracy — it starts reaching for plausible-looking
+# neighbours. Profiles let a call advertise only the subset it actually needs.
+#
+# "full" is the default and contains everything, so nothing changes for existing callers
+# today. The machinery is what matters: P5-02 requires the prompt to mention only tools that
+# are actually registered for the active provider and mode, and this is where that gate
+# lives once conversation stages (P5-04) can say which profile a stage is in.
+
+_MEMORY_TOOLS = frozenset({
+    "update_lead_identity", "record_lead_fact", "confirm_lead_fact", "correct_lead_fact",
+    "record_preference", "record_objection", "record_commitment",
+    "record_followup_request", "set_next_best_action",
+})
+
+_SCHEDULING_TOOLS = frozenset({
+    "check_availability", "update_scheduling_preferences", "clear_scheduling_preference",
+    "hold_appointment_slot", "finalize_appointment", "reschedule_appointment",
+    "cancel_appointment", "schedule_callback",
+})
+
+#: Always available, whatever the profile — safety, compliance and call control are never
+#: something a stage gets to opt out of.
+_CORE_TOOLS = frozenset({
+    "lookup_info", "lookup_current_info", "send_notification", "mark_dnc", "end_call",
+    "transfer_call", "note_hesitation", "create_human_followup", "switch_language",
+    "update_lead_details",
+})
+
+TOOL_PROFILES = {
+    "full": None,  # None = every registered tool
+    "discovery": _CORE_TOOLS | _MEMORY_TOOLS,
+    "scheduling": _CORE_TOOLS | _SCHEDULING_TOOLS,
+}
+
+
+def tools_for(profile: str = "full") -> list:
+    """The OpenAI tool list for a profile. Unknown profiles fall back to the full set —
+    a typo must never silently strip the agent's ability to book or hang up."""
+    allowed = TOOL_PROFILES.get(profile, None) if profile in TOOL_PROFILES else None
+    if allowed is None:
+        return OPENAI_TOOLS
+    return [t for t in OPENAI_TOOLS if t["function"]["name"] in allowed]
 
 
 def run_tool(session, name: str, args: dict, tool_call_id: str = "") -> str:

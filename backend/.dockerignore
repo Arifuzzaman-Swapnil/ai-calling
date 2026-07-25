@@ -1,0 +1,33 @@
+# Build context is ./backend (see docker-compose.yml). The Dockerfile does `COPY . /app/`,
+# so without this file every one of the paths below was baked into an image that gets pushed
+# to GHCR and promoted to production (S0-6).
+
+# Secrets and local database state — the reason this file exists.
+.env
+.env.*
+!.env.example
+*.sqlite3
+
+# Local virtualenv: hundreds of MB, platform-specific, and it shadows the site-packages the
+# builder stage installs.
+venv/
+.venv/
+
+# Runtime data directories. MEDIA_ROOT holds call recordings and KB uploads; both are mounted
+# as volumes at run time, so anything baked in is stale at best and customer data at worst.
+media/
+staticfiles/
+
+# Caches and test/build artefacts.
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# VCS metadata.
+.git/
+.gitignore

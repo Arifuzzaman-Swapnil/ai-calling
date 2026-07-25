@@ -1,8 +1,12 @@
-from django.urls import path
+from django.urls import include, path
 
-from api import billing, dashboard_views, log_views, views
+from api import billing, dashboard_views, dead_letter_views, health_views, log_views, views
 
 urlpatterns = [
+    # Phase 4 — lead facts, memory timeline, review queue, campaigns. Kept in the
+    # intelligence app's own urls.py so the Phase 4/5/6 route growth doesn't accrete here.
+    path("", include("intelligence.urls")),
+
     path("health", views.health, name="health"),
     # Liveness / readiness / dependency split (Phase 2, 2K). /api/health stays the stable
     # liveness alias for existing probes.
@@ -10,6 +14,18 @@ urlpatterns = [
     path("health/ready", views.health_ready, name="health-ready"),
     path("health/dependencies", views.health_dependencies, name="health-dependencies"),
     path("health/workers", views.health_workers, name="health-workers"),
+    # Operator health dashboard (Phase 3, P3-04). Staff-only, four-state, always 200 —
+    # deliberately NOT folded into /health/dependencies, which anything may be polling and
+    # which must not start performing the storage write this one does.
+    path("health/overview", health_views.health_overview, name="health-overview"),
+
+    # ── dead-letter queue (Phase 3, P3-05) — staff only ──
+    path("admin/dead-letters", dead_letter_views.dead_letter_list, name="dead-letters"),
+    path("admin/dead-letters/bulk", dead_letter_views.dead_letter_bulk, name="dead-letters-bulk"),
+    path("admin/dead-letters/<int:pk>", dead_letter_views.dead_letter_detail, name="dead-letter-detail"),
+    path("admin/dead-letters/<int:pk>/replay", dead_letter_views.dead_letter_replay, name="dead-letter-replay"),
+    path("admin/dead-letters/<int:pk>/discard", dead_letter_views.dead_letter_discard, name="dead-letter-discard"),
+    path("admin/dead-letters/<int:pk>/review", dead_letter_views.dead_letter_review, name="dead-letter-review"),
     path("meta", views.meta, name="meta"),  # release identity (Phase 2, 2M)
 
     # ── Retell / intake (write) ──

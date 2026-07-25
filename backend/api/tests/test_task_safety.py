@@ -161,12 +161,53 @@ class CalendarCreateSerializationTests(TestCase):
             appointment.meet_link = "https://meet.example/x"
             appointment.save(update_fields=["google_event_id", "meet_link"])
 
+        # Patches _insert_meet_event, not create_meet_event: since Phase 3 (P3-01) every
+        # create path routes through google_calendar.ensure_event, which calls the raising
+        # inner helper so it can classify failures for the idempotency ledger.
         with mock.patch("crm.services.google_calendar.account_for_tenant",
                         return_value=object()), \
-             mock.patch("crm.services.google_calendar.create_meet_event",
+             mock.patch("crm.services.google_calendar._insert_meet_event",
                         side_effect=fake_create) as created:
             notify_booking_task(appt.id, kind="confirmation")
             notify_booking_task(appt.id, kind="confirmation")  # redelivery → must not re-create
         self.assertEqual(created.call_count, 1)
         appt.refresh_from_db()
         self.assertEqual(appt.google_event_id, "gev-1")
+
+
+class PostCallMessagingDispatchTests(TestCase):
+    """S0-5: messaging tasks are queued after commit, not executed inline.
+
+    Called directly, `send_sms_task(...)` ran the carrier round-trip on the request thread —
+    so it bypassed the queue's retry/backoff and dead-lettering entirely, and could act on a
+    lead whose transaction had not committed (or was about to roll back).
+    """
+
+    def setUp(self):
+        self.tenant = _tenant("dispatch")
+        self.lead = Lead.objects.create(
+            tenant=self.tenant, phone="+12025550401", first_name="Dee",
+            sms_consent=True, next_action="call back tuesday",
+        )
+
+    def test_followup_sms_is_queued_on_commit_not_run_inline(self):
+        from api.views import _post_call_messaging
+        from crm.models import Disposition
+
+        with mock.patch("crm.tasks.send_sms_task.delay") as delayed:
+            with self.captureOnCommitCallbacks(execute=True):
+                _post_call_messaging(self.lead, Disposition.CALLBACK)
+                # Nothing may be dispatched until the surrounding transaction commits.
+                delayed.assert_not_called()
+        delayed.assert_called_once()
+        self.assertEqual(delayed.call_args.args[0], self.lead.id)
+
+    def test_nothing_is_dispatched_when_the_transaction_rolls_back(self):
+        from api.views import _post_call_messaging
+        from crm.models import Disposition
+
+        with mock.patch("crm.tasks.send_sms_task.delay") as delayed:
+            # Callbacks captured but never executed == the transaction never committed.
+            with self.captureOnCommitCallbacks(execute=False):
+                _post_call_messaging(self.lead, Disposition.CALLBACK)
+            delayed.assert_not_called()

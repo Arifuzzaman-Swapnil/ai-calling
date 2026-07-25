@@ -8,15 +8,26 @@ import SystemStatus from "./SystemStatus";
 const TITLES: Record<string, string> = {
   "/": "Overview",
   "/leads": "Leads",
+  // Explicit: without it the /leads/ prefix fallback below mislabels the Bin "Lead detail".
+  "/leads/bin": "Bin",
+  "/calls/live": "Live calls",
   "/appointments": "Appointments",
   "/calendar": "Calendar",
   "/test-agent": "Test agent",
+  "/prompts": "Prompts",
+  "/logs": "Logs",
   "/settings": "Settings",
   "/admin": "Platform admin",
+  "/ops/suppression": "Number suppression",
+  "/ops/idempotency": "Idempotency ledger",
+  "/ops/health": "System health",
+  "/ops/flags": "Feature flags & emergency controls",
+  "/ops/dead-letters": "Dead-letter queue",
 };
 
 function titleFor(pathname: string): string {
   if (TITLES[pathname]) return TITLES[pathname];
+  if (pathname.startsWith("/calls/")) return "Call detail";
   if (pathname.startsWith("/leads/")) return "Lead detail";
   return "Dashboard";
 }

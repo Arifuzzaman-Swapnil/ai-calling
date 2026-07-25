@@ -23,7 +23,7 @@ The backend must be running on `:8000` with CORS allowing `http://localhost:5173
 
 ```bash
 # in another terminal
-cd backend && . .venv/Scripts/activate && python manage.py runserver
+cd backend && . venv/Scripts/activate && python manage.py runserver
 ```
 
 ## Build

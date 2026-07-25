@@ -71,13 +71,29 @@ class DisclosureTests(TestCase):
         self.assertIn("ai assistant", g.lower())
         self.assertTrue(g.startswith(tenancy.DEFAULT_DISCLOSURE.split("—")[0].strip()[:10]))
 
-    def test_custom_disclosure_wins(self):
+    def test_custom_disclosure_wins_for_recording_wording(self):
         from voice import tenancy
         self.cfg.recording_disclosure = "This call is monitored for quality"
         self.cfg.save(update_fields=["recording_disclosure"])
         g = tenancy.greeting(self.tenant, self.lead, "outbound")
         self.assertIn("monitored for quality", g)
-        self.assertNotIn("AI assistant", g)  # tenant override replaces the default entirely
+
+    def test_custom_disclosure_cannot_drop_ai_identity(self):
+        """S0-2: a tenant may reword the recording notice, but not silently remove the
+        AI-identity disclosure — this test previously asserted the opposite."""
+        from voice import tenancy
+        self.cfg.recording_disclosure = "This call is monitored for quality"
+        self.cfg.save(update_fields=["recording_disclosure"])
+        g = tenancy.greeting(self.tenant, self.lead, "outbound")
+        self.assertIn("ai assistant", g.lower())
+
+    def test_custom_disclosure_that_already_names_ai_is_not_duplicated(self):
+        from voice import tenancy
+        self.cfg.recording_disclosure = "Heads up: recorded call with a virtual assistant"
+        self.cfg.save(update_fields=["recording_disclosure"])
+        g = tenancy.greeting(self.tenant, self.lead, "outbound")
+        self.assertIn("virtual assistant", g)
+        self.assertNotIn(tenancy.AI_IDENTITY_NOTICE, g)
 
 
 @override_settings(CALL_WINDOW_START_HOUR=9, CALL_WINDOW_END_HOUR=20)

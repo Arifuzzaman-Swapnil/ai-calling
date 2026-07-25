@@ -61,32 +61,63 @@ POST /api/leads/intake ──► compliance gate (can_call) ──► trigger_ou
 
 ## Quickstart (dev)
 
-Backend (Windows paths shown; see `backend/.env.example` for configuration — dev runs
-credential-free with graceful fallbacks):
+### Prerequisites
+- Python 3.12
+- Node.js 20.x
+- Git
+- SQLite is used by default for dev — no database install needed. PostgreSQL 16 / Redis 7 are only needed for prod-parity or Celery, and are provisioned automatically if you use `docker-compose.yml` (parked/unverified — see Repository layout above).
+- Only needed to place a real phone call: an OpenAI API key, a Twilio or Telnyx account, and [ngrok](https://ngrok.com) (or another public HTTPS tunnel).
 
+### 1. Configure environment files
+```bash
+cp backend/.env.example backend/.env
+cp frontend/.env.example frontend/.env
+```
+- **`backend/.env`** — ~40 settings grouped by feature (Django core, database, Twilio/Telnyx/Retell, OpenAI voice, Google Calendar, email, Celery/Redis, Sentry, etc.). Left blank, dev boots fine on SQLite with credential-free fallbacks. To place a real call, fill in at least: `OPENAI_API_KEY`, `VOICE_PROVIDER` (`twilio` or `telnyx`), the matching carrier block, and `VOICE_PUBLIC_BASE` / `PUBLIC_BASE_URL` (your ngrok URLs). Full annotated reference: [backend/.env.example](backend/.env.example).
+- **`frontend/.env`** — one variable, `VITE_API_BASE` (defaults to `http://localhost:8000/api`, matching the backend port below).
+
+### 2. Backend — Django API + FastAPI voice relay
 ```bash
 cd backend
+python -m venv venv
+venv/Scripts/python.exe -m pip install -r requirements.txt   # Windows; use venv/bin/python on macOS/Linux
 venv/Scripts/python.exe manage.py migrate
-venv/Scripts/python.exe manage.py runserver          # Django API :8000
-venv/Scripts/python.exe -m uvicorn voice.relay_server:app --port 8001   # voice relay
+venv/Scripts/python.exe manage.py runserver 0.0.0.0:8000     # Django API → http://localhost:8000
+```
+In a second terminal, start the voice relay (same venv):
+```bash
+cd backend
+venv/Scripts/python.exe -m uvicorn voice.relay_server:app --port 8001   # Voice relay → http://localhost:8001
 ```
 
-Frontend:
-
+### 3. Frontend — React dashboard
 ```bash
 cd frontend
 npm install
-npm run dev                                          # dashboard :5173
+npm run dev                                          # → http://localhost:5173
 ```
 
-Tests (CI runs the same on Postgres):
-
+### Shortcut
+Equivalent to steps 2-3, via the root `Makefile` (Windows: run from Git Bash with GNU make installed):
 ```bash
-cd backend
-venv/Scripts/python.exe manage.py test --shuffle
+make setup         # backend venv + deps + backend/.env, frontend npm deps
+make run-backend    # terminal 1 — Django API
+make run-relay       # terminal 2 — voice relay
+make run-frontend    # terminal 3 — dashboard
 ```
 
-Operational runbook (ngrok, carrier config, live-call checklist): [RUNBOOK.md](RUNBOOK.md).
+### Verify
+- `http://localhost:8000/api/health/ready` — backend
+- `http://localhost:8001/voice/health` — voice relay
+- `http://localhost:5173` — dashboard
+
+### Tests
+```bash
+cd backend && venv/Scripts/python.exe manage.py test --shuffle   # CI runs the same on Postgres
+cd frontend && npm run build                                     # type-check + production bundle
+```
+
+Full live-call setup (ngrok tunnels, carrier webhook config, placing a real test call): [RUNBOOK.md](RUNBOOK.md).
 
 ## Documentation index
 

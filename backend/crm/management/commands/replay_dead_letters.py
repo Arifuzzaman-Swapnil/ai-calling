@@ -12,9 +12,9 @@ IdempotencyRecord) is what makes replay duplicate-safe — replaying a task whos
 actually happened is a no-op, not a duplicate send.
 """
 from django.core.management.base import BaseCommand
-from django.utils import timezone
 
 from crm.models import DeadLetter
+from crm.services import dead_letters
 
 
 class Command(BaseCommand):
@@ -28,6 +28,8 @@ class Command(BaseCommand):
         parser.add_argument("--limit", type=int, default=50)
         parser.add_argument("--discard", action="store_true",
                             help="Mark selected letters discarded instead of replaying.")
+        parser.add_argument("--yes", action="store_true",
+                            help="Required when acting on more than 10 rows.")
 
     def handle(self, *args, **opts):
         qs = DeadLetter.objects.filter(status=DeadLetter.Status.PENDING)
@@ -47,33 +49,22 @@ class Command(BaseCommand):
                 self.stdout.write("No pending dead letters.")
             return
 
-        from config.celery import app as celery_app
+        rows = list(qs)
+        # Proportionate CLI analogue of the dashboard's typed confirmation: acting on a
+        # handful is routine, acting on dozens should be deliberate.
+        if len(rows) > 10 and not opts["yes"]:
+            self.stderr.write(
+                f"{len(rows)} rows selected — re-run with --yes to act on more than 10.")
+            return
 
         acted = 0
-        for dl in qs:
-            if opts["discard"]:
-                dl.status = DeadLetter.Status.DISCARDED
-                dl.save(update_fields=["status"])
-                self.stdout.write(f"#{dl.id} discarded")
+        for dl in rows:
+            outcome = (dead_letters.discard(dl, source="cli")
+                       if opts["discard"]
+                       else dead_letters.replay(dl, source="cli"))
+            if outcome.ok:
+                self.stdout.write(f"#{dl.id} {outcome.action}ed {dl.task_name}")
                 acted += 1
-                continue
-            task = celery_app.tasks.get(dl.task_name)
-            if task is None and "." in dl.task_name:
-                # Registry is lazily populated — import the defining module and retry.
-                import importlib
-
-                try:
-                    importlib.import_module(dl.task_name.rsplit(".", 1)[0])
-                except ImportError:
-                    pass
-                task = celery_app.tasks.get(dl.task_name)
-            if task is None:
-                self.stderr.write(f"#{dl.id} unknown task {dl.task_name!r} — skipped")
-                continue
-            task.apply_async(args=dl.args, kwargs=dl.kwargs)
-            dl.status = DeadLetter.Status.REPLAYED
-            dl.replayed_at = timezone.now()
-            dl.save(update_fields=["status", "replayed_at"])
-            self.stdout.write(f"#{dl.id} replayed {dl.task_name}")
-            acted += 1
+            else:
+                self.stderr.write(f"#{dl.id} skipped — {outcome.detail}")
         self.stdout.write(self.style.SUCCESS(f"{acted} dead letter(s) processed."))

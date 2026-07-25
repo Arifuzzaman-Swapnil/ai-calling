@@ -72,8 +72,11 @@ def send_sms_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | None
         return
     appointment = Appointment.objects.filter(id=appointment_id).first() if appointment_id else None
     body = render(kind, ctx)
-    send_sms(lead, kind=kind, body=body, appointment=appointment)
-    usage.record(tenant, "sms", 1)
+    msg = send_sms(lead, kind=kind, body=body, appointment=appointment)
+    # external_ref keyed on the Message row that was just persisted (Phase 3, P3-01): an
+    # acks_late redelivery that gets past the window dedup above would otherwise meter a
+    # second time. Dedupes the METERING of one message, not two genuine messages.
+    usage.record(tenant, "sms", 1, external_ref=f"sms:{msg.id}" if msg else "")
 
 
 @shared_task(autoretry_for=(Exception,), retry_backoff=True, retry_jitter=True, max_retries=3)
@@ -112,10 +115,11 @@ def send_email_task(lead_id: int, kind: str, ctx: dict, appointment_id: int | No
 
     appointment = Appointment.objects.filter(id=appointment_id).first() if appointment_id else None
     subject, body = render_email(kind, ctx)
-    send_email(lead, kind=kind, subject=subject, body=body, appointment=appointment)
+    msg = send_email(lead, kind=kind, subject=subject, body=body, appointment=appointment)
     from tenants import usage
 
-    usage.record(getattr(lead, "tenant", None), "email", 1)
+    usage.record(getattr(lead, "tenant", None), "email", 1,
+                 external_ref=f"email:{msg.id}" if msg else "")
 
 
 @shared_task
@@ -140,33 +144,25 @@ def notify_booking_task(appointment_id: int, *, kind="confirmation", email_kind=
     lead = appointment.lead
 
     # ── Google Calendar push + Meet link (best-effort, never blocks messaging) ──
-    # The create branch is serialized on the appointment row (Phase 2, 2C): two concurrent
-    # dispatches (double webhook / acks_late redelivery) previously both saw an empty
-    # google_event_id and created two Calendar events. select_for_update + re-read makes the
-    # check-then-create atomic; the loser sees the winner's event id and skips.
-    from tenants import flags
+    # Creation goes through google_calendar.ensure_event (Phase 3, P3-01), which owns the
+    # is_test / calendar_writes / account checks, the shared idempotency ledger and the
+    # per-appointment row lock. The reschedule PATCH stays here: it is naturally idempotent
+    # (same event id, new time) and has nothing to serialize.
+    try:
+        from crm.services import google_calendar
 
-    if not getattr(appointment, "is_test", False) and flags.is_enabled(
-            "calendar_writes", tenant=appointment.tenant):
-        try:
-            from django.db import transaction
+        if appointment.google_event_id and email_kind == "reschedule_confirm":
+            from tenants import flags
 
-            from crm.services import google_calendar
-
-            account = google_calendar.account_for_tenant(appointment.tenant)
-            if account is not None:
-                if appointment.google_event_id and email_kind == "reschedule_confirm":
+            if not getattr(appointment, "is_test", False) and flags.is_enabled(
+                    "calendar_writes", tenant=appointment.tenant):
+                account = google_calendar.account_for_tenant(appointment.tenant)
+                if account is not None:
                     google_calendar.patch_event_time(account, appointment)
-                elif not appointment.google_event_id:
-                    with transaction.atomic():
-                        locked = (Appointment.objects.select_for_update()
-                                  .filter(id=appointment.id).first())
-                        if locked is not None and not locked.google_event_id:
-                            google_calendar.create_meet_event(account, locked)
-                            appointment.google_event_id = locked.google_event_id
-                            appointment.meet_link = locked.meet_link
-        except Exception:
-            logger.exception("Google Calendar push failed for appointment %s", appointment.id)
+        else:
+            google_calendar.ensure_event(appointment)
+    except Exception:
+        logger.exception("Google Calendar push failed for appointment %s", appointment.id)
 
     # Format the time in the APPOINTMENT's timezone (not server UTC).
     when = ""
@@ -227,10 +223,29 @@ def sync_sheets_task():
 
 @shared_task
 def prune_idempotency_task():
-    """Beat-scheduled daily: bound the IdempotencyRecord ledger via expires_at (Phase 2, 2E)."""
+    """Beat-scheduled hourly: bound the IdempotencyRecord ledger via expires_at (Phase 2, 2E;
+    cadence raised in Phase 3 when usage:record joined the ledger)."""
     from crm.services.idempotency import prune_expired
 
     return prune_expired()
+
+
+@shared_task
+def beat_heartbeat_task():
+    """Liveness marker for Celery Beat (Phase 3, P3-04).
+
+    Beat has no inspect API — `inspect().ping()` reports WORKERS, not the scheduler — so the
+    only honest proof Beat is running is a periodic task that actually fired. Written to the
+    SHARED cache alias so the web process can read it; on a LocMem-only deployment the health
+    probe correctly reports `unknown` rather than a false negative.
+    """
+    from django.core.cache import caches
+    from django.utils import timezone as djtz2
+
+    from api.health_probes import BEAT_HEARTBEAT_KEY
+
+    caches["shared"].set(BEAT_HEARTBEAT_KEY, djtz2.now().isoformat(), 900)
+    return "ok"
 
 
 @shared_task

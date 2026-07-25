@@ -71,7 +71,19 @@ urlpatterns = [
     path("admin/openai-key", admin_views.openai_key, name="admin-openai-key"),
     # Feature flags / kill switches + per-number suppression (Phase 2, 2G).
     path("admin/flags", admin_views.feature_flags, name="admin-flags"),
+    # DELETE returns a key to its code default (Phase 3, P3-02) — set_flag is an upsert, so
+    # without this an override can be flipped forever but never removed.
+    path("admin/flags/<int:pk>", admin_views.feature_flag_delete, name="admin-flag-delete"),
     path("admin/suppress-number", admin_views.suppress_number, name="admin-suppress-number"),
+    # Suppression dashboard surface (Phase 3, P3-03). `check` is a POST-for-read so a raw
+    # phone number never lands in a query string / access log / browser history.
+    path("admin/suppressions", admin_views.suppressions_list, name="admin-suppressions"),
+    path("admin/suppressions/check", admin_views.suppressions_check, name="admin-suppressions-check"),
+    path("admin/suppressions/<int:pk>", admin_views.suppression_delete, name="admin-suppression-delete"),
+    # Shared idempotency ledger (Phase 3, P3-01) — makes "all six protected operation types
+    # are visible in the audit trail" checkable without Django admin.
+    path("admin/idempotency", admin_views.idempotency_list, name="admin-idempotency"),
+    path("admin/idempotency/<int:pk>", admin_views.idempotency_detail, name="admin-idempotency-detail"),
 
     # ── merge-recovery Wave 3: prompt governance, message templates, team, onboarding ──
     path("settings/prompts", prompt_views.AgentPromptListCreate.as_view(), name="prompts"),

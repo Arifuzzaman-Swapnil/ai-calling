@@ -63,6 +63,16 @@ def validate_production_config(cfg) -> tuple[list[str], list[str]]:
             "at /media/<path> (bypasses the auth-gated /api/calls/<id>/recording view)."
         )
 
+    # 3b. Unsigned Twilio webhooks are a local-development convenience only (S0-4). Accepting
+    #     them in a deployed environment lets anyone who can reach the host forge SMS-status and
+    #     recording callbacks, and drive messages_send.
+    if getattr(cfg, "ALLOW_UNVERIFIED_TWILIO_WEBHOOKS", False):
+        problems.append(
+            "ALLOW_UNVERIFIED_TWILIO_WEBHOOKS must be False outside local development — it "
+            "accepts forged Twilio callbacks on the SMS-status, recording and message-send "
+            "endpoints. Configure TWILIO_AUTH_TOKEN instead."
+        )
+
     # 4. ALLOWED_HOSTS must be real hostnames — not empty, wildcard, or localhost-only.
     hosts = [h.strip() for h in cfg.ALLOWED_HOSTS if h and str(h).strip()]
     if not hosts or all(h in _UNSAFE_HOSTS for h in hosts):

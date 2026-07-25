@@ -13,7 +13,7 @@ Replace `MYTOKEN` with whatever you set in `.env` as `RETELL_FUNCTION_TOKEN`.
 
 ```bash
 # terminal 1
-cd backend && .venv/Scripts/activate && python manage.py runserver
+cd backend && venv/Scripts/activate && python manage.py runserver
 # terminal 2
 ngrok http 8000        # copy the https URL → this is {NGROK}
 ```

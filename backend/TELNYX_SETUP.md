@@ -99,10 +99,10 @@ TELNYX_LANGUAGE=en
 
 ```bash
 # Django API
-cd backend && ./.venv/Scripts/python.exe manage.py migrate
-./.venv/Scripts/python.exe manage.py runserver 0.0.0.0:8000
-# FastAPI relay (the live loop)
-cd backend && ./.venv/Scripts/uvicorn.exe voice.relay_server:app --port 8001
+cd backend && ./venv/Scripts/python.exe manage.py migrate
+./venv/Scripts/python.exe manage.py runserver 0.0.0.0:8000
+# FastAPI relay (the live loop) — run from backend/, relay_server.py calls django.setup()
+cd backend && ./venv/Scripts/python.exe -m uvicorn voice.relay_server:app --port 8001
 # Frontend dashboard
 cd frontend && npm run dev
 ```
