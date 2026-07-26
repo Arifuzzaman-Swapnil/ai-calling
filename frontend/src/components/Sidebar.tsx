@@ -7,6 +7,7 @@ import {
   HeartPulse,
   Layers,
   LayoutDashboard,
+  ListChecks,
   Mic,
   PackageX,
   PhoneCall,
@@ -45,6 +46,9 @@ const NAV: NavItem[] = [
   { to: "/prompts", label: "Prompts", icon: Layers },
   // Phase 4 (P4-05/P4-08). Sits with the lead-facing pages, not under Operations: it is the
   // tenant's own lead data, reviewed by their admins, not a platform-staff surface.
+  // Phase 4 (P4-09…P4-11): what the AI asks. Sits next to Prompts — both are "what the
+  // agent says", as opposed to the lead-data pages above.
+  { to: "/questions", label: "AI questions", icon: ListChecks },
   { to: "/review-queue", label: "Memory review", icon: ClipboardCheck },
   { to: "/leads/bin", label: "Bin", icon: Trash2 },
 

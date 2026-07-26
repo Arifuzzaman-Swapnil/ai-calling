@@ -53,10 +53,20 @@ def record(tenant, kind: str, quantity: float = 1, call_log=None, external_ref: 
         if acq.replay or acq.in_progress:
             return
 
-        row, created = UsageRecord.objects.get_or_create(
-            tenant=tenant, kind=kind, external_ref=external_ref,
-            defaults={"quantity": quantity, "call_log": call_log},
-        )
+        try:
+            row, created = UsageRecord.objects.get_or_create(
+                tenant=tenant, kind=kind, external_ref=external_ref,
+                defaults={"quantity": quantity, "call_log": call_log},
+            )
+        except Exception:
+            # The claim is ours and nothing was metered. Release it as retryable so the next
+            # attempt re-enters immediately instead of waiting out the lease and then the
+            # hourly abandon sweep — otherwise every duplicate in that window sees
+            # in_progress and silently meters nothing. Retryable is right here: unlike an
+            # external side effect this write's outcome is not ambiguous, and get_or_create
+            # against uniq_usage_external_ref makes the re-run duplicate-proof either way.
+            idempotency.mark_failed(acq.record, error_code="USAGE_WRITE_FAILED", retryable=True)
+            raise
         idempotency.mark_succeeded(
             acq.record, payload={"usage_record_id": row.id, "quantity": quantity,
                                  "created": created},

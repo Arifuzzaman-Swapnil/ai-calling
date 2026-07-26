@@ -16,9 +16,9 @@ Exactly one caller can win that transition, so a double-clicked button — or tw
 acting at once — dispatches the task exactly once. A read-then-write would not do this.
 
 Deliberately NOT on the IdempotencyRecord ledger: the conditional UPDATE is a strictly
-stronger guard (one atomic row transition, no lease semantics to expire), and adding a
-seventh operation would muddy P3-01's "six protected operation types" acceptance criterion
-in the same phase.
+stronger guard — one atomic row transition, with no lease that can expire and let a second
+caller re-enter. The ledger exists to give operations that lack such a transition one; this
+one already has it.
 """
 import importlib
 import logging

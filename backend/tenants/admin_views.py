@@ -12,6 +12,7 @@ from rest_framework.permissions import IsAdminUser
 from rest_framework.response import Response
 
 from crm.models import KnowledgeChunk, Lead
+from crm.utils.validate import canonical_phone
 from tenants import audit, usage
 from tenants.models import AuditLog, PlatformSetting, Tenant
 
@@ -96,6 +97,18 @@ def audit_feed(request):
     ]})
 
 
+# Keys whose blast radius is the entire platform. A GLOBAL disable of one of these stops a
+# revenue-or-compliance-critical surface for every tenant at once, so it needs the operator
+# to type the key back (Phase 3 remediation S8). Mirrors `highBlast` in the dashboard's
+# CONTROLS table — the UI marks the same set, but the UI is not where this can be enforced.
+# `emergency_stop` is absent on purpose: it is inverted (enabled=True is the stop), and its
+# own dedicated dialog already handles it.
+HIGH_BLAST_KEYS = frozenset({
+    "outbound_calls", "inbound_calls", "messaging", "sms", "email",
+    "provider:twilio", "provider:telnyx", "function_endpoints",
+})
+
+
 @api_view(["GET", "POST"])
 @permission_classes([IsAdminUser])
 def feature_flags(request):
@@ -155,15 +168,46 @@ def feature_flags(request):
             return Response({"error": "rollout_percent must be between 0 and 100"},
                             status=status.HTTP_400_BAD_REQUEST)
 
+        # Typed confirmation for a PLATFORM-WIDE disable of a high-blast key (Phase 3
+        # remediation S8). The reason check above is not a confirmation: it asks why, not
+        # whether you meant it. The page had two write paths into this endpoint — the
+        # toggle, which showed a typed dialog, and the scope-editor modal, which did not —
+        # so a mis-set scope dropdown could turn off outbound calling for every tenant with
+        # one click. Enforcing it server-side means the guarantee does not depend on which
+        # UI path, or which client, made the call.
+        #
+        # Deliberately narrow: only a global disable, and only for the keys whose blast
+        # radius is the whole platform. Tenant/user overrides and any enable stay one step,
+        # because a confirmation everywhere is a confirmation nobody reads.
+        enabled = bool(request.data.get("enabled", True))
+        global_scope = tenant is None and user is None
+        if key in HIGH_BLAST_KEYS and global_scope and not enabled:
+            if (request.data.get("confirm") or "").strip() != key:
+                return Response(
+                    {"error": f'this disables "{key}" for every tenant — send the key as '
+                              f"`confirm` to proceed",
+                     "code": "confirmation_required"},
+                    status=status.HTTP_400_BAD_REQUEST)
+
         row = flags.set_flag(
-            key, bool(request.data.get("enabled", True)), tenant=tenant, user=user,
+            key, enabled, tenant=tenant, user=user,
             environment=(request.data.get("environment") or "").strip(),
             rollout_percent=rollout, note=note[:200], request=request,
         )
         return Response(_flag_row(row))
 
     rows = FeatureFlag.objects.select_related("tenant", "user", "updated_by").order_by("key")
-    return Response({"flags": [_flag_row(f) for f in rows]})
+    # The running environment ships with the rows (Phase 3 remediation S9). Without it the
+    # dashboard cannot reproduce the resolver's first filter — `flags._pick` skips any row
+    # whose `environment` is set and does not match — so it folded a staging-scoped row into
+    # the platform view and rendered a staging kill as the production state, red banner and
+    # all. A flags page that misreports which environment is stopped is worse than none.
+    from django.conf import settings as dj_settings
+
+    return Response({
+        "flags": [_flag_row(f) for f in rows],
+        "environment": getattr(dj_settings, "ENVIRONMENT", "local"),
+    })
 
 
 def _flag_row(f):
@@ -326,7 +370,16 @@ def suppressions_check(request):
     if not phone:
         return Response({"error": "phone required"}, status=status.HTTP_400_BAD_REQUEST)
 
-    h = phone_hash(phone)
+    # `key_for` is THE hash for this list (Phase 3 remediation S1) — hashing the operator's
+    # raw "(212) 555-0123" produced a digest no enforcement path computes, so the panel
+    # answered "not suppressed" about a number that was: a false negative on a compliance
+    # screen, the worst possible direction to be wrong in.
+    if canonical_phone(phone) is None:
+        return Response(
+            {"error": "that is not a valid phone number", "code": "invalid_phone"},
+            status=status.HTTP_400_BAD_REQUEST)
+
+    h = SuppressedNumber.key_for(phone)
     matches = (SuppressedNumber.objects.select_related("tenant", "created_by")
                .filter(phone_hash=h).order_by("-created_at"))
     rows = [_suppression_row(s) for s in matches]
@@ -354,6 +407,18 @@ def suppress_number(request):
     phone = (request.data.get("phone") or "").strip()
     if not phone:
         return Response({"error": "phone required"}, status=status.HTTP_400_BAD_REQUEST)
+
+    # Canonicalise BEFORE hashing (Phase 3 remediation S1). Without this, suppressing
+    # "(212) 555-0123" stored the hash of that literal string while every enforcement gate
+    # looks up a different one — so the operator got a green "Suppressed platform-wide"
+    # confirmation for a row that blocked nobody, and each written form of the same line
+    # accumulated its own inert row. Rejecting input with no number in it matters for the
+    # same reason: a stored non-number looks like protection and is not.
+    if canonical_phone(phone) is None:
+        return Response(
+            {"error": "that is not a valid phone number", "code": "invalid_phone"},
+            status=status.HTTP_400_BAD_REQUEST)
+
     tenant = None
     slug = (request.data.get("tenant_slug") or "").strip()
     if slug:
@@ -361,7 +426,7 @@ def suppress_number(request):
         if tenant is None:
             return Response({"error": "unknown tenant"}, status=status.HTTP_404_NOT_FOUND)
 
-    h = phone_hash(phone)
+    h = SuppressedNumber.key_for(phone)
     confirm = (request.data.get("confirm") or "").strip()
 
     if request.method == "DELETE":
@@ -449,8 +514,8 @@ def _ledger_row(r, *, include_payload=False):
 def idempotency_list(request):
     """The shared idempotency ledger (Phase 3, P3-01).
 
-    Satisfies the acceptance criterion that all six protected operation types are *visible
-    in the audit trail* without needing Django admin. Filters: ?operation=, ?status=,
+    Satisfies the acceptance criterion that every protected operation type is *visible in
+    the audit trail* without needing Django admin. Filters: ?operation=, ?status=,
     ?tenant=<slug>, ?key= (icontains), ?from=/?to=, ?limit= (<=200), ?offset=.
     """
     from datetime import datetime, time
@@ -519,7 +584,8 @@ def idempotency_list(request):
         # The canonical list, so the UI can show a type with zero rows as "never exercised"
         # instead of silently omitting it.
         "protected_operations": ["call:start", "webhook:retell", "fn:book",
-                                 "recording:store", "calendar:create", "usage:record"],
+                                 "recording:store", "calendar:create", "usage:record",
+                                 "extract:call"],
     })
 
 

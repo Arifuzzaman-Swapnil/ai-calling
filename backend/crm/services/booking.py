@@ -27,11 +27,14 @@ HOLD_TTL_MINUTES = 10
 
 def book_for_lead(*, lead, start, event_type: str, tz: str, first_name: str | None = None,
                   last_name: str | None = None, email: str | None = None,
-                  summary: str | None = None, is_test: bool = False):
+                  summary: str | None = None, is_test: bool = False, call_log=None):
     """Persist any confirmed contact details, book the slot, mark the lead booked.
 
     Raises scheduling.BookingError if the slot is taken / invalid. `is_test` bookings are
     saved (so the test flow feels real) but never block real availability.
+
+    `call_log` is optional and links the booking back to the call it came from (P4-18); every
+    caller that has one should pass it, but a missing one only costs the source-call link.
     """
     fields: list[str] = []
     if first_name is not None:
@@ -60,7 +63,75 @@ def book_for_lead(*, lead, start, event_type: str, tz: str, first_name: str | No
     lead.status = "booked"
     lead.disposition = Disposition.BOOKED
     lead.save(update_fields=["status", "disposition", "updated_at"])
+
+    # Phase 4 (P4-18/P4-19): attach the call's collected intelligence to the booking and
+    # build the rep's brief. Best-effort and after the booking is committed — a briefing
+    # problem must never cost a confirmed appointment.
+    _attach_intelligence(appt, lead, call_log=call_log, is_test=is_test)
     return appt
+
+
+def _attach_intelligence(appt, lead, *, call_log=None, is_test: bool = False) -> None:
+    """Enrich the appointment and generate its preparation brief. Never raises.
+
+    Skipped for test bookings: a sandbox "Test your agent" run should not produce a briefing
+    that looks like a real meeting on someone's list.
+    """
+    if is_test:
+        return
+    try:
+        from intelligence.services import briefs
+
+        briefs.enrich_appointment(appt, call_log=call_log)
+        brief = briefs.build_brief(appt)
+        # P4-18 propagation. Order matters only in that both need the brief, and neither may
+        # affect the booking — each swallows its own failures.
+        briefs.notify_rep(appt, brief)
+        briefs.fire_booked_webhook(appt, brief)
+    except Exception:
+        logger.exception("appointment intelligence failed for appointment %s", appt.pk)
+
+
+def check_required_questions(lead, *, override: bool = False) -> tuple[bool, list[dict], str]:
+    """Apply the tenant's required-question policy (P4-20).
+
+    Returns (may_book, missing, policy). Only REQUIRE_ANSWERS can actually block, and even
+    then an authorised override passes — the roadmap is explicit that a caller must never be
+    trapped, and refusing to book someone who is ready to book because of a field nobody can
+    fill in on the phone is the worst outcome available.
+
+    Fails OPEN on any error: a bug in question configuration must not stop bookings.
+    """
+    default = (True, [], "allow_missing")
+    try:
+        from tenants.models import TenantConfig
+
+        tenant = getattr(lead, "tenant", None)
+        if tenant is None:
+            return default
+        config = TenantConfig.objects.filter(tenant=tenant).first()
+        if config is None:
+            return default
+        policy = config.required_question_policy
+        if policy == TenantConfig.RequiredQuestionPolicy.ALLOW_MISSING:
+            return default
+
+        from intelligence.services.briefs import missing_required
+
+        missing = missing_required(lead)
+        if not missing:
+            return (True, [], policy)
+        if policy != TenantConfig.RequiredQuestionPolicy.REQUIRE_ANSWERS:
+            # book_and_notify / schedule_followup / assign_to_human all BOOK — they differ
+            # only in what happens afterwards, which the brief and the rep notification carry.
+            return (True, missing, policy)
+        if override and config.allow_required_override:
+            return (True, missing, policy)
+        return (False, missing, policy)
+    except Exception:
+        logger.exception("required-question policy check failed for lead %s",
+                         getattr(lead, "pk", "?"))
+        return default
 
 
 def hold_appointment_slot(*, lead, start, event_type: str, tz: str) -> SlotHold:
@@ -96,7 +167,7 @@ def hold_appointment_slot(*, lead, start, event_type: str, tz: str) -> SlotHold:
 
 def finalize_appointment(hold: SlotHold, *, first_name: str | None = None,
                          last_name: str | None = None, email: str | None = None,
-                         summary: str | None = None, is_test: bool = False):
+                         summary: str | None = None, is_test: bool = False, call_log=None):
     """Convert an active, unexpired hold into a real Appointment. Delegates to
     book_for_lead, which runs create_booking's transactional row-lock + re-check — that is
     the actual double-book guard; the hold itself only prevented an unconfirmed request from
@@ -117,7 +188,7 @@ def finalize_appointment(hold: SlotHold, *, first_name: str | None = None,
     appt = book_for_lead(
         lead=hold.lead, start=hold.start_time, event_type=hold.event_type, tz=hold.timezone,
         first_name=first_name, last_name=last_name, email=email, summary=summary,
-        is_test=is_test,
+        is_test=is_test, call_log=call_log,
     )
     hold.status = SlotHoldStatus.FINALIZED
     hold.appointment = appt

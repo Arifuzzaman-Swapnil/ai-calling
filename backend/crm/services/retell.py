@@ -67,12 +67,23 @@ def trigger_outbound_call(lead, call_type: str = "qualify", brain: str = "") -> 
         return {"started": False, "reason": f"provider {provider} disabled by operator"}
 
     key = f"t{lead.tenant_id or 0}:l{lead.id}:a{lead.call_attempts or 0}"
+    # P3-01's "same key, different payload ⇒ conflict" clause, which this operation was
+    # claiming without supplying a hash. The attempt counter is in the key, so a genuine
+    # redial gets a NEW key; reaching the SAME key with a different call_type/brain/provider
+    # means two dispatchers disagree about what this attempt is — dial neither.
     acq = idempotency.acquire("call:start", key, tenant=getattr(lead, "tenant", None),
+                              req_hash=idempotency.request_hash({
+                                  "lead": lead.id, "call_type": call_type or "",
+                                  "brain": brain or "", "provider": provider}),
                               lease_seconds=90, ttl_days=1, fail_open=False)
     if acq.replay:
         return acq.response or {"started": False, "reason": "duplicate call attempt"}
     if acq.in_progress:
         return {"started": False, "reason": "call initiation already in progress"}
+    if acq.conflict:
+        logger.error("call:start identity conflict for lead %s attempt %s — not dialing",
+                     lead.id, lead.call_attempts or 0)
+        return {"started": False, "reason": "conflicting call parameters for this attempt"}
     if not acq.proceed:
         return {"started": False, "reason": "cannot verify duplicate-safety — refusing to dial"}
 
@@ -141,7 +152,8 @@ def _dispatch_outbound_call(lead, call_type: str = "qualify", brain: str = "") -
     call_id = getattr(call, "call_id", "") or ""
     try:
         from voice import script as _script
-        call_script = _script.script_for_dial(lead, tenant=getattr(lead, "tenant", None))
+        call_script = _script.script_for_dial(lead, tenant=getattr(lead, "tenant", None),
+                                              call_type=call_type)
     except Exception:
         logger.exception("call-script snapshot failed for lead %s", lead.id)
         call_script = {}

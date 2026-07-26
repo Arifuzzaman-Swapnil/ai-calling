@@ -1,6 +1,8 @@
 from django.urls import include, path
 
-from api import billing, dashboard_views, dead_letter_views, health_views, log_views, views
+from api import (
+    billing, dashboard_views, dead_letter_views, health_views, log_views, recording_views, views,
+)
 
 urlpatterns = [
     # Phase 4 — lead facts, memory timeline, review queue, campaigns. Kept in the
@@ -57,11 +59,21 @@ urlpatterns = [
     path("leads/<int:pk>/script/generate", views.lead_script_generate, name="lead-script-generate"),
     path("leads/<int:pk>/message", views.lead_send_message, name="lead-message"),
     path("calls/<int:pk>/recording", views.call_recording, name="call-recording"),
+    # Phase 3, P3-07. Both POST: a DELETE verb on the streaming GET above would mix a media
+    # stream with a destructive action, and some proxies strip DELETE bodies — which would
+    # silently drop the typed confirmation.
+    path("calls/<int:pk>/recording/retry", recording_views.recording_retry,
+         name="call-recording-retry"),
+    path("calls/<int:pk>/recording/delete", recording_views.recording_delete,
+         name="call-recording-delete"),
 
     # ── in-app logs viewer (system / activity / calls) ──
     path("logs/system", log_views.system_logs, name="logs-system"),
     path("logs/activity", log_views.activity_logs, name="logs-activity"),
     path("logs/calls", log_views.call_logs, name="logs-calls"),
+    # Phase 3, P3-06: cross-service call trace + filtered CSV export.
+    path("logs/calls/<int:pk>/timeline", log_views.call_timeline, name="logs-call-timeline"),
+    path("logs/export", log_views.export_logs, name="logs-export"),
 
     # ── dashboards: live calls, conversion funnel, CSV export ──
     path("calls/live", dashboard_views.live_calls, name="live-calls"),

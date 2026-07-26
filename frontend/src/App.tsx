@@ -4,6 +4,7 @@ import RequireAuth from "./auth/RequireAuth";
 import RequireStaff from "./auth/RequireStaff";
 import Layout from "./components/Layout";
 import Admin from "./pages/Admin";
+import CallDetail from "./pages/CallDetail";
 import DeadLetters from "./pages/ops/DeadLetters";
 import FeatureFlags from "./pages/ops/FeatureFlags";
 import Health from "./pages/ops/Health";
@@ -21,6 +22,7 @@ import Prompts from "./pages/Prompts";
 import ManageAppointment from "./pages/ManageAppointment";
 import Overview from "./pages/Overview";
 import PublicLeadForm from "./pages/PublicLeadForm";
+import Questions from "./pages/Questions";
 import ReviewQueue from "./pages/ReviewQueue";
 import Settings from "./pages/Settings";
 import Signup from "./pages/Signup";
@@ -48,6 +50,9 @@ export default function App() {
         <Route path="/leads/bin" element={<Bin />} />
         <Route path="/leads/:id" element={<LeadDetail />} />
         <Route path="/calls/live" element={<LiveCalls />} />
+        {/* Declared AFTER /calls/live, per the /leads/bin precedent: a static sub-path must
+            precede its :id sibling or the param route swallows it. */}
+        <Route path="/calls/:id" element={<CallDetail />} />
         <Route path="/appointments" element={<Appointments />} />
         <Route path="/calendar" element={<Calendar />} />
         <Route path="/test-agent" element={<TestAgent />} />
@@ -57,6 +62,9 @@ export default function App() {
             own leads, and their admins adjudicate them. The server gates the resolve
             action on IsTenantAdmin. */}
         <Route path="/review-queue" element={<ReviewQueue />} />
+        {/* Phase 4 (P4-09…P4-11) — the question builder and sets. Tenant-scoped; the
+            server gates authoring on IsTenantAdmin. */}
+        <Route path="/questions" element={<Questions />} />
         <Route path="/settings" element={<Settings />} />
         <Route path="/admin" element={<Admin />} />
 

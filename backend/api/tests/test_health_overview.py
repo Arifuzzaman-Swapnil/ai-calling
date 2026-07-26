@@ -22,6 +22,95 @@ def _p(component, state, **kw):
     return ProbeResult(component=component, state=state, **kw)
 
 
+def _stub_configs(rows):
+    """Stand in for TenantConfig rows whose `*_configured` properties decrypt credentials."""
+    return mock.patch("tenants.models.TenantConfig.objects.all",
+                      return_value=mock.Mock(iterator=lambda: iter(rows)))
+
+
+class ProbeCoverageTests(TestCase):
+    """Phase 3 remediation S10/S11 — three ways the dashboard was quietly wrong."""
+
+    def test_a_crashing_probe_keeps_its_own_component_name(self):
+        """It used to be reported as the literal string "unknown_probe", which the UI has no
+        row for — so the component VANISHED from the page rather than showing unavailable,
+        while the rollup (which only inspects named components) could still read Healthy.
+        A four-state model whose failure mode is invisibility is not a four-state model."""
+        boom = mock.Mock(side_effect=RuntimeError("probe exploded"))
+        with mock.patch.object(health_probes, "probe_redis", boom):
+            results = health_probes.run_all()
+
+        by_name = {r.component: r for r in results}
+        self.assertIn("redis", by_name)
+        self.assertEqual(by_name["redis"].state, UNAVAILABLE)
+        self.assertNotIn("unknown_probe", by_name)
+        # And the detail stays safe — the type name, never the message.
+        self.assertEqual(by_name["redis"].detail, "RuntimeError")
+
+    def test_retell_is_probed(self):
+        """Retell is a supported provider (settings.RETELL, VOICE_PROVIDER=retell) and had
+        no probe at all, so a platform running on it reported no carrier status."""
+        names = {r.component for r in health_probes.run_all()}
+        self.assertIn("telephony_retell", names)
+
+    def test_every_named_p3_04_component_is_present(self):
+        names = {r.component for r in health_probes.run_all()}
+        for expected in ("django_api", "postgres", "redis", "celery_worker", "celery_beat",
+                         "relay", "object_storage", "telephony_twilio", "telephony_telnyx",
+                         "telephony_retell", "openai", "google_calendar"):
+            self.assertIn(expected, names)
+
+    def test_tenant_provider_counts_actually_return_a_number(self):
+        """The old query filtered on `twilio_configured`, which is a @property not a field.
+        Every call raised FieldError into a bare `except`, so this key never appeared — and
+        an always-absent count is indistinguishable from a count of zero.
+
+        The credential columns are EncryptedTextField, so this cannot be re-expressed as a
+        SQL predicate either: Fernet is non-deterministic, and `.exclude(field="")` compares
+        against a freshly-encrypted empty string that never equals the stored ciphertext.
+        The count is therefore evaluated in Python via the property — which is what these
+        stubs stand in for, so the test does not depend on a local FIELD_ENCRYPTION_KEY
+        (the dev .env ships that blank, which is the cause of the suite's 9 known failures).
+        """
+        configured = mock.Mock(twilio_configured=True)
+        unconfigured = mock.Mock(twilio_configured=False)
+        with _stub_configs([configured, unconfigured, configured]):
+            result = health_probes.probe_telephony("twilio")
+
+        self.assertIn("tenants_configured", result.meta)
+        self.assertEqual(result.meta["tenants_configured"], 2)
+
+    def test_a_partially_configured_tenant_is_not_counted(self):
+        """Mirrors the property: every credential must be present."""
+        with _stub_configs([mock.Mock(twilio_configured=False)]):
+            self.assertEqual(
+                health_probes.probe_telephony("twilio").meta.get("tenants_configured"), 0)
+
+    def test_a_decryption_failure_degrades_the_count_not_the_page(self):
+        """A blank/rotated key must not take the whole health dashboard down over a
+        drill-down detail."""
+        with mock.patch("tenants.models.TenantConfig.objects") as objs:
+            objs.all.side_effect = RuntimeError("FIELD_ENCRYPTION_KEY is not configured")
+            result = health_probes.probe_telephony("twilio")
+        self.assertNotIn("tenants_configured", result.meta)
+
+    def test_retell_reports_no_per_tenant_count(self):
+        """Retell is platform-level only — a count of 0 would imply nobody uses it."""
+        self.assertNotIn("tenants_configured", health_probes.probe_telephony("retell").meta)
+
+    def test_release_identity_reports_four_distinct_facts(self):
+        """P3-04 asks for build SHA, environment, deployment time and release version.
+        Three of them used to be the same string."""
+        meta = health_probes.probe_django_api().meta
+        for key in ("git_sha", "environment", "build_time", "release_version", "started_at"):
+            self.assertIn(key, meta)
+        self.assertTrue(meta["started_at"], "no process start time reported")
+
+    @override_settings(RELEASE_VERSION="v1.4.2", RELEASE="abc123")
+    def test_release_version_is_the_tag_when_one_exists(self):
+        self.assertEqual(health_probes.probe_django_api().meta["release_version"], "v1.4.2")
+
+
 class HealthOverviewAuthTests(TestCase):
     def setUp(self):
         self.url = reverse("health-overview")

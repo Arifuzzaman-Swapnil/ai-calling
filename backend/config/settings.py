@@ -3,6 +3,7 @@ Django settings for the Jahid Khan AI Calling System backend.
 
 Env-driven via django-environ. See `.env.example`.
 """
+import datetime as _dt
 import sys
 from pathlib import Path
 
@@ -104,6 +105,20 @@ RELEASE = env("GIT_SHA", default="")
 SERVICE_NAME = env("SERVICE_NAME", default="django")
 BUILD_TIME = env("BUILD_TIME", default="")
 
+# P3-04 asks for build SHA, environment, DEPLOYMENT TIME and RELEASE VERSION as four
+# distinct facts. Three were one fact wearing three hats (S11): `RELEASE` is the SHA, so
+# "release version" and "build SHA" were the same string, and `BUILD_TIME` is when the image
+# was built — which can be days before it reaches a host, and is exactly the wrong number to
+# read during an incident when the question is "when did this change?".
+#
+# RELEASE_VERSION is the human tag (v1.4.2) when the release workflow supplies one; it falls
+# back to the SHA so the field is never blank.
+RELEASE_VERSION = env("RELEASE_VERSION", default="") or RELEASE
+# Process start, captured at import. Not the deploy timestamp in the strictest sense — a
+# restart resets it — but it answers the operational question honestly ("this process has
+# been serving since X") rather than reporting a build time as if it were a deploy.
+STARTED_AT = _dt.datetime.now(_dt.timezone.utc).isoformat()
+
 ROOT_URLCONF = "config.urls"
 
 TEMPLATES = [
@@ -201,37 +216,60 @@ USE_TZ = True
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "media/"
-MEDIA_ROOT = BASE_DIR / "media"          # KB file uploads (PDF/DOCX) — Part P3
+# Env-driven since Phase 3 (P3-08): the compose volume happens to mount at /app/media, which
+# coincidentally equals BASE_DIR/"media" — but backup-restore drills, the media migration
+# command and any non-compose host all need it addressable, and "which storage mode am I in"
+# should be answerable from `env` alone.
+MEDIA_ROOT = Path(env("MEDIA_ROOT", default=str(BASE_DIR / "media")))
 
 # ─── Call recordings (Part P1.10) ───
 RECORDING_MAX_MB = env("RECORDING_MAX_MB", default=100, cast=int)
 RECORDING_RETENTION_DAYS = env("RECORDING_RETENTION_DAYS", default=90, cast=int)
-# Optional S3-compatible object storage for ALL media (recordings, KB uploads, voice
-# samples). Local disk (MEDIA_ROOT) is the default; set RECORDINGS_S3_BUCKET to switch.
-# Requires `pip install django-storages[s3]` — deliberately NOT in requirements.txt so a
-# default install stays light; the ImproperlyConfigured error below says exactly what to do.
-_RECORDINGS_S3_BUCKET = env("RECORDINGS_S3_BUCKET", default="")
-if _RECORDINGS_S3_BUCKET:
-    try:
-        import storages  # noqa: F401
-    except ImportError:
-        from django.core.exceptions import ImproperlyConfigured
 
-        raise ImproperlyConfigured(
-            "RECORDINGS_S3_BUCKET is set but django-storages is not installed — "
-            "run `pip install django-storages[s3]` (adds boto3)."
-        )
+# S3-compatible object storage for ALL media (recordings, KB uploads, voice samples).
+# Local disk (MEDIA_ROOT) is the dev default; set RECORDINGS_S3_BUCKET to switch.
+#
+# Phase 3 (P3-08) made django-storages/boto3 a HARD dependency: validate_production_config
+# refuses to boot staging/production on local media without an explicit ALLOW_LOCAL_MEDIA
+# ack, which makes S3 the supported production path. A production path whose dependency is
+# not installed is a production path that never runs in CI.
+RECORDINGS_S3_BUCKET = env("RECORDINGS_S3_BUCKET", default="")
+RECORDINGS_S3_SIGNED_URLS = env("RECORDINGS_S3_SIGNED_URLS", default=False, cast=bool)
+RECORDINGS_S3_SIGNATURE_TTL = env("RECORDINGS_S3_SIGNATURE_TTL", default=300, cast=int)
+
+if RECORDINGS_S3_BUCKET:
+    _s3_options = {
+        "bucket_name": RECORDINGS_S3_BUCKET,
+        # Cloudflare R2 requires the literal "auto"; AWS wants a real region.
+        "region_name": env("RECORDINGS_S3_REGION", default=""),
+        "endpoint_url": env("RECORDINGS_S3_ENDPOINT", default=None),
+        "file_overwrite": False,
+        # SigV4 is required by R2 and is the correct default for AWS too.
+        "signature_version": env("RECORDINGS_S3_SIGNATURE_VERSION", default="s3v4"),
+        # MinIO needs "path"; AWS and R2 use virtual-hosted style.
+        "addressing_style": env("RECORDINGS_S3_ADDRESSING_STYLE", default="virtual"),
+        "querystring_expire": RECORDINGS_S3_SIGNATURE_TTL,
+    }
+
+    # `default_acl` is DELIBERATELY omitted unless explicitly asked for. Any bucket created
+    # after April 2023 defaults to Object Ownership = "Bucket owner enforced" and REJECTS
+    # ACL headers with AccessControlListNotSupported; R2 has no ACL concept at all. Privacy
+    # comes from the bucket policy, not a per-object header — the previous hardcoded
+    # `"default_acl": "private"` is why this path had never worked on a modern bucket.
+    _acl = env("RECORDINGS_S3_DEFAULT_ACL", default="")
+    if _acl:
+        _s3_options["default_acl"] = _acl
+
+    # There is no instance profile on a VPS, so credentials must be nameable. Falls through
+    # to boto3's ambient chain (env/instance role) when these are blank.
+    _key = env("RECORDINGS_S3_ACCESS_KEY_ID", default="")
+    _secret = env("RECORDINGS_S3_SECRET_ACCESS_KEY", default="")
+    if _key and _secret:
+        _s3_options["access_key"] = _key
+        _s3_options["secret_key"] = _secret
+
     STORAGES = {
-        "default": {
-            "BACKEND": "storages.backends.s3.S3Storage",
-            "OPTIONS": {
-                "bucket_name": _RECORDINGS_S3_BUCKET,
-                "region_name": env("RECORDINGS_S3_REGION", default=""),
-                "endpoint_url": env("RECORDINGS_S3_ENDPOINT", default=None),
-                "default_acl": "private",
-                "file_overwrite": False,
-            },
-        },
+        "default": {"BACKEND": "storages.backends.s3.S3Storage", "OPTIONS": _s3_options},
         "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
     }
 

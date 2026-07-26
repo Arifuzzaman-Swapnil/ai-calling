@@ -94,8 +94,16 @@ def save_call(session):
         call_log = CallLog.objects.create(retell_call_id=key, **defaults)
     else:
         call_log.retell_call_id = call_log.retell_call_id or key
+        # `call_type` is decided BEFORE the call — the retry scheduler dials "follow-up", the
+        # relay records "inbound" — and `defaults` carries the placeholder "qualify". Blindly
+        # copying it over erased the real value on every reconciled row, which is why
+        # call-type reporting and the question set's own call_type filter only ever saw
+        # "qualify". Same first-write-wins reasoning as retell_call_id just above.
+        preserved = call_log.call_type
         for field, value in defaults.items():
             setattr(call_log, field, value)
+        if preserved:
+            call_log.call_type = preserved
         call_log.save()
 
     # Duration + call-minute metering (Part P4): created_at → now.
@@ -134,8 +142,20 @@ def save_call(session):
             from django.db import transaction as db_transaction
 
             from crm.tasks import analyze_call_task
-            from intelligence.tasks import extract_call_intelligence_task
+            from intelligence.tasks import (
+                extract_call_intelligence_task,
+                refresh_latest_interaction_task,
+            )
             from voice import tenancy
+
+            # P4-04 "update automatically after every call". UNGATED and dispatched first:
+            # the snapshot is an aggregate of rows we already hold — mid-call tool writes,
+            # appointments, dispositions — so it is not an AI feature and must not ride on
+            # enable_ai_scoring or on the extraction LLM succeeding. Extraction refreshes it
+            # again afterwards once its facts have landed; refresh_latest is idempotent.
+            db_transaction.on_commit(
+                lambda: refresh_latest_interaction_task.delay(
+                    lead.id, call_log_id=call_log.id, channel="call"))
 
             # Gate on the tenant's enable_ai_scoring toggle (default on).
             cfg = tenancy.config_for(getattr(call_log, "tenant", None))
@@ -251,6 +271,40 @@ def _summary(session) -> str:
     return (lines[0] if lines else "")[:500]
 
 
+def _collected_answers_block(session) -> str:
+    """The call's confirmed question answers, for the summary prompt (P4-16).
+
+    Only ANSWERED rows: a refusal or an unknown is a real outcome for the record, but stating
+    it in a CRM note reads as though we captured something. Never raises — a missing block
+    just yields the pre-Phase-4 summary.
+    """
+    try:
+        from django.conf import settings
+
+        from crm.models import CallLog
+        from intelligence.models import AnswerStatus, CallQuestionAnswer
+
+        prefix = getattr(session, "provider", "") or settings.VOICE.get("PROVIDER", "twilio")
+        sid = getattr(session, "call_sid", "")
+        if not (prefix and sid):
+            return ""
+        call_log = CallLog.objects.filter(retell_call_id=f"{prefix}:{sid}").only("id").first()
+        if call_log is None:
+            return ""
+        rows = (CallQuestionAnswer.objects
+                .filter(call_log=call_log, answer_status=AnswerStatus.ANSWERED)
+                .select_related("question")[:15])
+        lines = [f"- {r.question.title}: {r.raw_answer or r.normalised_answer}"
+                 for r in rows if (r.raw_answer or r.normalised_answer)]
+        if not lines:
+            return ""
+        return "COLLECTED ANSWERS (captured during the call):\n" + "\n".join(lines) + "\n\n"
+    except Exception:
+        logger.exception("collected-answers block failed for session %s",
+                         getattr(session, "call_sid", "?"))
+        return ""
+
+
 def _ai_summary(session, transcript: str) -> str:
     """A proper post-call summary note: what the caller wanted, key answers, outcome,
     and follow-ups — generated with the LLM. Falls back to the agent's own recap
@@ -265,6 +319,11 @@ def _ai_summary(session, transcript: str) -> str:
         key = tenancy.openai_key()
         if not key:
             raise RuntimeError("no key")
+        # P4-16: the answers actually collected are supplied alongside the transcript, so the
+        # summary states them rather than re-deriving them from speech. `CallLog.summary` is
+        # what the dashboard row and the follow-up SMS show, so an answer missing from here
+        # is invisible everywhere the structured note is not rendered.
+        collected = _collected_answers_block(session)
         resp = OpenAI(api_key=key).chat.completions.create(
             model=tenancy.openai_model(),
             temperature=0.2,
@@ -273,9 +332,12 @@ def _ai_summary(session, transcript: str) -> str:
                     "Summarize this phone call between an AI real-estate assistant and a lead "
                     "as a CRM note. 3-5 short sentences covering: (1) what the caller wanted, "
                     "(2) key details/answers collected, (3) the outcome (booked/rescheduled/"
-                    "callback/no interest), (4) any follow-ups for the team. Plain text only."
+                    "callback/no interest), (4) any follow-ups for the team. Plain text only. "
+                    "If a COLLECTED ANSWERS block is supplied, state those values as given — "
+                    "they were captured and validated during the call, so do not re-infer or "
+                    "contradict them."
                 )},
-                {"role": "user", "content": transcript[:12000]},
+                {"role": "user", "content": f"{collected}CALL TRANSCRIPT:\n{transcript[:12000]}"},
             ],
         )
         text = (resp.choices[0].message.content or "").strip()

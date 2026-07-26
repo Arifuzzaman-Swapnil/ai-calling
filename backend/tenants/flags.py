@@ -27,6 +27,12 @@ Known keys (Phase 2 initial set): outbound_calls, inbound_calls, messaging, cale
 recording_ingestion, recording_downloads, kb_ingestion, provider:twilio, provider:telnyx,
 provider:retell (legacy), sample_twiml, function_endpoints, auto_retries, auto_reminders,
 scheduler_fallback, emergency_stop.
+
+Phase 3 (P3-02) added `sms` and `email` as per-channel kills. They are NESTED UNDER
+`messaging`, which stays the outer switch covering both: `can_sms` checks
+`messaging AND sms`, `can_email` checks `messaging AND email`. That ordering is deliberate —
+an already-deployed `messaging=false` row keeps stopping both channels exactly as it did
+before the split, so no kill switch an operator is relying on silently stops working.
 """
 import hashlib
 import logging

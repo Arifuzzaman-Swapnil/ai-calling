@@ -16,7 +16,7 @@ Contract (per the Phase 2 spec):
 Keys carry ids only — never raw PII. Tenant is folded into the key (nullable tenant FK makes
 a composite unique unsafe on Postgres) and stored denormalized on the record for scoping.
 
-THE SIX PROTECTED OPERATION TYPES (P3-01 acceptance criterion — keep this list accurate;
+THE PROTECTED OPERATION TYPES (P3-01 acceptance criterion — keep this list accurate;
 `api/tests/test_idempotency_adoption.py` asserts the set matches exactly):
 
   | operation         | key format                              | call site                       |
@@ -27,6 +27,29 @@ THE SIX PROTECTED OPERATION TYPES (P3-01 acceptance criterion — keep this list
   | recording:store   | cl{call_log_pk}                         | voice/recording.py              |
   | calendar:create   | t{tid}:a{appt_pk}                       | crm/services/google_calendar.py |
   | usage:record      | t{tid}:{kind}:{external_ref}            | tenants/usage.py                |
+  | extract:call      | cl{call_log_pk}                         | intelligence/tasks.py           |
+
+`extract:call` joined in Phase 4 (P4-08): post-call extraction spends an LLM completion and
+writes facts, so a Celery retry without a ledger claim double-bills and can supersede a fact
+with a re-worded version of itself.
+
+WHICH OPERATIONS PASS A req_hash, AND WHY THE REST DELIBERATELY DO NOT. `acquire` only
+raises a conflict when BOTH sides carry a hash, so an omitted one silently disables the
+"same key, different payload" clause — worth stating rather than leaving a reader to guess
+whether it was considered:
+
+  - calendar:create, usage:record, call:start — YES. Each has a stable identity payload
+    (appointment identity, metered quantity, dial parameters) that must not drift under a
+    key, and drift there is a real bug rather than provider noise.
+  - webhook:retell — NO. The payload is a provider body that legitimately changes between
+    the first delivery and a redelivery (enriched analysis, new timestamps). Hashing it
+    would turn every redelivery into a conflict and defeat the replay-the-original-200
+    behaviour this operation exists to provide.
+  - fn:book — NO. Tenant + lead + event type + start time IS the booking; two requests on
+    that key cannot be different bookings. A hash over the transcribed name/email would
+    conflict on ASR jitter and tell a caller their own confirmed booking failed.
+  - recording:store — NO. The only payload is a signed carrier URL that is re-minted on
+    every retry, so a hash over it would conflict on the exact retry it must permit.
 
 `fail_open` decides behavior when the ledger itself is unreachable: True (default) proceeds —
 right for webhook processing whose downstream guards are idempotent anyway; False denies —

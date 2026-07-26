@@ -1,6 +1,7 @@
 """DRF serializers for inbound payloads and frontend read API."""
 from rest_framework import serializers
 
+from crm.utils.validate import canonical_phone
 from crm.models import (
     Appointment,
     CallLog,
@@ -129,6 +130,31 @@ class MessageSerializer(serializers.ModelSerializer):
 class LeadDetailSerializer(serializers.ModelSerializer):
     """Full lead record with nested calls, appointments, and messages."""
     full_name = serializers.CharField(read_only=True)
+
+    def validate_phone(self, value):
+        """Normalise to E.164 before it reaches the model (Phase 3 remediation S2).
+
+        `Lead.save()` re-derives `phone_hash` from whatever string it is handed, and the
+        suppression gates look that hash up. So an un-normalised write was a suppression
+        BYPASS available to any ordinary tenant user with edit rights: PATCH a blocked
+        lead's phone from "+12125550123" to "(212) 555-0123" — same person, same line — and
+        can_call/can_sms/can_email all flipped back to True.
+
+        The bypass itself is now closed inside `SuppressedNumber.key_for`, which every gate
+        goes through — this is defence in depth plus data hygiene, so stored numbers stay in
+        one shape.
+
+        `canonical_phone`, not `normalize_phone`: the strict validator rejects reserved 555
+        ranges and area codes newer than the bundled metadata, and refusing to save an
+        operator's correction because a library's tables are out of date is worse than
+        storing it. Genuine non-numbers are still rejected.
+        """
+        if not value:
+            return value
+        canonical = canonical_phone(value)
+        if not canonical:
+            raise serializers.ValidationError("Enter a valid phone number.")
+        return canonical
     service_interest_display = serializers.CharField(source="get_service_interest_display", read_only=True)
     status_display = serializers.CharField(source="get_status_display", read_only=True)
     calls = CallLogSerializer(many=True, read_only=True)

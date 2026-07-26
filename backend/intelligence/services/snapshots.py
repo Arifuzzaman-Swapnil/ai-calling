@@ -146,13 +146,35 @@ def refresh_latest(lead, *, call=None, channel: str = "", tenant=None):
                 f"derived from disposition '{snapshot.latest_outcome or 'unknown'}'"
                 if snapshot.next_best_action else "")
             snapshot.next_best_action_confidence = 0.0
+
+        # P4-02 relationship-stage event. Emitted only on an ACTUAL transition — refresh runs
+        # on every call, message and appointment change, so writing unconditionally would
+        # bury the real stage changes under identical no-op rows.
+        previous_stage = snapshot.relationship_stage
         snapshot.relationship_stage = lead.status or ""
+        if previous_stage and previous_stage != snapshot.relationship_stage:
+            _stage_event(lead, previous_stage, snapshot.relationship_stage, call=call)
 
         snapshot.save()
         return snapshot
     except Exception:
         logger.exception("latest-interaction refresh failed for lead %s", lead.pk)
         return None
+
+
+def _stage_event(lead, previous: str, current: str, *, call=None) -> None:
+    """Record a relationship-stage transition on the timeline (P4-02). Never raises."""
+    try:
+        from intelligence.models import LeadMemoryEvent, MemoryEventType
+
+        LeadMemoryEvent.objects.create(
+            tenant=getattr(lead, "tenant", None), lead=lead,
+            event_type=MemoryEventType.STAGE_CHANGED, call=call,
+            summary=f"Stage: {previous} → {current}"[:300],
+            payload={"old": previous, "new": current},
+        )
+    except Exception:
+        logger.exception("stage-change event failed for lead %s", getattr(lead, "pk", "?"))
 
 
 def _latest_call(lead):

@@ -65,6 +65,19 @@ def test_send_template(request):
     if not to_number or not body:
         return Response({"error": "Missing phone number or body"}, status=400)
 
+    # Operator kill switches run FIRST (Phase 3 remediation S4). This route reaches
+    # Twilio directly rather than through `can_sms`, so it was the one live send path the
+    # SMS kill and the platform emergency stop did not cover — flipping `messaging=false`
+    # during an incident stopped every campaign and left this endpoint sending. Same
+    # ordering as crm/utils/consent.can_sms: `messaging` is the outer switch, `sms` the
+    # per-channel one, and `emergency_stop` gates both inside flags.is_enabled.
+    from tenants import flags
+
+    if not flags.is_enabled("messaging", tenant=tenant):
+        return Response({"error": "Messaging is disabled by the operator."}, status=409)
+    if not flags.is_enabled("sms", tenant=tenant):
+        return Response({"error": "SMS is disabled by the operator."}, status=409)
+
     # Compliance gate: never test-send to a suppressed / do-not-contact number.
     from crm.models import SuppressedNumber
     from crm.utils.validate import normalize_phone

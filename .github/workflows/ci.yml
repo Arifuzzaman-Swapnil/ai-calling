@@ -66,7 +66,10 @@ jobs:
       # test added to any package runs without editing this file. --shuffle surfaces
       # inter-test coupling.
       - name: Backend test suite
-        run: coverage run --source=api,crm,tenants,voice manage.py test --shuffle --verbosity 1
+        # `intelligence` joined the source list in Phase 4: its tests were already being
+        # discovered and run, but the whole app sat outside the --fail-under gate, so the
+        # lead-memory and question packages could regress without moving the number.
+        run: coverage run --source=api,crm,intelligence,tenants,voice manage.py test --shuffle --verbosity 1
       - name: Coverage report
         run: |
           coverage report

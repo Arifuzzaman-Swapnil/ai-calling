@@ -1,4 +1,4 @@
-import { AlertTriangle, Download, Loader2, MicOff, Pause, Play } from "lucide-react";
+import { AlertTriangle, Clock, Download, Loader2, MicOff, Pause, Play, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import WaveSurfer from "wavesurfer.js";
 
@@ -18,6 +18,9 @@ export interface RecordableCall {
   recording_status: string;
   recording_url: string;
   duration_seconds: number | null;
+  /** Phase 3 (P3-07). Optional so existing callers (LeadDetail's CallItem) still compile;
+   *  the fixed, safe label from CallLog.RecordingError — never exception text. */
+  recording_error_message?: string;
 }
 
 const SPEEDS = [1, 1.5, 2];
@@ -177,8 +180,25 @@ export function RecordingPlayer({ callId, duration, seekRef }: { callId: number;
   );
 }
 
-/** The recording area — ALWAYS renders an explicit state so no call ever looks blank. */
+/** The recording area — ALWAYS renders an explicit state so no call ever looks blank.
+ *
+ *  Phase 3 (P3-07): expired and deleted used to collapse into the generic "No recording"
+ *  ending, which reads as "there never was one". They are now distinct, and the failed state
+ *  shows the specific safe reason when the API supplies one. */
 export function RecordingBlock({ call, seekRef }: { call: RecordableCall; seekRef?: SeekRef }) {
+  // FAILED is checked before has_recording (Phase 3 remediation S17). A row that failed
+  // checksum verification, or whose object went missing, could still carry a file — so
+  // testing has_recording first rendered a player for audio we had proven was wrong, and
+  // the failure branch below was unreachable for exactly the calls it was written for.
+  // The backend no longer leaves a file on a failed row; this ordering means the UI is
+  // correct for the rows that predate that fix, and stays correct regardless.
+  if (call.recording_status === "failed")
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger">
+        <AlertTriangle className="h-3.5 w-3.5" />
+        {call.recording_error_message || "Recording failed for this call."}
+      </div>
+    );
   if (call.has_recording) return <RecordingPlayer callId={call.id} duration={call.duration_seconds} seekRef={seekRef} />;
   if (call.recording_status === "pending")
     return (
@@ -186,10 +206,16 @@ export function RecordingBlock({ call, seekRef }: { call: RecordableCall; seekRe
         <Loader2 className="h-3.5 w-3.5 animate-spin" /> Recording is processing — it will appear here shortly.
       </div>
     );
-  if (call.recording_status === "failed")
+  if (call.recording_status === "expired")
     return (
-      <div className="flex items-center gap-2 rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger">
-        <AlertTriangle className="h-3.5 w-3.5" /> Recording failed for this call.
+      <div className="flex items-center gap-2 rounded-lg border border-line bg-raised/30 px-3 py-2 text-xs text-muted">
+        <Clock className="h-3.5 w-3.5" /> Recording was removed by the retention policy.
+      </div>
+    );
+  if (call.recording_status === "deleted")
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-line bg-raised/30 px-3 py-2 text-xs text-muted">
+        <Trash2 className="h-3.5 w-3.5" /> Recording was deleted by an operator.
       </div>
     );
   if (call.recording_url)

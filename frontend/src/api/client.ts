@@ -426,6 +426,13 @@ export interface FlagWrite {
   user_email?: string;
   environment?: string;
   rollout_percent?: number | null;
+  /**
+   * Must equal `key` when globally DISABLING a high-blast control (outbound_calls,
+   * messaging, sms, email, inbound_calls, provider:*, function_endpoints). The server
+   * rejects it with `code: "confirmation_required"` otherwise — enforced there, not here,
+   * so no client can skip it.
+   */
+  confirm?: string;
 }
 
 // ── operator health overview (Phase 3, P3-04) ──
@@ -449,6 +456,10 @@ export interface HealthOverview {
     git_sha?: string;
     build_time?: string;
     relay_git_sha?: string;
+    /** Human release tag (v1.4.2); falls back to the SHA when the build supplies none. */
+    release_version?: string;
+    /** When THIS process started serving — not when the image was built. */
+    started_at?: string;
   };
   components: HealthComponent[];
 }
@@ -487,7 +498,8 @@ export interface LedgerPage {
   limit: number;
   offset: number;
   facets: { operations: Record<string, number>; statuses: Record<string, number> };
-  /** The canonical six, so a type with zero rows renders as "never exercised". */
+  /** The canonical list, so a type with zero rows renders as "never exercised". Every entry
+   *  needs a label in Idempotency.tsx's OP_LABEL — its test suite enforces that. */
   protected_operations: string[];
 }
 export interface OpenAiKeyStatus {
@@ -519,6 +531,50 @@ export interface LogQuery {
   since_hours?: number;
   limit?: number;
   offset?: number;
+  // ── Phase 3, P3-06 ──
+  /** ISO date or datetime; composes with since_hours (both apply, narrower wins). */
+  from?: string;
+  to?: string;
+  correlation_id?: string;
+  error_category?: string;
+  /** Friendly alias over logger_name prefixes: api | relay | worker | provider. */
+  source?: string;
+  logger?: string;
+  has_traceback?: string;
+  /** Activity: prefix match. "webhook." is how the webhook-type filter is served. */
+  action?: string;
+  actor?: string;
+  target_type?: string;
+  // Calls + activity. On AuditLog these resolve against (target_type, target_id); on
+  // CallLog, `lead_id` is a column and `call_id` is the row's own pk. Not supported on
+  // system logs, which carry neither — use `correlation_id` there.
+  lead_id?: number;
+  call_id?: number;
+  provider?: string;
+  direction?: string;
+  call_type?: string;
+  disposition?: string;
+  recording_status?: string;
+  retell_call_id?: string;
+}
+
+// ── call lifecycle timeline (Phase 3, P3-06) ──
+export interface TimelineEvent {
+  at: string;
+  source:
+    | "call" | "recording" | "message" | "appointment"
+    | "system_log" | "audit" | "dead_letter" | "idempotency";
+  type: string;
+  title: string;
+  detail: string;
+  level: "info" | "success" | "warning" | "error";
+  ref: { kind: string; id: number } | null;
+}
+export interface CallTimeline {
+  call: CallLogRow;
+  correlation_id: string;
+  events: TimelineEvent[];
+  truncated: boolean;
 }
 export interface LogPage<T> {
   results: T[];
@@ -540,6 +596,8 @@ export interface SystemLogRow {
   module: string;
   func: string;
   line: number | null;
+  correlation_id: string;
+  error_category: string;
   created_at: string;
   tenant: LogTenant | null;
 }
@@ -551,6 +609,7 @@ export interface ActivityLogRow {
   target_id: string;
   ip: string | null;
   metadata: Record<string, unknown>;
+  correlation_id: string;
   created_at: string;
   tenant: LogTenant | null;
 }
@@ -563,8 +622,23 @@ export interface CallLogRow {
   duration_seconds: number | null;
   summary: string;
   direction: string;
+  correlation_id: string;
+  retell_call_id: string;
   has_recording: boolean;
   recording_status: string;
+  // ── recording lifecycle (Phase 3, P3-07) ──
+  recording_status_label: string;
+  recording_verified: boolean;
+  /** Presence only — the digest itself never leaves the server. */
+  recording_has_checksum: boolean;
+  recording_expires_at: string | null;
+  recording_deleted_at: string | null;
+  /** Stable machine code from CallLog.RecordingError. */
+  recording_error: string;
+  /** The fixed label for that code — never exception text. */
+  recording_error_message: string;
+  /** False for unsafe_url (still unsafe) and for deleted/expired (nothing to fetch). */
+  recording_retryable: boolean;
   recording_url: string;
   lead: { id: number; name: string; phone: string } | null;
   created_at: string;
@@ -763,6 +837,394 @@ export interface CampaignInput {
   is_active?: boolean;
 }
 
+// ── Phase 4: custom AI questions (P4-09 … P4-16) ──
+
+/** The 15 answer types the builder offers. */
+export type AnswerTypeValue =
+  | "short_text" | "long_text" | "yes_no" | "single_choice" | "multi_choice"
+  | "number" | "currency" | "date" | "time" | "datetime"
+  | "phone" | "email" | "address" | "rating" | "structured";
+
+/** The 8 outcomes an asked question can have. */
+export type AnswerStatusValue =
+  | "answered" | "partial" | "not_asked" | "skipped"
+  | "refused" | "unknown" | "needs_confirmation" | "conflicts";
+
+export type ConditionOperator =
+  | "equals" | "not_equals" | "contains" | "not_contains" | "empty" | "not_empty"
+  | "greater_than" | "less_than" | "before" | "after";
+
+export type ConditionSource =
+  | "answer" | "lead" | "call" | "campaign" | "service" | "appointment_type" | "stage";
+
+export interface ConditionRule {
+  source: ConditionSource;
+  key?: string;
+  operator: ConditionOperator;
+  value?: string | number | null;
+}
+
+export interface ConditionGroup {
+  match: "all" | "any";
+  rules: (ConditionRule | ConditionGroup)[];
+}
+
+export type ConditionNode = ConditionRule | ConditionGroup | Record<string, never>;
+
+export interface AnswerOption {
+  value: string;
+  label: string;
+}
+
+export interface AIQuestion {
+  id: number;
+  title: string;
+  question_text: string;
+  spoken_variations: string[];
+  internal_key: string;
+  answer_type: AnswerTypeValue;
+  answer_options: AnswerOption[];
+  validation_rules: Record<string, unknown>;
+  is_required: boolean;
+  is_active: boolean;
+  is_archived: boolean;
+  display_order: number;
+  campaign: number | null;
+  call_type: string;
+  service_interest: string;
+  appointment_type: string;
+  ask_on_inbound: boolean;
+  ask_on_outbound: boolean;
+  /** 0 = the answer never goes stale; otherwise re-confirm after this many days. */
+  stale_after_days: number;
+  condition_rules: ConditionNode;
+  /** Human summary of `condition_rules`, e.g. "answer.budget greater than 500000". */
+  condition_summary: string;
+  requires_readback: boolean;
+  answer_count: number | null;
+  set_count: number | null;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type AIQuestionInput = Partial<
+  Omit<AIQuestion, "id" | "version" | "created_at" | "updated_at" |
+    "condition_summary" | "requires_readback" | "answer_count" | "set_count">
+>;
+
+export interface AIQuestionRevision {
+  id: number;
+  version: number;
+  title: string;
+  question_text: string;
+  spoken_variations: string[];
+  answer_type: AnswerTypeValue;
+  answer_options: AnswerOption[];
+  validation_rules: Record<string, unknown>;
+  is_required: boolean;
+  condition_rules: ConditionNode;
+  reason: string;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface QuestionPreview {
+  spoken: string[];
+  answer_type: AnswerTypeValue;
+  sample?: {
+    ok: boolean;
+    outcome?: "refused" | "unknown";
+    normalised?: string;
+    code?: string;
+    message?: string;
+    needs_readback?: boolean;
+  };
+}
+
+export interface QuestionSetItem {
+  id: number;
+  question: AIQuestion;
+  display_order: number;
+  required_override: boolean | null;
+  is_required: boolean;
+}
+
+export interface QuestionSet {
+  id: number;
+  name: string;
+  kind: string;
+  description: string;
+  version: number;
+  is_active: boolean;
+  campaign: number | null;
+  service_interest: string;
+  call_type: string;
+  direction: "inbound" | "outbound" | "both";
+  /** Blank = any AI representative; otherwise matches TenantConfig.agent_name. */
+  agent_name: string;
+  items: QuestionSetItem[];
+  question_count: number;
+  usage_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type QuestionSetInput = Partial<
+  Omit<QuestionSet, "id" | "items" | "question_count" | "usage_count" |
+    "version" | "created_at" | "updated_at">
+>;
+
+export interface CallAnswer {
+  id: number;
+  question: number;
+  question_key: string;
+  question_title: string;
+  /** What the question says TODAY. */
+  question_current_text: string;
+  question_version: number;
+  /** What was actually asked when this answer was given. */
+  question_text_snapshot: string;
+  /** The literal sentence the caller heard (differs when the agent rephrased). */
+  spoken_question: string;
+  /** True when the question has been reworded since this answer. */
+  is_stale_wording: boolean;
+  answer_type: AnswerTypeValue;
+  is_required: boolean;
+  raw_answer: string;
+  normalised_answer: string;
+  answer_status: AnswerStatusValue;
+  confidence: number;
+  evidence_text: string;
+  transcript_turn_id: string;
+  explicitly_confirmed: boolean;
+  include_in_memory: boolean;
+  internal_note: string;
+  edited_by: string | null;
+  edited_at: string | null;
+  call_log: number;
+  question_set: number | null;
+  question_set_name: string | null;
+  /** The booking this answer's call produced, if any (P4-15). */
+  related_appointment: {
+    id: number;
+    event_type: string;
+    start_time: string | null;
+    status: string;
+  } | null;
+  answered_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LeadAnswersPayload {
+  results: CallAnswer[];
+  latest_ids: number[];
+  unanswered_required: { id: number; key: string; title: string; text: string }[];
+  conflicts: number;
+  needs_confirmation: number;
+}
+
+export interface QuestionPlanEntry {
+  question_id: number;
+  key: string;
+  text: string;
+  required: boolean;
+  answer_type: AnswerTypeValue;
+  options: AnswerOption[];
+  version: number;
+}
+
+export interface QuestionPlanSkip {
+  question_id: number;
+  key: string;
+  reason: string;
+  known_value: string;
+}
+
+export interface CallQuestionsPayload {
+  plan: {
+    question_set_id?: number;
+    question_set_name?: string;
+    question_set_version?: number;
+    to_ask?: QuestionPlanEntry[];
+    skipped?: QuestionPlanSkip[];
+    required_count?: number;
+    optional_count?: number;
+  };
+  answers: CallAnswer[];
+  failed_attempts: Record<string, number>;
+  completion: {
+    total: number;
+    answered: number;
+    confirmed: number;
+    needs_confirmation: number;
+    refused: number;
+    skipped: number;
+    conflicts: number;
+  };
+}
+
+// ── Phase 4 Tranche C: notes, briefs, analytics (P4-17, P4-19, P4-21) ──
+
+/** One entry in a provenance section of the call note. */
+export interface NoteFact {
+  label: string;
+  value: string;
+  evidence: string;
+  source_call_id?: number | null;
+  confidence?: number;
+}
+
+export interface CallNoteStructured {
+  purpose: string;
+  outcome: string;
+  /** The caller said it AND confirmed it. */
+  confirmed: NoteFact[];
+  /** Captured but never read back — verify before relying on it. */
+  unconfirmed: NoteFact[];
+  /** The AI's read of the caller, never their words. */
+  interpretation: { claim: string; basis: string; confidence?: number; kind?: string }[];
+  /** Asked and never answered, or required and never completed. */
+  outstanding: { question: string; asked_on_call_id: number | null; reason: string }[];
+  questions: {
+    question: string; spoken: string; answer: string; status: string;
+    confirmed: boolean; required: boolean; evidence: string;
+  }[];
+  corrections: { label: string; old: unknown; new: unknown; evidence: string }[];
+  objections: { detail: string; evidence: string; confirmed: boolean }[];
+  preferences: { detail: string; evidence: string; confirmed: boolean }[];
+  commitments: {
+    lead: { detail: string; evidence: string }[];
+    business: { detail: string; evidence: string }[];
+  };
+  appointment: {
+    id: number; event_type: string; start_time: string | null;
+    timezone: string; status: string;
+  } | null;
+  next_action: { action?: string; reason?: string; confidence?: number };
+}
+
+export interface CallNotePayload {
+  note: {
+    short_summary: string;
+    crm_note: string;
+    structured: CallNoteStructured;
+    confirmed_count: number;
+    unconfirmed_count: number;
+    outstanding_count: number;
+    generated_at: string;
+  } | null;
+  /** The model's own narrative, kept alongside the assembled note. */
+  summary: string;
+}
+
+export interface BriefContent {
+  identity: { name: string; phone: string; email: string; timezone: string };
+  appointment: {
+    id: number; event_type: string; start_time: string | null;
+    timezone: string; meet_link: string;
+  };
+  original_enquiry: string;
+  first_interaction: Record<string, unknown>;
+  latest_interaction: Record<string, unknown>;
+  questions: {
+    question: string; answer: string; status: string;
+    confirmed: boolean; evidence: string; call_id: number | null;
+  }[];
+  confirmed_requirements: NoteFact[];
+  objections: { detail: string; evidence: string }[];
+  motivation: { claim: string; basis: string; kind?: string }[];
+  budget: string;
+  timeline: string;
+  communication_preference: string;
+  commitments: {
+    lead?: { detail: string; evidence: string }[];
+    business?: { detail: string; evidence: string }[];
+  };
+  open_questions: { question: string; asked_on_call_id?: number | null }[];
+  missing_required: { id: number; key: string; title: string; text: string }[];
+  recommended_next_step: string;
+  links: {
+    call_id: number | null;
+    transcript_available: boolean;
+    recording_available: boolean;
+  };
+}
+
+export interface AppointmentBriefPayload {
+  brief: {
+    id: number;
+    version: number;
+    content: BriefContent;
+    missing_required: { id: number; key: string; title: string; text: string }[];
+    source_call_id: number | null;
+    generated_at: string;
+    generated_by: string | null;
+  } | null;
+}
+
+export interface QuestionMetricRow {
+  question_id: number;
+  key: string;
+  title: string;
+  version: number;
+  current_version: number;
+  is_required: boolean;
+  answer_type: AnswerTypeValue;
+  selected: number;
+  asked: number;
+  answered: number;
+  skipped: number;
+  refused: number;
+  unknown: number;
+  partial: number;
+  confirmed: number;
+  conflicts: number;
+  failed_attempts: number;
+  /** Mean seconds between asking and answering; null when never measured. */
+  avg_answer_seconds: number | null;
+  /** Position in the question set, for comparing orderings. */
+  display_order: number;
+  answer_rate: number | null;
+  refusal_rate: number | null;
+  partial_rate: number | null;
+  confirmation_rate: number | null;
+  conflict_rate: number | null;
+  confusion_rate: number | null;
+  booking_rate: number | null;
+  drop_rate: number | null;
+  /** False when `asked` is below the minimum sample — every rate above is noise. */
+  sufficient_sample: boolean;
+}
+
+export interface QuestionRecommendation {
+  question_id: number;
+  key: string;
+  title: string;
+  kind: string;
+  evidence: string;
+  advice: string;
+  sample: number;
+}
+
+export interface QuestionMetricsPayload {
+  rows: QuestionMetricRow[];
+  totals: {
+    questions: number; asked: number; answered: number;
+    answer_rate: number | null; booking_rate: number | null;
+  };
+  days: number;
+  min_sample: number;
+  recommendations: QuestionRecommendation[];
+}
+
+export type AnswerAction =
+  | { action: "confirm"; evidence?: string }
+  | { action: "correct"; value: string; evidence?: string }
+  | { action: "note"; internal_note: string }
+  | { action: "memory"; include_in_memory: boolean };
+
 export const api = {
   // ── auth ──
   signup: (email: string, password: string, business_name: string) =>
@@ -902,8 +1364,15 @@ export const api = {
       .then((r) => r.data),
 
   // ── feature flags & emergency controls (Phase 3, P3-02) ──
+  /**
+   * Returns the rows AND the environment the server is running as. The page needs the
+   * latter to reproduce the resolver's environment filter — without it, an override scoped
+   * to staging renders as the platform-wide state (S9).
+   */
   adminFlags: () =>
-    http.get<{ flags: FeatureFlagRow[] }>("/admin/flags").then((r) => r.data.flags),
+    http
+      .get<{ flags: FeatureFlagRow[]; environment: string }>("/admin/flags")
+      .then((r) => ({ flags: r.data.flags, environment: r.data.environment || "" })),
   adminSetFlag: (body: FlagWrite) =>
     http.post<FeatureFlagRow>("/admin/flags", body).then((r) => r.data),
   /** Removes the row so the key falls back to its code default. `confirm` is the flag key. */
@@ -939,6 +1408,31 @@ export const api = {
     http.get<LogPage<SystemLogRow>>("/logs/system", { params }).then((r) => r.data),
   getActivityLogs: (params: LogQuery = {}) =>
     http.get<LogPage<ActivityLogRow>>("/logs/activity", { params }).then((r) => r.data),
+  // ── recording lifecycle actions (Phase 3, P3-07) ──
+  retryRecording: (callId: number, force = false) =>
+    http
+      .post<{ queued: boolean; status: string; task_id?: string; detail: string }>(
+        `/calls/${callId}/recording/retry`, { force })
+      .then((r) => r.data),
+  /** Staff only. `confirm` must be exactly `DELETE <id>`; removes the AUDIO only. */
+  deleteRecording: (callId: number, confirm: string, reason: string) =>
+    http
+      .post<{ deleted: boolean; status: string; detail: string }>(
+        `/calls/${callId}/recording/delete`, { confirm, reason })
+      .then((r) => r.data),
+
+  // ── call lifecycle timeline + filtered CSV export (Phase 3, P3-06) ──
+  getCallTimeline: (callId: number, params: { scope?: "all" } = {}) =>
+    http.get<CallTimeline>(`/logs/calls/${callId}/timeline`, { params }).then((r) => r.data),
+  /** Returns the blob plus whether the server capped the row count. */
+  exportLogs: (table: "system" | "activity" | "calls", params: LogQuery = {}) =>
+    http
+      .get(`/logs/export`, { params: { ...params, table }, responseType: "blob" })
+      .then((r) => ({
+        blob: r.data as Blob,
+        truncated: r.headers["x-export-truncated"] === "1",
+      })),
+
   getCallLogs: (params: LogQuery = {}) =>
     http.get<LogPage<CallLogRow>>("/logs/calls", { params }).then((r) => r.data),
 
@@ -1041,6 +1535,71 @@ export const api = {
   // ── manual outbound message (SMS / email) ──
   sendLeadMessage: (id: number, payload: { channel: "sms" | "email"; body: string; subject?: string }) =>
     http.post<Message>(`/leads/${id}/message`, payload).then((r) => r.data),
+
+  // ── Phase 4: custom AI questions (P4-09, P4-11) ──
+  getQuestions: (params: { archived?: 1 } = {}) =>
+    http.get<AIQuestion[]>("/settings/questions", { params }).then((r) => r.data),
+  createQuestion: (payload: AIQuestionInput) =>
+    http.post<AIQuestion>("/settings/questions", payload).then((r) => r.data),
+  updateQuestion: (id: number, payload: AIQuestionInput) =>
+    http.patch<AIQuestion>(`/settings/questions/${id}`, payload).then((r) => r.data),
+  archiveQuestion: (id: number) =>
+    http.delete(`/settings/questions/${id}`).then((r) => r.data),
+  restoreQuestion: (id: number) =>
+    http.post<AIQuestion>(`/settings/questions/${id}/restore`, {}).then((r) => r.data),
+  reorderQuestions: (order: number[]) =>
+    http.post<{ order: number[] }>("/settings/questions/reorder", { order }).then((r) => r.data),
+  questionRevisions: (id: number) =>
+    http
+      .get<{ current_version: number; revisions: AIQuestionRevision[] }>(
+        `/settings/questions/${id}/revisions`)
+      .then((r) => r.data),
+  previewQuestion: (payload: AIQuestionInput & { question_id?: number; sample_answer?: string }) =>
+    http.post<QuestionPreview>("/settings/questions/preview", payload).then((r) => r.data),
+
+  getQuestionSets: () =>
+    http.get<QuestionSet[]>("/settings/question-sets").then((r) => r.data),
+  createQuestionSet: (payload: QuestionSetInput) =>
+    http.post<QuestionSet>("/settings/question-sets", payload).then((r) => r.data),
+  updateQuestionSet: (id: number, payload: QuestionSetInput) =>
+    http.patch<QuestionSet>(`/settings/question-sets/${id}`, payload).then((r) => r.data),
+  deleteQuestionSet: (id: number) =>
+    http.delete(`/settings/question-sets/${id}`).then((r) => r.data),
+  setQuestionSetItems: (
+    id: number,
+    items: { question: number; required_override?: boolean | null }[],
+  ) =>
+    http.put<QuestionSet>(`/settings/question-sets/${id}/items`, { items }).then((r) => r.data),
+  duplicateQuestionSet: (id: number, name?: string) =>
+    http
+      .post<QuestionSet>(`/settings/question-sets/${id}/duplicate`, name ? { name } : {})
+      .then((r) => r.data),
+  activateQuestionSet: (id: number, active: boolean) =>
+    http
+      .post<QuestionSet>(`/settings/question-sets/${id}/activate`, { active })
+      .then((r) => r.data),
+
+  // ── Phase 4: collected answers (P4-15, P4-16) ──
+  getLeadAnswers: (id: number, params: { call?: number; question_set?: number; status?: string } = {}) =>
+    http.get<LeadAnswersPayload>(`/leads/${id}/answers`, { params }).then((r) => r.data),
+  patchLeadAnswer: (leadId: number, answerId: number, payload: AnswerAction) =>
+    http
+      .patch<{ answer: CallAnswer }>(`/leads/${leadId}/answers/${answerId}`, payload)
+      .then((r) => r.data),
+  // ── Phase 4 Tranche C: notes, briefs, analytics (P4-17, P4-19, P4-21) ──
+  getCallNote: (callId: number) =>
+    http.get<CallNotePayload>(`/calls/${callId}/note`).then((r) => r.data),
+  getAppointmentBrief: (appointmentId: number) =>
+    http.get<AppointmentBriefPayload>(`/appointments/${appointmentId}/brief`).then((r) => r.data),
+  regenerateAppointmentBrief: (appointmentId: number) =>
+    http
+      .post<AppointmentBriefPayload>(`/appointments/${appointmentId}/brief`, {})
+      .then((r) => r.data),
+  getQuestionMetrics: (params: { days?: number; question_set?: number; campaign?: number } = {}) =>
+    http.get<QuestionMetricsPayload>("/metrics/questions", { params }).then((r) => r.data),
+
+  getCallQuestions: (callId: number) =>
+    http.get<CallQuestionsPayload>(`/calls/${callId}/questions`).then((r) => r.data),
 
   // ── Phase 4: lead memory (P4-01 … P4-06) ──
   getLeadFacts: (id: number, params: { history?: 1; category?: string } = {}) =>

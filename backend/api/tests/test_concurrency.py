@@ -71,7 +71,15 @@ def _run_concurrently(fn, n=2):
 
 @skipUnless(_POSTGRES, "true concurrency requires PostgreSQL (SQLite locks are no-ops)")
 class TrueConcurrencyTests(TransactionTestCase):
-    reset_sequences = True
+    # `reset_sequences = True` is deliberately NOT set. It rewinds every primary-key sequence
+    # to 1 at setup, which collided head-on with rows already in the table:
+    # `duplicate key value violates unique constraint "auth_user_pkey" ... Key (id)=(1)`,
+    # failing whichever method happened to run first. It was never needed — these tests
+    # assert COUNTS ("exactly one appointment", "exactly one ledger row"), never specific id
+    # values, so predictable ids buy nothing and cost the whole class.
+    #
+    # Latent until now: the class is @skipUnless(_POSTGRES) and the local database is SQLite,
+    # so the acceptance suite for P3-01 had never actually executed anywhere.
 
     def test_1_two_finalizations_one_slot_only_one_wins(self):
         tenant = _tenant("cc1")
@@ -173,9 +181,35 @@ class TrueConcurrencyTests(TransactionTestCase):
         self.assertEqual(rows.count(), 1)
         self.assertEqual(rows.first().status, IdempotencyStatus.SUCCEEDED)
 
+    def test_11_concurrent_usage_record_writes_one_ledger_row(self):
+        from crm.models import IdempotencyRecord
+        from tenants import usage
+        from tenants.models import UsageRecord
+
+        tenant = _tenant("cc11")
+        _run_concurrently(
+            lambda i: usage.record(tenant, "call_minutes", 4.0, external_ref="call_minutes:1"), 2)
+        self.assertEqual(UsageRecord.objects.filter(tenant=tenant, kind="call_minutes").count(), 1)
+        self.assertEqual(IdempotencyRecord.objects.filter(operation="usage:record").count(), 1)
+
+
+class DeterministicConcurrencyTests(TestCase):
+    """Scenarios whose correctness is a state transition, not a lock race — run on any DB."""
+
     def test_10_replay_after_success_has_no_side_effect(self):
         """The replay half of "concurrency AND replay tests pass": once succeeded, a further
-        call returns the stored result and never touches Google again."""
+        call returns the stored result and never touches Google again.
+
+        Lives HERE, not in TrueConcurrencyTests, because it spawns no threads and races
+        nothing — it is two sequential calls. Being in the Postgres-only class cost twice
+        over: it was skipped on SQLite, so the replay half of the acceptance criterion went
+        unverified on every local and CI run; and under `TransactionTestCase` with
+        `reset_sequences = True` it actually FAILED against Postgres with
+        `duplicate key value violates unique constraint "auth_user_pkey"`, because the
+        sequence is reset to 1 while rows committed by a previous test's worker threads are
+        still present. A sequential test does not need — and here could not survive — the
+        truncate/reset cycle that real concurrency tests require.
+        """
         from unittest import mock
 
         from crm.services import google_calendar
@@ -202,21 +236,6 @@ class TrueConcurrencyTests(TransactionTestCase):
         self.assertEqual(ins.call_count, 1)
         self.assertTrue(res["replayed"])
         self.assertEqual(res["google_event_id"], "gev-once")
-
-    def test_11_concurrent_usage_record_writes_one_ledger_row(self):
-        from crm.models import IdempotencyRecord
-        from tenants import usage
-        from tenants.models import UsageRecord
-
-        tenant = _tenant("cc11")
-        _run_concurrently(
-            lambda i: usage.record(tenant, "call_minutes", 4.0, external_ref="call_minutes:1"), 2)
-        self.assertEqual(UsageRecord.objects.filter(tenant=tenant, kind="call_minutes").count(), 1)
-        self.assertEqual(IdempotencyRecord.objects.filter(operation="usage:record").count(), 1)
-
-
-class DeterministicConcurrencyTests(TestCase):
-    """Scenarios whose correctness is a state transition, not a lock race — run on any DB."""
 
     def test_2_hold_expiry_during_confirmation(self):
         tenant = _tenant("cc2")

@@ -305,6 +305,49 @@ def account_for_tenant(tenant):
     return acct or GoogleAccount.objects.filter(tenant=tenant).first()
 
 
+#: Keys from `Appointment.collected` that are safe to put in the Calendar description.
+#: THE LEAD IS AN ATTENDEE on this event (see `attendees` below), so the description is
+#: CUSTOMER-FACING — it lands in their calendar, not just the rep's. P4-18 therefore allows
+#: "relevant information" here but forbids internal AI scores and private staff notes.
+#:
+#: Included: things the caller told us themselves, restated back to them.
+#: Deliberately EXCLUDED: objections, open_questions, answers (which carry confidence and
+#: confirmation state), and anything from the preparation brief. Seeing "objection:
+#: commission feels high" in your own calendar invite would be a serious breach of trust.
+_CALENDAR_SAFE_KEYS = (
+    ("service_interest", "Interest"),
+    ("budget", "Budget"),
+    ("location", "Area"),
+    ("timeline", "Timeline"),
+)
+
+
+#: Placeholder values that are system defaults rather than anything the caller said.
+#: "Interest: general" in your own calendar invite is noise at best and slightly odd at
+#: worst — it implies we recorded something when we recorded nothing.
+_PLACEHOLDER_VALUES = frozenset({"general", "unknown", "unqualified", "", "-", "—"})
+
+
+def _customer_safe_collected(appointment) -> str:
+    """A short recap of what the caller told us, for the Calendar description.
+
+    Restating someone's own stated requirements back to them is helpful; exposing our read
+    of them is not. Returns "" when nothing safe is available.
+    """
+    collected = getattr(appointment, "collected", None) or {}
+    lines = []
+    for key, label in _CALENDAR_SAFE_KEYS:
+        value = str(collected.get(key) or "").strip()
+        if value and value.lower() not in _PLACEHOLDER_VALUES:
+            lines.append(f"  {label}: {value}")
+    for row in (collected.get("requirements") or [])[:4]:
+        if isinstance(row, dict) and str(row.get("value") or "").strip():
+            lines.append(f"  {row.get('label', 'Detail')}: {row['value']}")
+    if not lines:
+        return ""
+    return "What you told us:\n" + "\n".join(lines) + "\n"
+
+
 def _event_body(appointment) -> dict:
     from crm.services import scheduling
 
@@ -320,6 +363,7 @@ def _event_body(appointment) -> dict:
             f"Booked via the AI calling assistant.\n"
             f"Lead: {lead.full_name or '(no name)'} · {lead.phone}\n"
             f"Notes: {appointment.notes or '—'}\n"
+            f"{_customer_safe_collected(appointment)}"
             f"Manage: {appointment.manage_url}"
         ),
         "start": {"dateTime": start.isoformat()},
@@ -368,14 +412,12 @@ def create_meet_event(account, appointment) -> str:
     """Insert the booking into Google Calendar with a Meet link; saves ids on the
     Appointment and returns the meet link ('' on any failure — best-effort, never raises).
 
-    Prefer `ensure_event(appointment)`: this entry point has no idempotency ledger, no row
-    lock and no kill-switch check, so it can create a duplicate event under concurrency.
-    Kept because it is the documented public helper and its contract is depended on."""
-    try:
-        return _insert_meet_event(account, appointment)
-    except Exception:
-        logger.exception("Google Meet event creation failed for appointment %s", appointment.id)
-        return ""
+    Backward-compatible wrapper over `ensure_event`, kept because it is the documented public
+    helper and its contract is depended on. Since Phase 3 (P3-01) it delegates rather than
+    calling `_insert_meet_event` directly, so it can no longer be used to bypass the
+    idempotency ledger, the per-appointment row lock or the `calendar_writes` kill switch.
+    Prefer `ensure_event` in new code — it reports *why* nothing was created."""
+    return ensure_event(appointment, account=account).get("meet_link") or ""
 
 
 def _calendar_req_hash(appointment) -> str:

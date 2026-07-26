@@ -61,6 +61,13 @@ export default function DeadLetters() {
   const [statusTab, setStatusTab] = useState<string>("pending");
   const [taskName, setTaskName] = useState("");
   const [q, setQ] = useState("");
+  // P3-05 names five filters. Three of them worked server-side and had no control here at
+  // all (S12), which made them unreachable for an operator — the requirement is about what
+  // the dashboard can do, so an endpoint nobody can call does not satisfy it.
+  const [tenantId, setTenantId] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [errorCategory, setErrorCategory] = useState("");
   const [offset, setOffset] = useState(0);
   const [open, setOpen] = useState<number | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -77,6 +84,10 @@ export default function DeadLetters() {
     ...(statusTab ? { status: statusTab } : {}),
     ...(taskName ? { task_name: taskName } : {}),
     ...(q.trim() ? { q: q.trim() } : {}),
+    ...(tenantId ? { tenant_id: tenantId } : {}),
+    ...(from ? { from } : {}),
+    ...(to ? { to } : {}),
+    ...(errorCategory ? { error_category: errorCategory } : {}),
     limit: PAGE,
     offset,
   };
@@ -199,6 +210,71 @@ export default function DeadLetters() {
             </option>
           ))}
         </select>
+
+        {/* The `error_categories` facet was computed by the API and never read (S12). */}
+        <select
+          className="select w-auto max-w-[16rem]"
+          aria-label="Error category"
+          value={errorCategory}
+          onChange={(e) => resetTo(() => setErrorCategory(e.target.value))}
+        >
+          <option value="">All error categories</option>
+          {/* Shaped as Record<string, number>, unlike task_names which is an array. */}
+          {Object.entries(facets?.error_categories ?? {}).map(([value, count]) => (
+            <option key={value} value={value}>
+              {value} ({count})
+            </option>
+          ))}
+        </select>
+
+        <input
+          className="input w-auto"
+          type="number"
+          min={1}
+          placeholder="Tenant ID"
+          aria-label="Tenant ID"
+          value={tenantId}
+          onChange={(e) => resetTo(() => setTenantId(e.target.value))}
+        />
+
+        <label className="flex items-center gap-1 text-xs text-muted">
+          From
+          <input
+            className="input w-auto"
+            type="date"
+            aria-label="From date"
+            value={from}
+            onChange={(e) => resetTo(() => setFrom(e.target.value))}
+          />
+        </label>
+        <label className="flex items-center gap-1 text-xs text-muted">
+          To
+          <input
+            className="input w-auto"
+            type="date"
+            aria-label="To date"
+            value={to}
+            onChange={(e) => resetTo(() => setTo(e.target.value))}
+          />
+        </label>
+
+        {(tenantId || from || to || errorCategory || taskName || q) && (
+          <button
+            className="btn-ghost btn-sm"
+            onClick={() =>
+              resetTo(() => {
+                setTenantId("");
+                setFrom("");
+                setTo("");
+                setErrorCategory("");
+                setTaskName("");
+                setQ("");
+              })
+            }
+          >
+            Clear filters
+          </button>
+        )}
 
         {selected.size > 0 && (
           <div className="ml-auto flex items-center gap-2">

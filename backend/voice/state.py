@@ -77,6 +77,17 @@ class Session:
     # so a bad call can be tied to the exact prompt text that was live.
     llm_meta: dict = field(default_factory=dict)
 
+    # Custom AI questions (Phase 4, P4-12/P4-13): the `internal_key`s already answered on
+    # this call. Drives "ask one at a time, don't repeat" — the plan itself lives on
+    # `script["questions"]`, snapshotted at dial time, so it survives a relay restart the
+    # same way the rest of the script does.
+    asked_question_keys: list = field(default_factory=list)
+    # Closing check (P4-12): set once `end_call` has already been deferred to collect
+    # outstanding REQUIRED questions. The second end_call always proceeds — an unbounded
+    # "ask them first" loop would trap the caller, which P4-12 and P4-20 both forbid and
+    # which is a worse failure than the missing answer it was trying to collect.
+    end_call_deferred: bool = False
+
     # Coded nudge cap (Part P2.2 minimal slice): the prompt already says "one gentle
     # nudge, then grace" — this makes that a hard cap the model can't drift past instead
     # of a suggestion. Bumped by the note_hesitation tool; reset when the caller commits

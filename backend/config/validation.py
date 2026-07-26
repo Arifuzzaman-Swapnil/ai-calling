@@ -12,6 +12,8 @@ of one-per-restart), and emits `warnings` via the warnings module (non-fatal coh
 """
 from __future__ import annotations
 
+import os
+
 # Hosts/origins that are never valid for a real production deployment.
 _UNSAFE_HOSTS = {"*", "localhost", "127.0.0.1", "0.0.0.0", "[::1]", "::1"}
 _SECRET_PLACEHOLDER_MARKERS = ("change-me", "changeme", "insecure", "placeholder", "example")
@@ -62,6 +64,32 @@ def validate_production_config(cfg) -> tuple[list[str], list[str]]:
             "`location /media/` as `internal;` — recordings must never be publicly downloadable "
             "at /media/<path> (bypasses the auth-gated /api/calls/<id>/recording view)."
         )
+
+    # 3a. Object-storage configuration must be COMPLETE, not just present (Phase 3, P3-08).
+    #     Each of these fails at the first recording upload — i.e. forty minutes into a live
+    #     call, in a Celery worker, where nobody is watching. Boot is the right place.
+    if uses_private_object_store:
+        has_named_creds = bool(getattr(cfg, "RECORDINGS_S3_ACCESS_KEY_ID", "")
+                               and getattr(cfg, "RECORDINGS_S3_SECRET_ACCESS_KEY", ""))
+        has_ambient_creds = bool(os.environ.get("AWS_ACCESS_KEY_ID")
+                                 or os.environ.get("AWS_PROFILE")
+                                 or os.environ.get("AWS_ROLE_ARN"))
+        if not (has_named_creds or has_ambient_creds):
+            problems.append(
+                "RECORDINGS_S3_BUCKET is set but no credentials are resolvable — set "
+                "RECORDINGS_S3_ACCESS_KEY_ID/RECORDINGS_S3_SECRET_ACCESS_KEY. There is no "
+                "instance profile on a VPS, so boto3's ambient chain will find nothing and "
+                "every recording upload will fail."
+            )
+        options = {}
+        if hasattr(cfg, "STORAGES"):
+            options = cfg.STORAGES.get("default", {}).get("OPTIONS", {}) or {}
+        if options.get("endpoint_url") and not options.get("region_name"):
+            problems.append(
+                "RECORDINGS_S3_ENDPOINT is set but RECORDINGS_S3_REGION is empty. "
+                "Cloudflare R2 requires the literal region 'auto'; an empty region produces "
+                "an opaque SigV4 signature failure at upload time."
+            )
 
     # 3b. Unsigned Twilio webhooks are a local-development convenience only (S0-4). Accepting
     #     them in a deployed environment lets anyone who can reach the host forge SMS-status and

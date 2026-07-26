@@ -151,20 +151,52 @@ def generate_call_script(lead, tenant=None) -> dict:
     return _fallback_script(lead)
 
 
-def script_for_dial(lead, tenant=None) -> dict:
+def script_for_dial(lead, tenant=None, *, direction: str = "outbound",
+                    call_type: str = "") -> dict:
     """The script to snapshot onto a CallLog at dial time: the lead's saved draft if one
     exists (the user reviewed/edited it in the dashboard), else freshly generated and saved
-    back to the lead so the dashboard reflects it. Never raises."""
-    if lead is not None and getattr(lead, "call_script", None):
-        return lead.call_script
-    script = generate_call_script(lead, tenant=tenant)
-    if lead is not None:
-        try:
-            from django.utils import timezone as djtz
+    back to the lead so the dashboard reflects it. Never raises.
 
-            lead.call_script = script
-            lead.call_script_updated_at = djtz.now()
-            lead.save(update_fields=["call_script", "call_script_updated_at", "updated_at"])
-        except Exception:
-            logger.exception("failed to persist generated call script for lead %s", getattr(lead, "id", "?"))
+    Phase 4: the tenant's custom question plan is attached under `question_plan` on EVERY
+    dial, even when the free-text draft is reused. The draft is a saved artifact; the plan is
+    not — it depends on what the lead has since confirmed, so a stale one would have the
+    agent asking for a budget the caller gave last week (P4-12).
+    """
+    if lead is not None and getattr(lead, "call_script", None):
+        script = dict(lead.call_script)
+    else:
+        script = generate_call_script(lead, tenant=tenant)
+        if lead is not None:
+            try:
+                from django.utils import timezone as djtz
+
+                lead.call_script = script
+                lead.call_script_updated_at = djtz.now()
+                lead.save(update_fields=["call_script", "call_script_updated_at", "updated_at"])
+            except Exception:
+                logger.exception("failed to persist generated call script for lead %s",
+                                 getattr(lead, "id", "?"))
+            script = dict(script)
+
+    plan = question_plan_for(lead, tenant=tenant, direction=direction, call_type=call_type)
+    if plan:
+        script["question_plan"] = plan
     return script
+
+
+def question_plan_for(lead, *, tenant=None, direction: str = "outbound",
+                      call_type: str = "") -> dict:
+    """The custom-question plan for this call, or {} when the tenant has no active set.
+
+    Never raises: a tenant with no questions configured (the default) must dial exactly as it
+    did before Phase 4, and a bug in question selection must not cost a call.
+    """
+    if lead is None:
+        return {}
+    try:
+        from intelligence.services.selection import build_plan
+
+        return build_plan(lead, tenant=tenant, direction=direction, call_type=call_type)
+    except Exception:
+        logger.exception("question plan build failed for lead %s", getattr(lead, "id", "?"))
+        return {}

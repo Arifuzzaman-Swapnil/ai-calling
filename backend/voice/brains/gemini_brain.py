@@ -14,6 +14,7 @@ turns (functionCall/functionResponse) — so Gemini has the same scheduling-stat
 does and can progress hold → finalize instead of re-holding every turn. The current turn's tool loop
 is handled live via functionCall/functionResponse on top of that translated history.
 """
+import hashlib
 import json
 import logging
 import time
@@ -234,8 +235,6 @@ class GeminiBrainProvider:
         if isinstance(meta, dict):
             meta["model"] = model
 
-        seen_calls = set()  # (name, canonical-args) already executed this turn — skip duplicates
-
         for _ in range(_MAX_TOOL_HOPS):
             _t0 = time.monotonic()
             # Stream so the relay speaks the reply as it's produced. A tool hop's parts are function
@@ -285,14 +284,19 @@ class GeminiBrainProvider:
                 fr_parts = []
                 for fc in fc_list:
                     args = dict(fc.args or {})
-                    dedup_key = (fc.name, json.dumps(args, sort_keys=True, default=str))
-                    if dedup_key in seen_calls:
-                        # Model repeated an identical call this turn — skip the side effect, tell it the
-                        # action already happened so it moves on (fewer wasted hops / no double-writes).
-                        result = json.dumps({"result": "already done"})
-                    else:
-                        seen_calls.add(dedup_key)
-                        result = tools.run_tool(session, fc.name, args)
+                    # Gemini function calls carry no id of their own (unlike OpenAI's
+                    # tool_call.id), so derive a deterministic one from name+args — which is
+                    # exactly the replay identity we want: same tool + same arguments is a
+                    # repeat, a different argument set is a genuinely new call. Without an id
+                    # run_tool's session-level idempotency cache was never written OR read on
+                    # this path, so the whole Gemini brain was opted out of tool idempotency
+                    # (P4-07). It also replaces the old per-turn `seen_calls` set: the session
+                    # cache spans turns, and it replays the real prior result rather than a
+                    # bare "already done" the model has to interpret.
+                    canonical = json.dumps(args, sort_keys=True, default=str)
+                    call_id = "gemini:%s:%s" % (
+                        fc.name, hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:16])
+                    result = tools.run_tool(session, fc.name, args, tool_call_id=call_id)
                     session.messages.append({"role": "tool", "tool_call_id": fc.name, "content": result})
                     try:
                         response = json.loads(result)

@@ -86,13 +86,17 @@ def start_outbound_call(lead, call_type: str = "qualify", brain: str = "") -> di
     sid = getattr(call, "sid", "") or ""
     try:
         from voice import script as _script
-        call_script = _script.script_for_dial(lead, tenant=tenant)
+        call_script = _script.script_for_dial(lead, tenant=tenant, call_type=call_type)
     except Exception:
         logger.exception("call-script snapshot failed for lead %s", lead.id)
         call_script = {}
+    from utils.correlation import get_correlation_id
+
     call_log = CallLog.objects.create(tenant=tenant, lead=lead, retell_call_id=f"twilio:{sid}",
                                       provider="twilio", call_type=call_type, status="ongoing",
                                       script=call_script,
+                                      # Phase 3, P3-06: the join key for the call timeline.
+                                      correlation_id=get_correlation_id() or "",
                                       brain_provider=bres["provider"], brain_model=bres["model"],
                                       brain_selection_source=bres["source"], voice_runtime=bres["runtime"])
     usage.record(tenant, "call", 1, call_log=call_log, external_ref=f"call:{call_log.id}")

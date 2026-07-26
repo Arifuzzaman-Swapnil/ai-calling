@@ -171,8 +171,10 @@ class StaffFlagApiTests(TestCase):
         flags.clear_cache()
 
     def test_post_flag_and_list(self):
+        # `confirm` is required for a platform-wide disable of a high-blast key (S8).
         resp = self.client_api.post("/api/admin/flags",
-                                    {"key": "messaging", "enabled": False, "note": "drill"},
+                                    {"key": "messaging", "enabled": False, "note": "drill",
+                                     "confirm": "messaging"},
                                     format="json")
         self.assertEqual(resp.status_code, 200)
         listing = self.client_api.get("/api/admin/flags").json()["flags"]

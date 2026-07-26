@@ -19,9 +19,41 @@ on:
 env:
   REGISTRY: ghcr.io/${{ github.repository_owner }}/ai-calling
 
+permissions:
+  contents: read
+  actions: read        # verify-release reads release.yml's run history
+
 jobs:
+  # Phase 3, P3-09 — "require all mandatory checks before production approval".
+  #
+  # Without this, `workflow_dispatch` accepts ANY tag with no evidence that a release ever
+  # built or scanned it, so the production Environment approval could be satisfied by an
+  # image that never passed a security gate. The approval protects the *deploy decision*;
+  # this protects the *artifact*.
+  verify-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: tag
+        run: echo "tag=${{ github.event.inputs.tag || github.sha }}" >> "$GITHUB_OUTPUT"
+      - name: Require a successful Release run for this SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          runs=$(gh api \
+            "repos/${{ github.repository }}/actions/workflows/release.yml/runs?head_sha=$TAG&status=success" \
+            --jq '.total_count')
+          echo "successful Release runs for $TAG: $runs"
+          if [ "$runs" -lt 1 ]; then
+            echo "::error::No successful Release run for $TAG — refusing to deploy an image that was never built and scanned by release.yml. Run Release against this SHA first."
+            exit 1
+          fi
+
   staging:
     runs-on: ubuntu-latest
+    needs: verify-release
     environment: staging
     steps:
       - uses: actions/checkout@v4

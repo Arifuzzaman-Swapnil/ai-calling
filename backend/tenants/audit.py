@@ -33,6 +33,14 @@ def log(action, *, request=None, tenant=None, actor=None, target_type="", target
         if actor is None and request is not None:
             u = getattr(request, "user", None)
             actor = u if (u and u.is_authenticated) else None
+
+        # Phase 3, P3-06: stamp the ambient correlation id so an audit row can be joined to
+        # the SystemLog lines and the CallLog of the same request/task. An explicit
+        # correlation_id in metadata (e.g. a dead letter's) wins over the ambient one.
+        from utils.correlation import get_correlation_id
+
+        correlation_id = str(metadata.get("correlation_id") or get_correlation_id() or "")[:64]
+
         AuditLog.objects.create(
             action=action,
             tenant=tenant,
@@ -40,6 +48,7 @@ def log(action, *, request=None, tenant=None, actor=None, target_type="", target
             target_type=target_type,
             target_id=str(target_id) if target_id else "",
             ip=_client_ip(request),
+            correlation_id=correlation_id,
             metadata=metadata or {},
         )
     except Exception:

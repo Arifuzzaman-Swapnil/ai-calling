@@ -122,6 +122,12 @@ def extract_for_call(call_log) -> dict:
 
     data = _call_llm(call_log)
     if not data:
+        # P4-03/P4-04: the snapshot refresh and the first-interaction seal are derived from
+        # rows we already hold — they are not extraction output. They used to live only
+        # inside _apply(), which this early return skips, so a tenant with no OpenAI key, a
+        # transcript under the length floor, or a single API failure silently lost BOTH the
+        # "latest interaction" update and the first-contact result, permanently.
+        _refresh_snapshots(call_log, lead)
         return dict(EMPTY_EXTRACTION)
 
     result = _coerce(data)
@@ -254,14 +260,26 @@ def _apply(call_log, lead, result: dict) -> None:
     # them — and BEFORE the next-best-action write, which claims a field on the snapshot
     # that refresh_latest also fills from the rule-based scorer. Extraction is the richer
     # source (it carries a reason and a confidence), so it writes last and wins.
+    _refresh_snapshots(call_log, lead, tenant=tenant)
+
+    _apply_next_action(lead, result.get("next_best_action") or {})
+
+
+def _refresh_snapshots(call_log, lead, *, tenant=None) -> None:
+    """Recompute the latest-interaction snapshot and seal the first interaction (P4-03/P4-04).
+
+    Split out of _apply() so it can also run on the no-extraction path: neither output
+    depends on the LLM, so neither may be gated on it. Never raises.
+    """
+    from intelligence.services import snapshots
+
+    tenant = tenant or getattr(call_log, "tenant", None) or getattr(lead, "tenant", None)
     try:
         snapshots.refresh_latest(lead, call=call_log, channel="call", tenant=tenant)
         snapshots.seal_first_interaction(
             lead, result=getattr(call_log, "disposition", "") or "", call=call_log)
     except Exception:
         logger.exception("snapshot refresh failed after extraction for call %s", call_log.pk)
-
-    _apply_next_action(lead, result.get("next_best_action") or {})
 
 
 def _apply_identity(facts, call_log, lead, tenant, item) -> None:

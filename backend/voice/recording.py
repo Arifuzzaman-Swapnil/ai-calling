@@ -23,6 +23,50 @@ from django.conf import settings
 logger = logging.getLogger(__name__)
 
 
+class _RecordingFailure(Exception):
+    """Carries a CallLog.RecordingError code alongside the message (Phase 3, P3-07).
+
+    Lets each failure branch inside store_recording's single try/except name its own cause
+    without restructuring the function into nested handlers. The message stays for the log;
+    only `.code` ever reaches a client.
+    """
+
+    def __init__(self, code: str, message: str = ""):
+        super().__init__(message or code)
+        self.code = code
+
+
+def _fail_recording(call_log, code: str) -> None:
+    """Mark a recording FAILED and leave nothing playable behind (Phase 3 remediation S17).
+
+    The invariant this exists to hold is `failed ⇒ no audio`. Verification runs AFTER the
+    file is saved, so a checksum mismatch used to leave `recording_file` populated on a row
+    marked "failed". Two things then went wrong at once: the dashboard tests `has_recording`
+    before it tests the status, so the operator was offered a player for audio we had just
+    proven does not match what the carrier sent — and the retry endpoint short-circuits on a
+    present file, so the Retry button next to it did nothing.
+
+    Deleting rather than quarantining is deliberate: the bytes are unverified and therefore
+    worthless as evidence, and `recording_source_url` is on the row, so a retry re-fetches
+    from the carrier.
+    """
+    call_log.recording_status = "failed"
+    call_log.recording_error = code
+    fields = ["recording_status", "recording_error"]
+    if call_log.recording_file:
+        try:
+            call_log.recording_file.delete(save=False)
+        except Exception:
+            # A storage outage must not stop us recording the failure — the point of the
+            # call is the status flip, and an orphaned object is a cleanup problem, not a
+            # correctness one.
+            logger.warning("could not remove unverified object for CallLog %s",
+                           call_log.pk, exc_info=True)
+        call_log.recording_file = None
+        fields.append("recording_file")
+    call_log.save(update_fields=fields)
+
+
 def start_recording(session) -> None:
     """Best-effort: ask the carrier to record this call. Never raises — a recording
     failure must never break the call itself.
@@ -233,6 +277,44 @@ def purge_expired_recordings_task():
     return purge_expired_recordings()
 
 
+@shared_task(bind=True, max_retries=2, retry_backoff=True)
+def retry_store_recording_task(self, call_log_id: int, force: bool = False):
+    """Operator-triggered re-ingestion (Phase 3, P3-07).
+
+    Picks the strategy the provider actually supports:
+      * Telnyx re-derives a fresh download URL from the native Recordings API, so a stale
+        link is not a problem.
+      * Twilio has no such lookup here, so it replays the persisted recording_source_url
+        (or the legacy recording_url). This is exactly why that column exists.
+    """
+    from crm.models import CallLog
+
+    call_log = CallLog.objects.select_related("tenant").filter(pk=call_log_id).first()
+    if call_log is None or call_log.recording_file:
+        return "skipped"
+
+    provider = (call_log.provider or "").lower()
+    if provider == "telnyx":
+        session_id = (call_log.retell_call_id or "").split(":", 1)[-1]
+        if not session_id:
+            return "no_session"
+        fetch_telnyx_recording(session_id, lead_id=call_log.lead_id, timeout_s=60,
+                               tenant_id=call_log.tenant_id)
+        return "telnyx_refetch"
+
+    url = call_log.recording_source_url or call_log.recording_url
+    if not url:
+        return "no_source_url"
+    auth = None
+    if "api.twilio.com" in url:
+        from voice.tenancy import twilio_creds
+
+        sid, token, _ = twilio_creds(call_log.tenant)
+        auth = (sid, token) if (sid and token) else None
+    store_recording(call_log, url, auth=auth)
+    return "replayed"
+
+
 def store_recording(call_log, download_url: str, auth=None, headers=None) -> bool:
     """Download a finished recording, validate it, store it privately, VERIFY the stored
     object, and attach it to `call_log`. Returns True on success. Never raises — webhook
@@ -290,11 +372,18 @@ def store_recording(call_log, download_url: str, auth=None, headers=None) -> boo
             logger.error("SECURITY: refusing recording download for CallLog %s — %s",
                          call_log.pk, reason)
             call_log.recording_status = "failed"
-            call_log.save(update_fields=["recording_status"])
+            call_log.recording_error = "unsafe_url"
+            call_log.save(update_fields=["recording_status", "recording_error"])
             idempotency.mark_failed(acq.record, error_code="UNSAFE_URL", retryable=False)
             return False
     except ImportError:  # pragma: no cover
         pass
+
+    # Remember where this came from so an operator can retry later (Phase 3, P3-07). Twilio
+    # hands the URL over exactly once, on the webhook; without this, retry is impossible.
+    if download_url and call_log.recording_source_url != download_url:
+        call_log.recording_source_url = download_url
+        call_log.save(update_fields=["recording_source_url"])
 
     max_bytes = int(getattr(dj_settings, "RECORDING_MAX_MB", 100)) * 1024 * 1024
     tmp_path = None
@@ -306,7 +395,8 @@ def store_recording(call_log, download_url: str, auth=None, headers=None) -> boo
             resp.raise_for_status()
             ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype and not (ctype.startswith("audio/") or ctype == "application/octet-stream"):
-                raise ValueError(f"unexpected content-type {ctype!r} for a recording")
+                raise _RecordingFailure("bad_content_type",
+                                        f"unexpected content-type {ctype!r} for a recording")
             with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
                 tmp_path = tmp.name
                 for chunk in resp.iter_content(chunk_size=1024 * 256):
@@ -314,11 +404,12 @@ def store_recording(call_log, download_url: str, auth=None, headers=None) -> boo
                         continue
                     received += len(chunk)
                     if received > max_bytes:
-                        raise ValueError(f"recording too large (> {max_bytes} bytes)")
+                        raise _RecordingFailure("too_large",
+                                                f"recording too large (> {max_bytes} bytes)")
                     digest.update(chunk)
                     tmp.write(chunk)
         if not received:
-            raise ValueError("empty recording body")
+            raise _RecordingFailure("empty_body", "empty recording body")
 
         expected_sha = digest.hexdigest()
         # Name the file by its real format — Telnyx auto-recordings are .wav; the compat/native
@@ -340,17 +431,20 @@ def store_recording(call_log, download_url: str, auth=None, headers=None) -> boo
             for chunk in iter(lambda: stored.read(1024 * 256), b""):
                 verify.update(chunk)
         if verify.hexdigest() != expected_sha:
-            raise ValueError("stored object hash mismatch — storage write not verified")
+            raise _RecordingFailure("checksum_mismatch",
+                                    "stored object hash mismatch — storage write not verified")
         call_log.recording_status = "verified"
-        call_log.save(update_fields=["recording_status"])
+        call_log.recording_error = ""      # a successful store clears any earlier failure
+        call_log.save(update_fields=["recording_status", "recording_error"])
 
         idempotency.mark_succeeded(acq.record, payload={"stored": True},
                                    result_type="call_log", result_id=call_log.pk)
         return True
-    except Exception:
+    except Exception as exc:
         logger.exception("Recording download failed for CallLog %s", call_log.pk)
-        call_log.recording_status = "failed"
-        call_log.save(update_fields=["recording_status"])
+        # A stable machine code per branch (Phase 3, P3-07) so the dashboard can say WHY
+        # without ever surfacing exception text.
+        _fail_recording(call_log, getattr(exc, "code", "") or "download_failed")
         idempotency.mark_failed(acq.record, error_code="RECORDING_STORE_FAILED", retryable=True)
         return False
     finally:

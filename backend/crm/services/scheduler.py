@@ -113,7 +113,14 @@ def _sweep_stale_calls(now):
 
     cutoff = now - timedelta(minutes=STALE_CALL_MINUTES)
     now_epoch = now.timestamp()
-    stale = CallLog.objects.filter(status="ongoing", transcript="", created_at__lt=cutoff)
+    # INBOUND IS EXCLUDED, and this is a safety guard rather than a tidiness one. Since P4-13
+    # the relay creates a CallLog when an inbound call starts, so a crashed relay can leave an
+    # orphaned "ongoing" inbound row. `mark_no_answer` treats such a row as an outbound dial we
+    # failed to connect and schedules a RETRY — which would call back someone who rang US and
+    # never gave outbound consent. There is also nothing to retry: we did not place the call.
+    stale = (CallLog.objects
+             .filter(status="ongoing", transcript="", created_at__lt=cutoff)
+             .exclude(direction="inbound"))
     handled = 0
     for call in stale.select_related("lead"):
         if call.retell_call_id in live_exact_keys:

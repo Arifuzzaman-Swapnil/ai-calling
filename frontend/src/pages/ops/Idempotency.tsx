@@ -13,7 +13,9 @@ import { LedgerStatePill } from "../../components/StatePill";
 
 const PAGE = 50;
 
-/** Human labels for the six protected operation types (backend keeps the canonical list). */
+/** Human labels for the protected operation types. The backend keeps the canonical list
+ *  (`protected_operations` on the ledger response); every entry it serves must have a label
+ *  here or the raw slug leaks into the UI — Idempotency.test.tsx fails the build if one does. */
 const OP_LABEL: Record<string, string> = {
   "call:start": "Outbound dial",
   "webhook:retell": "Provider webhook",
@@ -21,6 +23,7 @@ const OP_LABEL: Record<string, string> = {
   "recording:store": "Recording store",
   "calendar:create": "Calendar event",
   "usage:record": "Usage metering",
+  "extract:call": "Call extraction",
 };
 
 /** UPPERCASE to match crm.models.IdempotencyStatus, which stores "SUCCEEDED" etc. */

@@ -89,8 +89,14 @@ def can_sms(lead, respect_quiet_hours: bool = False) -> tuple[bool, str]:
     from tenants import flags
 
     tenant = getattr(lead, "tenant", None)
+    # Phase 3, P3-02: `messaging` is the OUTER kill covering both channels; `sms` is the
+    # per-channel one. Checking both in this order means an already-deployed
+    # `messaging=false` row keeps stopping SMS exactly as it did before the split — a kill
+    # switch someone may be relying on right now must not silently stop working.
     if not flags.is_enabled("messaging", tenant=tenant):
         return False, "messaging disabled by operator"
+    if not flags.is_enabled("sms", tenant=tenant):
+        return False, "SMS disabled by operator"
     ok, reason = _tenant_operable(tenant)
     if not ok:
         return False, reason
@@ -118,8 +124,11 @@ def can_email(lead) -> tuple[bool, str]:
     from tenants import flags
 
     tenant = getattr(lead, "tenant", None)
+    # See can_sms: `messaging` is the outer kill, `email` the per-channel one (P3-02).
     if not flags.is_enabled("messaging", tenant=tenant):
         return False, "messaging disabled by operator"
+    if not flags.is_enabled("email", tenant=tenant):
+        return False, "email disabled by operator"
     ok, reason = _tenant_operable(tenant)
     if not ok:
         return False, reason

@@ -8,6 +8,7 @@ import {
   Database,
   GitCompareArrows,
   HeartPulse,
+  HelpCircle,
   Phone,
   RefreshCw,
   Server,
@@ -38,11 +39,20 @@ const COMPONENTS: Record<string, { label: string; icon: LucideIcon; group: strin
   object_storage: { label: "Object storage", icon: Boxes, group: "Core" },
   telephony_twilio: { label: "Twilio", icon: Phone, group: "Providers" },
   telephony_telnyx: { label: "Telnyx", icon: Phone, group: "Providers" },
+  // Retell is a supported voice provider (settings.RETELL, VOICE_PROVIDER=retell) and had
+  // no row here at all, so a platform running on it showed no carrier status whatsoever (S10).
+  telephony_retell: { label: "Retell", icon: Phone, group: "Providers" },
   openai: { label: "OpenAI", icon: Sparkles, group: "Providers" },
   google_calendar: { label: "Google Calendar", icon: Calendar, group: "Providers" },
 };
 
-const GROUPS = ["Core", "Background work", "Providers"];
+const GROUPS = ["Core", "Background work", "Providers", "Other"];
+
+/** Title-cases a component name the table has no entry for, e.g. "new_probe" → "New probe". */
+function fallbackLabel(name: string) {
+  const s = name.replace(/_/g, " ");
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
 
 // The pill already states the word ("Degraded"); the title must add information, not repeat it.
 const OVERALL_COPY: Record<HealthState, { title: string; hint: string; tone: string }> = {
@@ -183,18 +193,34 @@ export default function Health() {
               <div className="divide-y divide-line">
                 <DetailRow label="Environment" value={release.environment} />
                 <DetailRow label="Service" value={release.service} />
+                <DetailRow label="Release version" value={release.release_version} mono />
               </div>
               <div className="divide-y divide-line">
                 <DetailRow label="API build" value={release.git_sha} mono />
                 <DetailRow label="Relay build" value={release.relay_git_sha} mono />
                 <DetailRow label="Built at" value={fmt(release.build_time)} />
+                {/* Distinct from "Built at": an image can be built days before it runs, and
+                    during an incident the question is when THIS process started (S11). */}
+                <DetailRow label="Serving since" value={fmt(release.started_at)} />
               </div>
             </div>
           </Card>
 
           {GROUPS.map((group) => {
             const names = Object.keys(COMPONENTS).filter((n) => COMPONENTS[n].group === group);
-            const rows = names.map((n) => byName.get(n)).filter(Boolean) as HealthComponent[];
+            // "Other" collects anything the backend reported that this table has no entry
+            // for. Without it an unrecognised component is dropped from the page entirely
+            // (S10) — which is how a crashed probe managed to be invisible while the rollup
+            // still read Healthy. A row we cannot label is far better than a missing one.
+            const extras =
+              group === "Other"
+                ? (data.components ?? [])
+                    .map((c) => c.component)
+                    .filter((n) => !(n in COMPONENTS))
+                : [];
+            const rows = [...names, ...extras]
+              .map((n) => byName.get(n))
+              .filter(Boolean) as HealthComponent[];
             if (!rows.length) return null;
             return (
               <div key={group} className="space-y-1">
@@ -212,7 +238,11 @@ export default function Health() {
                     </thead>
                     <tbody>
                       {rows.map((c) => {
-                        const meta = COMPONENTS[c.component];
+                        const meta = COMPONENTS[c.component] ?? {
+                          label: fallbackLabel(c.component),
+                          icon: HelpCircle,
+                          group: "Other",
+                        };
                         const Icon = meta.icon;
                         const hasMeta = Object.keys(c.meta ?? {}).length > 0;
                         return (

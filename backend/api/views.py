@@ -226,8 +226,14 @@ def health_workers(request):
         pong = celery_app.control.inspect(timeout=2.0).ping() or {}
     except Exception as exc:
         logger.warning("Celery worker health check failed: %s", exc)
+        # NEVER str(exc) to an anonymous caller (Phase 3 remediation S3). A broker
+        # connection error stringifies to the full URL — host, port and password — so this
+        # route handed out the Redis credentials to anyone who curled it while the broker
+        # was down. The success path below already withholds mere worker *hostnames* from
+        # anonymous probes; the failure path was leaking far more than that.
+        detail = str(exc) if getattr(request.user, "is_staff", False) else type(exc).__name__
         return Response(
-            {"healthy": False, "celery_enabled": True, "workers": [], "error": str(exc)},
+            {"healthy": False, "celery_enabled": True, "workers": [], "error": detail},
             status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
     workers = list(pong.keys())
@@ -631,6 +637,34 @@ def call_recording(request, pk):
     call = CallLog.objects.filter(pk=pk, tenant=tenant).first()
     if not call or not call.recording_file:
         return Response({"error": "no recording available"}, status=status.HTTP_404_NOT_FOUND)
+
+    # Signed-URL handoff (Phase 3, P3-08). Opt-in via RECORDINGS_S3_SIGNED_URLS.
+    #
+    # This view stays the AUTHORIZATION BOUNDARY either way: the recording_downloads kill
+    # switch, tenant scoping and the download audit row all run above, and only then do we
+    # hand out a short-TTL URL. Redirecting first would give away all three.
+    #
+    # The TTL is the blast radius: a presigned URL is a bearer token for the object until it
+    # expires and cannot be revoked. Keep RECORDINGS_S3_SIGNATURE_TTL small.
+    from django.conf import settings as dj_settings
+
+    if getattr(dj_settings, "RECORDINGS_S3_SIGNED_URLS", False) and \
+            getattr(dj_settings, "RECORDINGS_S3_BUCKET", ""):
+        try:
+            signed = call.recording_file.storage.url(call.recording_file.name)
+        except Exception:
+            logger.exception("could not mint a signed URL for CallLog %s — streaming instead",
+                             call.pk)
+            signed = ""
+        if signed:
+            from django.shortcuts import redirect
+
+            from tenants import audit
+
+            audit.log("recording.download", request=request, tenant=tenant,
+                      target_type="call_log", target_id=call.pk, mode="signed_url",
+                      ttl_seconds=getattr(dj_settings, "RECORDINGS_S3_SIGNATURE_TTL", 300))
+            return redirect(signed)
 
     # Content-type follows the stored format — Telnyx auto-recordings are .wav; others .mp3.
     ctype = "audio/wav" if call.recording_file.name.lower().endswith(".wav") else "audio/mpeg"
@@ -1474,9 +1508,16 @@ def lead_purge(request, pk):
              "code": "confirmation_required"},
             status=status.HTTP_400_BAD_REQUEST)
 
-    if lead.is_dnc and lead.phone_hash:
+    if lead.is_dnc and lead.phone:
+        # `SuppressedNumber.key_for`, not `lead.phone_hash` (Phase 3 remediation S1).
+        # `Lead.phone_hash` is the DEDUPE key and hashes the number as stored; the
+        # suppression list has its own canonical key. They coincide whenever the lead's
+        # number is already E.164 and diverge silently when it is not — which would leave
+        # the tombstone for a purged DNC lead filed under a digest no consent gate ever
+        # looks up, i.e. re-dialable, which is the exact outcome the tombstone exists to
+        # prevent.
         SuppressedNumber.objects.get_or_create(
-            tenant=tenant, phone_hash=lead.phone_hash,
+            tenant=tenant, phone_hash=SuppressedNumber.key_for(lead.phone),
             defaults={"reason": "purged DNC lead",
                       "source": SuppressedNumber.Source.LEAD_PURGE,
                       "created_by": request.user if request.user.is_authenticated else None})

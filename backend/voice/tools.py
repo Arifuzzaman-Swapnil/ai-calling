@@ -548,6 +548,33 @@ OPENAI_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_question_answer",
+            "description": "Save the caller's answer to one of the questions in your call plan. "
+                           "Call it as soon as they answer — one call per question. Use `key` "
+                           "exactly as it appears in the plan.\n"
+                           "If the answer needs a different format (an email, a phone number, a "
+                           "date, an amount) and I reject it, I'll give you the exact sentence to "
+                           "say — say that and try again.\n"
+                           "Use `status` when there is no real answer: 'refused' if they'd rather "
+                           "not say (I will never ask again), 'unknown' if they genuinely don't "
+                           "know, 'skipped' if you already knew it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "The question's key from your call plan."},
+                    "answer": {"type": "string", "description": "What they said, in their own words."},
+                    "evidence": {"type": "string", "description": "REQUIRED. Verbatim quote of their answer."},
+                    "confirmed": {"type": "boolean", "description": "True ONLY if you read the value back and they agreed."},
+                    "status": {"type": "string", "description": "Leave empty for a normal answer. Otherwise: refused, unknown, skipped, not_asked."},
+                    "spoken_question": {"type": "string", "description": "The exact wording YOU used, if you rephrased the planned question."},
+                },
+                "required": ["key", "evidence"],
+            },
+        },
+    },
 ]
 
 
@@ -721,6 +748,15 @@ class _SetNextBestActionArgs(_ToolArgs):
     reason: str = ""
 
 
+class _RecordQuestionAnswerArgs(_ToolArgs):
+    key: str = ""
+    answer: str = ""
+    evidence: str = ""
+    confirmed: bool = False
+    status: str = ""
+    spoken_question: str = ""
+
+
 _ARG_SCHEMAS = {
     "check_availability": _CheckAvailabilityArgs,
     "update_scheduling_preferences": _UpdateSchedulingPreferencesArgs,
@@ -750,6 +786,7 @@ _ARG_SCHEMAS = {
     "record_commitment": _RecordCommitmentArgs,
     "record_followup_request": _RecordFollowupRequestArgs,
     "set_next_best_action": _SetNextBestActionArgs,
+    "record_question_answer": _RecordQuestionAnswerArgs,
 }
 
 
@@ -997,10 +1034,20 @@ def _update_lead_details(session, service_interest="", target_locations="", prop
 
 
 def _session_call_log(session):
-    """The CallLog this live session belongs to, so facts cite their source call.
+    """The CallLog this live session belongs to, so facts and answers cite their source call.
 
-    Best-effort by design: inbound/relay calls may not have a dial-time row yet, and a fact
-    without a call citation is still far better than no fact.
+    Resolved the same two ways `postcall.save_call` resolves it, and for the same reason:
+    **Telnyx exposes two different ids.** The REST dial keys the row `telnyx:{call_control_id}`
+    (a `v3:…` id) while the ConversationRelay `setup` frame hands us an unrelated UUID, so an
+    exact-id match alone misses every Telnyx outbound call. That miss is why answers on Telnyx
+    silently returned `saved=False` — the tool reported success to the model and wrote nothing.
+
+    Deliberately NOT fixed by rewriting the dial row's `retell_call_id` to the session id: the
+    Telnyx hangup webhook (`api/views.py:469`) looks the row up by the call-control id, so
+    renaming it would trade a lost answer for a lost hangup.
+
+    Still best-effort — an inbound call with no lead has no row at all, and a fact without a
+    call citation beats no fact.
     """
     try:
         from django.conf import settings
@@ -1011,9 +1058,75 @@ def _session_call_log(session):
         sid = getattr(session, "call_sid", "")
         if not (prefix and sid):
             return None
-        return CallLog.objects.filter(retell_call_id=f"{prefix}:{sid}").first()
+        exact = CallLog.objects.filter(retell_call_id=f"{prefix}:{sid}").first()
+        if exact is not None:
+            return exact
+        lead_id = getattr(session, "lead_id", None)
+        if not lead_id:
+            return None
+        # The dial-time row: most recent still-open one for this lead on this carrier.
+        return (CallLog.objects.filter(lead_id=lead_id, provider=prefix)
+                .exclude(status__in=["ended", "failed"])
+                .order_by("-created_at").first())
     except Exception:
         logger.exception("call-log lookup failed for session %s",
+                         getattr(session, "call_sid", "?"))
+        return None
+
+
+def ensure_session_call_log(session, lead, tenant=None, script=None):
+    """Make sure this live session has a CallLog to hang answers and facts off (P4-12/P4-13).
+
+    Outbound dials create the row up front; **inbound never did** — `postcall.save_call` wrote
+    it at hangup. But `CallQuestionAnswer.call_log` is non-nullable, so for the whole duration
+    of an inbound call there was nowhere to put an answer, and `_record_question_answer`
+    short-circuited to `saved=False`. Every inbound answer was spoken, acknowledged, and lost.
+
+    Creates nothing when a row already resolves, so an outbound call (either carrier) keeps its
+    dial-time row, its usage record and its `call_type`.
+
+    `status="ongoing"` matches the dial-time rows — see the matching `direction="inbound"`
+    exclusion in `crm.services.scheduler`, without which the stale-call sweep would treat an
+    orphaned inbound row as a missed outbound call and *dial the caller back*.
+    """
+    if getattr(session, "is_test", False) or lead is None:
+        return None
+    existing = _session_call_log(session)
+    if existing is not None:
+        return existing
+    try:
+        from django.conf import settings
+
+        from crm.models import CallLog
+        from utils.correlation import get_correlation_id
+
+        prefix = getattr(session, "provider", "") or settings.VOICE.get("PROVIDER", "twilio")
+        sid = getattr(session, "call_sid", "")
+        if not (prefix and sid):
+            return None
+        direction = getattr(session, "direction", "") or "inbound"
+        call_log, _created = CallLog.objects.get_or_create(
+            retell_call_id=f"{prefix}:{sid}",
+            defaults={
+                "tenant": tenant if tenant is not None else getattr(lead, "tenant", None),
+                "lead": lead,
+                "provider": prefix,
+                # P4-02/P4-17: the first code anywhere to write this column. It has four
+                # readers, one of which (`notes._purpose`) branches on "inbound" and could
+                # never reach that branch.
+                "direction": direction,
+                "call_type": "inbound" if direction == "inbound" else "qualify",
+                "status": "ongoing",
+                "script": dict(script or {}),
+                "correlation_id": get_correlation_id() or "",
+                "brain_provider": getattr(session, "brain_provider", "") or "",
+                "brain_model": getattr(session, "brain_model", "") or "",
+                "voice_runtime": getattr(session, "voice_runtime", "") or "carrier_text",
+            },
+        )
+        return call_log
+    except Exception:
+        logger.exception("call-log creation failed for session %s",
                          getattr(session, "call_sid", "?"))
         return None
 
@@ -1313,11 +1426,37 @@ def _finalize_appointment(session, name="", email="", summary="", **_):
     if name:
         first, last = _split_name(name)
     is_test = getattr(session, "is_test", False)
+
+    # Required-question policy (P4-20). Checked BEFORE booking, and only on real calls —
+    # a sandbox test booking should not be gated on the tenant's qualification rules.
+    #
+    # `override=False` deliberately: there is no supervisor on a live call to authorise one.
+    # The override exists for the dashboard.
+    missing: list[dict] = []
+    policy = "allow_missing"
+    if not is_test:
+        may_book, missing, policy = booking.check_required_questions(lead)
+        if not may_book:
+            # The hold is left ACTIVE on purpose — the caller keeps their slot while the
+            # agent collects what's outstanding, so retrying is a normal continuation
+            # rather than starting the booking over.
+            names = ", ".join(m["title"] for m in missing[:3]) or "a few details"
+            return _invalid(
+                "required_questions_missing",
+                f"Before I can confirm this, I still need: {names}. Ask for those now — "
+                f"naturally, one at a time — save each with record_question_answer, then "
+                f"call finalize_appointment again. Their time is still held.",
+                missing=[m["key"] for m in missing],
+            )
+
     try:
         appt = booking.finalize_appointment(
             hold, first_name=first, last_name=last,
             email=(normalize_email(email) if email else None),
             summary=(summary or None), is_test=is_test,
+            # P4-18: links the booking back to the call it came out of, which is what lets
+            # the rep's preparation brief cite the conversation.
+            call_log=_session_call_log(session),
         )
     except scheduling.BookingError as exc:
         return _conflict(exc.code,
@@ -1347,10 +1486,17 @@ def _finalize_appointment(session, name="", email="", summary="", **_):
     from crm.tasks import notify_booking
 
     notify_booking(appt, kind="confirmation")
-    return _success("booked",
-                    f"BOOKED for {when}. Tell the customer it's confirmed and they'll get a text "
-                    f"and email.",
-                    appointment_id=appt.id)
+    message = (f"BOOKED for {when}. Tell the customer it's confirmed and they'll get a text "
+               f"and email.")
+    if missing and policy != "allow_missing":
+        # book_and_notify / schedule_followup / assign_to_human all BOOK — they differ only
+        # in what happens afterwards, which the prep brief and the rep notification carry.
+        # The agent should not read the gap out to the customer; it just shouldn't claim
+        # everything was captured.
+        message += (" Some details are still outstanding — do NOT list them to the customer; "
+                    "the team will pick them up.")
+    return _success("booked", message, appointment_id=appt.id,
+                    missing_required=[m["key"] for m in missing])
 
 
 def _reschedule_appointment(session, date="", time="", **_):
@@ -1472,10 +1618,49 @@ def _mark_dnc(session, reason="", **_):
 
 def _end_call(session, reason="", **_):
     """Arm a graceful hangup: the relay sends ConversationRelay's `end` message right after
-    the agent's next reply is spoken (voice/relay_server.py), so the goodbye is still heard."""
+    the agent's next reply is spoken (voice/relay_server.py), so the goodbye is still heard.
+
+    P4-12 — "complete required questions before closing when reasonably possible": if the
+    call plan still has REQUIRED questions outstanding, the first end_call is deferred and
+    the agent is told to ask them. "Reasonably possible" is doing real work here:
+
+      * it defers AT MOST ONCE — a second end_call always hangs up;
+      * it never defers for an impatient caller (`hesitation_count`), or for optional
+        questions.
+
+    Trapping someone on the phone to complete a form is a worse outcome than the missing
+    field, and P4-20 says so explicitly.
+    """
+    outstanding = _outstanding_required(session)
+    impatient = getattr(session, "hesitation_count", 0) >= 1
+    if outstanding and not impatient and not getattr(session, "end_call_deferred", False):
+        session.end_call_deferred = True
+        names = ", ".join(q.get("text") or q.get("key") for q in outstanding[:2])
+        return _success(
+            "end_deferred",
+            f"Before you wrap up — we still need: {names}. Ask now, briefly and naturally. "
+            f"If they'd rather not, or sound in a hurry, let it go and end the call.",
+            outstanding=[q.get("key") for q in outstanding],
+        )
+
     session.pending_end = {"reason": "hangup"}
     return _success("ending",
                     "The call will end after your next reply — say a brief, warm goodbye now.")
+
+
+def _outstanding_required(session) -> list[dict]:
+    """Required questions from this call's plan that have no answer yet. Never raises —
+    a plan-shape problem must not stop a call ending."""
+    try:
+        from intelligence.services.selection import outstanding_required
+
+        plan = (getattr(session, "script", None) or {}).get("question_plan") or {}
+        return outstanding_required(
+            plan, asked_keys=getattr(session, "asked_question_keys", None) or [])
+    except Exception:
+        logger.exception("outstanding-required check failed for session %s",
+                         getattr(session, "call_sid", "?"))
+        return []
 
 
 def _transfer_call(session, **_):
@@ -1909,6 +2094,138 @@ def _slugify(text: str) -> str:
     return "_".join(str(text or "").lower().split())[:40] or "item"
 
 
+# ─────────────── Phase 4 (P4-13): custom-question answer capture ───────────────
+
+#: Stop rephrasing after this many rejected attempts at one question and move on. Three
+#: failures means the wording or the speech pipeline is the problem, and P4-20's "never trap
+#: a caller" outranks completing an optional field.
+_MAX_ANSWER_ATTEMPTS = 3
+
+#: Validation codes that mean "they gave PART of it" rather than "that was unusable".
+#: Only these earn a follow-up that acknowledges what was said; the rest get a plain re-ask.
+_INCOMPLETE_CODES = frozenset({"too_short", "address_too_short"})
+
+
+def _record_question_answer(session, key="", answer="", evidence="", confirmed=False,
+                            status="", spoken_question="", **_):
+    """Save the caller's answer to a planned question (P4-13).
+
+    Resolution is by `internal_key` against the plan snapshotted on this call, not by primary
+    key: the model sees keys in its prompt, and an id it invented must not reach the database.
+    A key that isn't in the plan is refused rather than guessed at.
+    """
+    from intelligence.questions import AIQuestion, AnswerStatus, QuestionSet
+    from intelligence.services import answers as answer_service
+
+    lead, tenant = _fact_lead(session)
+    if lead is None:
+        return _no_lead("no_lead")
+
+    key = (key or "").strip().lower()
+    if not key:
+        return _invalid("missing_question_key",
+                        "Ask the question from your plan and use its key when you save it.")
+
+    # `script["questions"]` is the legacy free-text list from voice/script.py; the structured
+    # Phase 4 plan lives under its own key so the two can coexist.
+    plan = (getattr(session, "script", None) or {}).get("question_plan") or {}
+    planned = {q.get("key"): q for q in (plan.get("to_ask") or [])}
+    if key not in planned:
+        return _invalid("unknown_question",
+                        "That isn't one of the questions in your plan — stick to the plan.")
+
+    question = (AIQuestion.objects.filter(tenant=tenant, internal_key=key).first()
+                if tenant is not None else None)
+    if question is None:
+        logger.warning("record_question_answer: no question %r for tenant %s", key, tenant)
+        return _invalid("unknown_question", "I couldn't find that question — carry on.")
+
+    call_log = _session_call_log(session)
+    if call_log is None:
+        # Without a CallLog there is nothing to attach the answer to. Fold it into the summary
+        # so the content survives even though the structured row cannot be written.
+        session.summary = (f"{getattr(session, 'summary', '')} "
+                           f"{key}: {answer}").strip()[:5000]
+        return _success("answer_noted", "Noted.", saved=False)
+
+    question_set = None
+    set_id = plan.get("question_set_id")
+    if set_id:
+        question_set = QuestionSet.objects.filter(id=set_id, tenant=tenant).first()
+
+    status = (status or "").strip().lower()
+    if status and status not in AnswerStatus.values:
+        status = ""
+
+    try:
+        result = answer_service.record_answer(
+            question=question, call_log=call_log, lead=lead, tenant=tenant,
+            raw_answer=answer, status=status, evidence_text=evidence,
+            confidence=0.95 if confirmed else 0.75,
+            explicitly_confirmed=bool(confirmed),
+            spoken_question=spoken_question, question_set=question_set,
+        )
+    except Exception:
+        logger.exception("record_question_answer failed for %s on lead %s", key, lead.pk)
+        return _temporary("answer_failed", "Noted — carry on.", internal="answer write failed")
+
+    if not result.ok:
+        # A validation failure is a conversational turn, not an error: hand the model the
+        # exact sentence to say. After the attempt cap, tell it to stop and move on.
+        if result.attempt >= _MAX_ANSWER_ATTEMPTS:
+            return _success(
+                "answer_abandoned",
+                "Don't ask again — say something like \"no problem, we can sort that out "
+                "later\" and move on to the next thing.",
+                saved=False, key=key, attempts=result.attempt,
+            )
+
+        message = result.message
+        if result.code in _INCOMPLETE_CODES and (answer or "").strip():
+            # P4-12 "ask follow-ups for incomplete answers" — a half-answer is not a failed
+            # answer. Acknowledge what they DID give and ask only for the missing part;
+            # re-asking the whole question makes the caller feel unheard.
+            #
+            # Distinguished by validation CODE, not status: a too-short answer means they
+            # gave part of it, while "not a number" means the answer was unusable. Only the
+            # first deserves a follow-up rather than a re-ask.
+            message = (f"They partly answered — you have \"{answer.strip()}\". Acknowledge "
+                       f"that, then ask ONLY for the missing part. {message}")
+
+        # P4-12 "rephrase when the caller does not understand": on a repeat attempt, hand
+        # over a genuinely different wording from the question's spoken variations.
+        variation = _variation_for(planned[key], result.attempt)
+        if variation:
+            message += f" Try asking it a different way: \"{variation}\""
+        return _invalid("answer_invalid", message, key=key, attempts=result.attempt)
+
+    _mark_asked(session, key)
+    return _success("answer_recorded", result.message or "Got it.",
+                    saved=True, key=key, status=result.status,
+                    needs_readback=result.needs_readback)
+
+
+def _variation_for(planned_question: dict, attempt: int) -> str:
+    """The alternative wording to offer on a repeat attempt (P4-12).
+
+    `attempt` is 1-based (the first rejection is attempt 1), so attempt 1 gets the first
+    variation. Returns "" when the question has none — the agent then just rephrases in its
+    own words, which is the pre-Phase-4 behaviour.
+    """
+    variations = (planned_question or {}).get("variations") or []
+    if not variations or attempt < 1:
+        return ""
+    return str(variations[(attempt - 1) % len(variations)])
+
+
+def _mark_asked(session, key: str) -> None:
+    """Track which planned questions are done, so the agent doesn't re-ask within a call."""
+    asked = list(getattr(session, "asked_question_keys", None) or [])
+    if key not in asked:
+        asked.append(key)
+        session.asked_question_keys = asked
+
+
 _HANDLERS = {
     "check_availability": _check_availability,
     "update_scheduling_preferences": _update_scheduling_preferences,
@@ -1938,6 +2255,8 @@ _HANDLERS = {
     "record_commitment": _record_commitment,
     "record_followup_request": _record_followup_request,
     "set_next_best_action": _set_next_best_action,
+    # Phase 4 (P4-13)
+    "record_question_answer": _record_question_answer,
 }
 
 
@@ -1954,7 +2273,7 @@ _HANDLERS = {
 _MEMORY_TOOLS = frozenset({
     "update_lead_identity", "record_lead_fact", "confirm_lead_fact", "correct_lead_fact",
     "record_preference", "record_objection", "record_commitment",
-    "record_followup_request", "set_next_best_action",
+    "record_followup_request", "set_next_best_action", "record_question_answer",
 })
 
 _SCHEDULING_TOOLS = frozenset({

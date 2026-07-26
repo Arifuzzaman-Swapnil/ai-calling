@@ -1,6 +1,7 @@
 import os
 
 from celery import Celery
+from celery.schedules import crontab
 from celery.signals import before_task_publish, task_failure, task_prerun
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
@@ -99,5 +100,16 @@ app.conf.beat_schedule = {
     "beat-heartbeat": {
         "task": "crm.tasks.beat_heartbeat_task",
         "schedule": 60.0,
+    },
+    # Question analytics rollup (Phase 4, P4-21). CRONTAB, not an interval, because
+    # rollup_day() with no argument aggregates *yesterday*: an interval schedule restarts its
+    # countdown on every beat restart, so a deploy cadence under 24h would silently skip days
+    # forever and the 7/30/90-day report would stay empty. 08:10 UTC is after the
+    # America/New_York day (TIME_ZONE, settings.py:197) has closed, so the window
+    # rollup_day builds is never still being written to.
+    # Backfill a missed day explicitly: rollup_question_stats_task.delay("2026-07-26").
+    "rollup-question-stats": {
+        "task": "intelligence.tasks.rollup_question_stats_task",
+        "schedule": crontab(hour=8, minute=10),
     },
 }

@@ -50,8 +50,19 @@ sentry-sdk==2.14.0
 # Prod DB (dev uses SQLite by default)
 psycopg2-binary==2.9.9
 
-# Dev
+# ─── Private object storage for media (Phase 3, P3-08) ───
+# A HARD dependency, not optional: config/validation.py refuses to boot staging/production
+# on local media without an explicit ALLOW_LOCAL_MEDIA ack, so S3 IS the supported
+# production path — and an uninstalled dependency means that path never runs in CI.
+django-storages[s3]==1.14.4
+# <1.36 ON PURPOSE. botocore 1.36 turned on request checksums by default
+# (x-amz-checksum-crc32), which Cloudflare R2 and older MinIO reject outright. This is the
+# single most common reason "django-storages with R2 doesn't work".
+boto3==1.35.99
+
+# Payments (production code — api/billing.py). Was under a "# Dev" header, which was wrong.
+stripe==11.4.1
+
+# Dev / CI
 gunicorn==22.0.0
 coverage==7.6.1           # CI coverage ratchet (.github/workflows/ci.yml)
-
-stripe==11.4.1

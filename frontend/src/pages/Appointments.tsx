@@ -1,9 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
-import { CalendarCheck, LayoutGrid, List, Video } from "lucide-react";
+import { CalendarCheck, ClipboardList, LayoutGrid, List, Video } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
 import { api } from "../api/client";
+import { useAuth } from "../auth/AuthContext";
+import AppointmentBriefModal from "../components/AppointmentBrief";
 import EmptyState from "../components/EmptyState";
 import ErrorState from "../components/ErrorState";
 import MonthCalendar from "../components/MonthCalendar";
@@ -16,6 +18,10 @@ type Tab = "upcoming" | "past";
 type View = "list" | "calendar";
 
 export default function Appointments() {
+  // Phase 4 (P4-19): the rep's preparation brief. Regenerating overwrites what someone
+  // may already have printed, so it is gated on tenant-admin the same way the server is.
+  const { user } = useAuth();
+  const [briefFor, setBriefFor] = useState<number | null>(null);
   const [view, setView] = useState<View>("list");
   const [tab, setTab] = useState<Tab>("upcoming");
 
@@ -111,6 +117,7 @@ export default function Appointments() {
                 <th>Lead</th>
                 <th>Status</th>
                 <th>Meet</th>
+                <th className="w-28" />
               </tr>
             </thead>
             <tbody>
@@ -142,11 +149,29 @@ export default function Appointments() {
                       </a>
                     )}
                   </td>
+                  <td>
+                    <button
+                      className="btn-outline btn-sm"
+                      onClick={() => setBriefFor(a.id)}
+                      aria-label={`Preparation brief for ${a.lead_name || a.lead_phone}`}
+                    >
+                      <ClipboardList className="h-3.5 w-3.5" />
+                      Brief
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
+      )}
+
+      {briefFor !== null && (
+        <AppointmentBriefModal
+          appointmentId={briefFor}
+          canRegenerate={Boolean(user)}
+          onClose={() => setBriefFor(null)}
+        />
       )}
     </div>
   );

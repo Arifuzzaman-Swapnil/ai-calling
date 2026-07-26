@@ -378,6 +378,30 @@ class SuppressedNumber(models.Model):
         return f"SuppressedNumber<{self.phone_hash[:12]}… tenant={self.tenant_id}>"
 
     @classmethod
+    def key_for(cls, phone: str) -> str:
+        """THE hash for a number on this list. Every reader and writer must call this.
+
+        Phase 3 remediation S1. The list previously had three different keying conventions
+        in production code — `phone_hash(operator_input)` in the admin views,
+        `phone_hash(lead.phone)` in the consent gates, and `lead.phone_hash` in the purge
+        tombstone — so which of them a number was filed under decided whether it blocked
+        anything. Suppressing "(212) 555-0123" through the dashboard stored a digest no
+        enforcement path ever computed: the operator got a green confirmation and zero
+        protection.
+
+        Canonicalising here rather than at each call site is the point. A key that lives on
+        the model cannot be bypassed by the next caller who forgets, and the correctness of
+        the list stops depending on every author remembering the convention.
+        """
+        from crm.utils.validate import canonical_phone
+
+        if not phone:
+            return ""
+        # Falls back to the raw string only when the input holds no parseable number at
+        # all, which keeps a legacy row addressable instead of silently unreachable.
+        return phone_hash(canonical_phone(phone) or phone)
+
+    @classmethod
     def is_suppressed(cls, phone: str, tenant=None) -> bool:
         """A platform-wide row (tenant=NULL) blocks EVERY tenant; a tenant row blocks only that
         tenant. `tenant=None` (system context) matches any row.
@@ -388,9 +412,7 @@ class SuppressedNumber(models.Model):
         """
         if not phone:
             return False
-        # Same helper Lead.phone_hash uses — the two must never diverge, or a suppressed
-        # number stops matching the lead it was meant to block.
-        qs = cls.objects.filter(phone_hash=phone_hash(phone))
+        qs = cls.objects.filter(phone_hash=cls.key_for(phone))
         if tenant is not None:
             qs = qs.filter(models.Q(tenant=tenant) | models.Q(tenant__isnull=True))
         return qs.exists()
@@ -428,10 +450,33 @@ class CallLog(models.Model):
         EXPIRED = "expired", "Expired (retention purge)"
         DELETED = "deleted", "Deleted (manual)"
 
+    class RecordingError(models.TextChoices):
+        """Why a recording failed, as a STABLE MACHINE CODE (Phase 3, P3-07).
+
+        A code, not free text: the API maps it to the fixed label below, so no exception
+        message, provider payload or URL can ever reach a client through this field.
+        """
+        UNSAFE_URL = "unsafe_url", "Blocked by a security check"
+        DOWNLOAD_FAILED = "download_failed", "Could not download from the provider"
+        TOO_LARGE = "too_large", "Recording exceeded the size limit"
+        EMPTY_BODY = "empty_body", "Provider returned an empty file"
+        BAD_CONTENT_TYPE = "bad_content_type", "Provider returned a non-audio file"
+        CHECKSUM_MISMATCH = "checksum_mismatch", "Stored file failed integrity verification"
+        STORAGE_WRITE_FAILED = "storage_write_failed", "Storage write failed"
+        PROVIDER_TIMEOUT = "provider_timeout", "Provider did not publish the recording in time"
+        CALLBACK_LOST = "callback_lost", "Provider never sent the recording callback"
+        OBJECT_MISSING = "object_missing", "Stored file is missing from storage"
+
     recording_file = models.FileField(upload_to="recordings/%Y/%m/", blank=True)
     recording_status = models.CharField(max_length=20, blank=True,
                                         choices=RecordingStatus.choices)
     recording_sha256 = models.CharField(max_length=64, blank=True)  # integrity checksum of the stored file
+    recording_error = models.CharField(max_length=32, blank=True,
+                                       choices=RecordingError.choices)
+    # The provider's download URL. Twilio delivers it ONCE on the recording webhook and it is
+    # otherwise unrecoverable, so operator-triggered retry is structurally impossible for
+    # Twilio without persisting it. NEVER returned to a client — it is a credentialed URL.
+    recording_source_url = models.URLField(blank=True)
     # Retention/deletion metadata (Phase 2, 2D): expiry stamped at store time drives the purge;
     # deleted_at records when/that the audio was removed (the CallLog row itself is kept).
     recording_expires_at = models.DateTimeField(null=True, blank=True)
@@ -453,6 +498,11 @@ class CallLog(models.Model):
     brain_selection_source = models.CharField(max_length=24, blank=True)  # manual/tenant/platform_default
     voice_runtime = models.CharField(max_length=20, blank=True)           # carrier_text (Live later)
     direction = models.CharField(max_length=8, blank=True)  # inbound/outbound
+    # Phase 3, P3-06: the join key for the call lifecycle timeline. `retell_call_id` only
+    # identifies the CARRIER leg — it cannot tie a call to the Celery task, the audit row or
+    # the SystemLog line it produced. Stamped at dial time and by voice.postcall.save_call;
+    # forward-only, so historical rows carry "" and fall back to retell_call_id matching.
+    correlation_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
     collected_fields = models.JSONField(default=dict, blank=True)  # raw structured extraction
     script = models.JSONField(default=dict, blank=True)  # pre-call AI Q&A script snapshot
     sentiment = models.CharField(max_length=40, blank=True)
@@ -510,6 +560,24 @@ class Appointment(models.Model):
     # Manage-link expiry (Phase 2, 2J): stamped at booking; NULL (pre-existing rows) never
     # expires, so already-emailed links kept working without a data migration.
     manage_token_expires_at = models.DateTimeField(null=True, blank=True)
+
+    # ── Phase 4 (P4-18): carry the call's intelligence into the booking ──
+    # `notes` above is the one-line caller summary that reaches the customer-facing
+    # confirmation and the Google Calendar description; these are the INTERNAL payload the
+    # rep's preparation brief is built from, and they are never rendered to the lead.
+    source_call = models.ForeignKey(
+        "crm.CallLog", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="appointments_booked",
+        help_text="The call this booking came out of.",
+    )
+    question_set = models.ForeignKey(
+        "intelligence.QuestionSet", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="appointments",
+    )
+    #: {"requirements": [...], "objections": [...], "open_questions": [...], "budget",
+    #: "location", "timeline", "service_interest", "purpose", "requests": [...]}
+    collected = models.JSONField(default=dict, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
 
     objects = TenantScopedManager()  # .for_tenant(t) — Phase 2, 2H

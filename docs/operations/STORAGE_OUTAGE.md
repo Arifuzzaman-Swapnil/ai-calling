@@ -17,8 +17,14 @@ Recover from failure of protected-file storage in either mode:
 1. Sentry errors: "Recording download failed", storage write exceptions, KB upload 500s.
 2. Reconciliation beat task (every 15m) reports non-zero `missing_objects` counts in logs.
 3. `CallLog` rows with `recording_status=failed` accumulating (visible in Django admin).
-4. `GET /api/health/dependencies` (staff-only) shows storage degradation; `/api/health/ready`
-   stays 200 (storage is not a readiness dependency — DB/Redis only).
+4. `GET /api/health/overview` (staff-only) shows `object_storage` as `unavailable`, with the
+   backend, bucket and retention window in `meta`. The System health page renders the same
+   thing at `/ops/health`.
+   `/api/health/ready` deliberately stays **200**: recording is best-effort by design, so a
+   bucket blip must not pull the API out of the load balancer and cut live calls.
+   (Before Phase 3 this section pointed at `/api/health/dependencies`, which has never had a
+   storage probe — that endpoint is left alone precisely because it must not perform the
+   write this check does.)
 5. Local mode: `df -h` shows the media mount at 100%, or the mount is gone entirely.
 
 ## Procedure
@@ -65,9 +71,17 @@ Propagates in ≤5s and is audited. New recordings can be ingested separately; l
    `python manage.py shell` → `fetch_telnyx_recording_task.delay(call_sid=...)`).
 4. Recordings older than ~72h whose carrier URL has expired are unrecoverable — document them in
    the incident record; the reconcile task will not resurrect them.
-5. Run integrity verification to flag silently-lost or corrupt objects:
-   `python manage.py verify_stored_objects` — compares stored files against `recording_sha256`;
-   mismatches/missing are flagged for the reconcile task and reported.
+5. Check for silently-lost objects. **Use `--dry-run` during an active outage:**
+   ```
+   python manage.py verify_stored_objects --dry-run --sample 200
+   ```
+   The sweep FLAGS missing objects (`recording_status=failed`, `recording_error=object_missing`)
+   — it does not repair them, and running it without `--dry-run` mid-outage permanently
+   records a transient failure as data loss. Storage-unreachable rows are reported separately
+   and never flagged, so re-run once the backend is healthy.
+6. Retry individual failed ingestions from the dashboard: open `/calls/<id>` and use
+   **Retry ingestion** (audited). Twilio retries replay the persisted
+   `recording_source_url`; Telnyx re-derives a fresh URL from its Recordings API.
 
 ## Verification
 1. Reconcile task (or next 15m run) reports `missing_objects: 0` and no stuck pending recordings.
@@ -75,9 +89,23 @@ Propagates in ≤5s and is audited. New recordings can be ingested separately; l
 3. Download a recent recording through the app (auth-proxy path — nginx `/media/` is
    internal-only; recordings are served via the Django auth proxy, never fetched from nginx
    directly). Audio plays and `recording_sha256` verifies.
-4. `GET /api/health/dependencies` clean; Sentry error rate back to baseline.
+4. `GET /api/health/overview` shows `object_storage: healthy` **and the expected bucket** —
+   confirm staging is not pointed at the production bucket. Sentry error rate back to baseline.
 5. If you disabled it, re-enable downloads:
    `POST /api/admin/flags {"key": "recording_downloads", "enabled": true, "note": "storage restored"}`
+
+## Signed-URL specific failures
+Only relevant when `RECORDINGS_S3_SIGNED_URLS=True` (see `OBJECT_STORAGE.md` §4).
+
+| Symptom | Cause |
+|---|---|
+| `SignatureDoesNotMatch` | Host clock skew — check `timedatectl`. |
+| Player shows an opaque network error, curl works | Missing/incorrect bucket CORS for the dashboard origin. |
+| `AccessDenied` on a freshly issued URL | TTL too short for a slow client, or the token lost `s3:GetObject`. |
+
+Note: turning `recording_downloads` off stops **new** URLs being minted but does **not**
+revoke URLs already issued. The TTL (`RECORDINGS_S3_SIGNATURE_TTL`, default 300s) is the
+blast radius.
 
 ## Rollback / Escape hatch
 - If a redeploy (e.g. S3 env change) made things worse: `scripts/rollback.sh <previous-sha>` —

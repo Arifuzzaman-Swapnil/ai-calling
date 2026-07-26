@@ -3,8 +3,8 @@ Phase 3, P3-01 — completing shared-idempotency adoption.
 
 Covers the two operations that were never migrated onto the ledger (`calendar:create`,
 `usage:record`), the consolidation of the three former Calendar create paths onto
-`google_calendar.ensure_event`, and the acceptance criterion that all SIX protected
-operation types are visible in the audit trail.
+`google_calendar.ensure_event`, and the acceptance criterion that every protected operation
+type is visible in the audit trail.
 """
 from datetime import timedelta
 from unittest import mock
@@ -242,6 +242,31 @@ class UsageLedgerTests(TestCase):
         with mock.patch.object(idempotency, "acquire", side_effect=RuntimeError("db down")):
             usage.record(self.tenant, "call", 1, external_ref="call:99")  # must not raise
 
+    def test_failed_write_releases_the_claim_instead_of_stranding_it(self):
+        """A failed UsageRecord write must not leave the claim PROCESSING.
+
+        Without the release, every duplicate inside the 30s lease sees in_progress and meters
+        nothing, and the row only clears when the hourly abandon sweep gets to it.
+        """
+        from tenants import usage
+
+        with mock.patch.object(UsageRecord.objects, "get_or_create",
+                               side_effect=RuntimeError("write failed")):
+            with self.assertLogs("tenants.usage", level="ERROR"):
+                usage.record(self.tenant, "call", 1, external_ref="call:77")  # must not raise
+
+        rec = IdempotencyRecord.objects.get(operation="usage:record")
+        self.assertEqual(rec.status, IdempotencyStatus.FAILED_RETRYABLE)
+        self.assertEqual(rec.error_code, "USAGE_WRITE_FAILED")
+        self.assertIsNone(rec.locked_until)
+        self.assertEqual(UsageRecord.objects.count(), 0)
+
+        # FAILED_RETRYABLE permits controlled re-entry: the retry meters for real.
+        usage.record(self.tenant, "call", 1, external_ref="call:77")
+        rec.refresh_from_db()
+        self.assertEqual(rec.status, IdempotencyStatus.SUCCEEDED)
+        self.assertEqual(UsageRecord.objects.filter(external_ref="call:77").count(), 1)
+
 
 class LedgerViewerApiTests(TestCase):
     """The staff surface behind /ops/idempotency."""
@@ -262,10 +287,13 @@ class LedgerViewerApiTests(TestCase):
                                    result_type="appointment", result_id=1)
         idempotency.acquire("usage:record", "t1:call:call:1", tenant=self.tenant)
 
-    def test_list_returns_rows_and_the_canonical_six(self):
+    def test_list_returns_rows_and_the_canonical_operation_list(self):
         data = self.client_.get(self.url).json()
         self.assertEqual(data["count"], 2)
-        self.assertEqual(len(data["protected_operations"]), 6)
+        # Pinned to the same canonical set the ledger itself is asserted against, rather than
+        # a bare count — that way a new protected operation cannot be added to one list and
+        # forgotten in the other.
+        self.assertEqual(set(data["protected_operations"]), ProtectedOperationsTests.EXPECTED)
         self.assertIn("calendar:create", data["facets"]["operations"])
 
     def test_list_withholds_the_stored_payload(self):
@@ -295,13 +323,20 @@ class LedgerViewerApiTests(TestCase):
         self.assertEqual(auth_client(make_user("led-pleb")).get(self.url).status_code, 403)
 
 
-class SixProtectedOperationsTests(TestCase):
-    """The P3-01 acceptance criterion, expressed literally."""
+class ProtectedOperationsTests(TestCase):
+    """The P3-01 acceptance criterion, expressed literally.
+
+    P3-01 specified six; P4-08 added `extract:call` for seven. The count is deliberately not
+    in the name — the point of the test is that the ledger's canonical list and the
+    operations that actually reach it never drift apart, so adding a protected operation is
+    meant to fail here until every list is updated (this set, `admin_views` and the frontend
+    OP_LABEL, whose own suite guards it).
+    """
 
     EXPECTED = {"call:start", "webhook:retell", "fn:book",
-                "recording:store", "calendar:create", "usage:record"}
+                "recording:store", "calendar:create", "usage:record", "extract:call"}
 
-    def test_all_six_operation_types_reach_the_ledger(self):
+    def test_every_protected_operation_type_reaches_the_ledger(self):
         from crm.services import idempotency
 
         tenant = make_tenant("six-ops")
@@ -324,6 +359,15 @@ class SixProtectedOperationsTests(TestCase):
         from tenants import usage
 
         usage.record(tenant, "call", 1, external_ref=f"call:{lead.id}")
+
+        # P4-08's `extract:call`, through its real task. The transcript is under the 80-char
+        # floor so _call_llm returns {} without an API key — the ledger claim still has to
+        # happen, which is the whole point: the claim precedes the work, not the result.
+        from crm.models import CallLog
+        from intelligence.tasks import extract_call_intelligence_task
+
+        call = CallLog.objects.create(tenant=tenant, lead=lead, transcript="hi")
+        extract_call_intelligence_task(call.id)
 
         self.assertEqual(
             set(IdempotencyRecord.objects.values_list("operation", flat=True)),

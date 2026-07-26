@@ -182,6 +182,34 @@ def export_csv(request):
                     obj.get_status_display(), obj.get_disposition_display(), 
                     obj.duration_seconds, obj.created_at.isoformat()
                 ]
+    elif entity == "answers":
+        # Phase 4 (P4-15) — collected question answers. Exports the SNAPSHOT of what was
+        # asked, not the question's current wording: an export that showed today's text
+        # against an old answer would misrepresent what the caller actually responded to.
+        from intelligence.models import CallQuestionAnswer
+
+        queryset = (CallQuestionAnswer.objects.filter(tenant=tenant)
+                    .select_related("lead", "question", "call_log", "question_set")
+                    .order_by("-answered_at", "-id"))
+        headers = ["ID", "Lead", "Phone", "Call ID", "Question", "Asked As", "Answer",
+                   "Normalised", "Status", "Confirmed", "Confidence", "Evidence",
+                   "Question Set", "Question Version", "Answered At"]
+
+        def iter_items():
+            yield headers
+            for obj in queryset.iterator():
+                yield [
+                    obj.id, obj.lead.full_name, obj.lead.phone, obj.call_log_id,
+                    obj.question.title,
+                    obj.spoken_question or obj.question_text_snapshot,
+                    obj.raw_answer, obj.normalised_answer,
+                    obj.get_answer_status_display(),
+                    "yes" if obj.explicitly_confirmed else "no",
+                    round(obj.confidence, 2), obj.evidence_text,
+                    obj.question_set.name if obj.question_set_id else "",
+                    obj.question_version,
+                    obj.answered_at.isoformat() if obj.answered_at else "",
+                ]
     else:
         return Response({"error": "invalid entity"}, status=400)
 

@@ -31,6 +31,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { api } from "../api/client";
 import EmptyState from "../components/EmptyState";
 import ErrorState from "../components/ErrorState";
+import { LeadAnswersPanel } from "../components/LeadAnswers";
 import { LeadMemoryPanel, LeadTimelinePanel } from "../components/LeadMemory";
 import Modal from "../components/Modal";
 import { fmtDur, RecordingBlock } from "../components/RecordingPlayer";
@@ -291,8 +292,12 @@ export default function LeadDetail() {
           <LeadTimelinePanel leadId={lead.id} />
         </div>
 
-        {/* Middle+right: script, calls, appointments, messages */}
+        {/* Middle+right: answers, script, calls, appointments, messages */}
         <div className="space-y-6 lg:col-span-2">
+          {/* Phase 4 (P4-15). Above the script because these are ANSWERS — what the caller
+              actually told us — while the script below is only a plan for what to ask. */}
+          <LeadAnswersPanel leadId={lead.id} />
+
           <ScriptPanel
             leadId={lead.id}
             script={lead.call_script}

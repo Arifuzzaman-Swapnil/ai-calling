@@ -50,7 +50,9 @@ def fail_stuck_pending_recordings(now=None) -> int:
     cutoff = now - timedelta(minutes=RECORDING_STUCK_MINUTES)
     return (CallLog.objects.filter(recording_status="pending", created_at__lt=cutoff)
             .filter(recording_file="")
-            .update(recording_status="failed"))
+            # Phase 3, P3-07: name the cause, so the UI can say "the provider never sent the
+            # callback" rather than a bare "failed".
+            .update(recording_status="failed", recording_error="callback_lost"))
 
 
 def verify_stored_objects(now=None, sample: int = VERIFY_SAMPLE) -> int:
@@ -74,7 +76,16 @@ def verify_stored_objects(now=None, sample: int = VERIFY_SAMPLE) -> int:
             logger.error("verify_stored_objects: object MISSING for CallLog %s (%s)",
                          call_log.pk, call_log.recording_file.name)
             call_log.recording_status = "failed"
-            call_log.save(update_fields=["recording_status"])
+            call_log.recording_error = "object_missing"
+            # Drop the dangling reference too (Phase 3 remediation S17). The object is gone
+            # from storage, so leaving the name attached kept `has_recording` true — the UI
+            # offered a player that 404s, and the retry endpoint refused with "already
+            # stored". The source URL stays on the row, so a retry can re-fetch. Not
+            # `.delete()`: there is nothing there to delete, and calling it would only risk
+            # an exception during a sweep.
+            call_log.recording_file = None
+            call_log.save(update_fields=["recording_status", "recording_error",
+                                         "recording_file"])
             flagged += 1
     return flagged
 

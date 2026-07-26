@@ -523,3 +523,32 @@ class MemoryReviewItem(models.Model):
 
     def __str__(self):
         return f"MemoryReviewItem<{self.kind} lead={self.lead_id} {self.status}>"
+
+
+# ─────────────────── custom AI questions (P4-09 … P4-16) ───────────────────
+# Defined in `questions.py` — that layer is big enough to deserve its own module, and mixing
+# it into the memory models above would make both harder to follow. Re-exported here so
+# Django's app registry picks them up and so `from intelligence.models import AIQuestion`
+# works the way every other model in this app does.
+
+from intelligence.questions import (  # noqa: E402,F401  (import position is required)
+    CHOICE_TYPES,
+    READBACK_TYPES,
+    AIQuestion,
+    AIQuestionRevision,
+    AnswerStatus,
+    AnswerType,
+    AnswerValidationAttempt,
+    CallDirection,
+    CallQuestionAnswer,
+    QuestionSet,
+    QuestionSetItem,
+    QuestionSetKind,
+)
+
+# ────────── call notes, appointment briefs, question analytics (P4-17, P4-19, P4-21) ──────────
+from intelligence.notes_models import (  # noqa: E402,F401
+    AppointmentBrief,
+    CallNote,
+    QuestionStatDaily,
+)

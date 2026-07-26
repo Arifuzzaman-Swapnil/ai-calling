@@ -51,7 +51,12 @@ LOW_CONFIDENCE = 0.6
 #: tool layer signals by passing evidence + confirmed=True together.
 READBACK_REQUIRED_KEYS = frozenset({
     "identity.email", "identity.phone", "identity.address", "identity.full_name",
-    "budget", "timeline.appointment", "communication.consent",
+    "identity.first_name", "identity.last_name",
+    "budget", "budget.min", "budget.max",
+    "timeline.appointment",
+    # Consent and do-not-contact are the highest-stakes values on the record: getting either
+    # wrong is a compliance failure, not an inconvenience. P4-14 names them explicitly.
+    "communication.consent", "communication.dnc",
 })
 
 #: fact_key → the Lead column it mirrors. One-way: facts write the column, never the reverse.
@@ -232,10 +237,11 @@ def record_fact(*, lead, fact_key: str, value=None, category: str = FactCategory
         evidence_turn_id=evidence_turn_id, confidence=confidence,
         explicitly_confirmed=explicitly_confirmed, actor=actor,
     )
-    _event(lead=lead, tenant=tenant, event_type=MemoryEventType.FACT_CORRECTED,
+    _event(lead=lead, tenant=tenant, event_type=_correction_event_type(fact_key),
            fact=fact, call=source_call, actor=actor, source_type=source_type,
            summary=f"{_label(fact_key)} corrected: {existing.normalised_value or '—'} → {normalised}",
            payload={"old": existing.normalised_value, "new": normalised,
+                    "fact_key": fact_key,
                     "evidence": evidence_text[:500], "superseded_fact_id": existing.id})
     _audit("lead.fact_corrected", request, tenant, actor, lead, fact_key,
            old=existing.normalised_value, new=normalised, confirmed=explicitly_confirmed)
@@ -335,8 +341,18 @@ def _review_task(item: MemoryReviewItem):
         from crm.models import Task
 
         lead = item.lead
+        # Every Task endpoint filters `user=request.user` (api/views.py), so a task with no
+        # owner is invisible to everyone forever — which is worse than no task at all,
+        # because the review item then claims a mirror that nobody can see. Assign it to the
+        # tenant owner, exactly as create_human_followup does; skip when there is none.
+        owner = getattr(item.tenant, "owner", None)
+        if owner is None:
+            logger.info("review item %s not mirrored to the task board: tenant has no owner",
+                        item.pk)
+            return None
         return Task.objects.create(
             tenant=item.tenant,
+            user=owner,
             title=f"Confirm {_label((item.proposed or {}).get('fact_key', ''))} for "
                   f"{lead.full_name or lead.phone}",
             notes=(f"The AI recorded a value that conflicts with what we already had, or was "
@@ -486,9 +502,19 @@ _CATEGORY_EVENT = {
     FactCategory.FOLLOW_UP: MemoryEventType.FOLLOWUP_REQUESTED,
 }
 
+#: Identity facts whose CHANGE is a contact correction (P4-02), not a generic fact edit.
+#: A changed email or phone is operationally different from a changed budget — it can break
+#: every future confirmation — so it gets its own timeline event and reads distinctly.
+_CONTACT_KEYS = frozenset({"identity.email", "identity.phone", "identity.address"})
+
 
 def _event_type_for(category: str, default: str) -> str:
     return _CATEGORY_EVENT.get(category, default)
+
+
+def _correction_event_type(fact_key: str) -> str:
+    return (MemoryEventType.CONTACT_CORRECTED if fact_key in _CONTACT_KEYS
+            else MemoryEventType.FACT_CORRECTED)
 
 
 def _audit(action, request, tenant, actor, lead, fact_key, **metadata):

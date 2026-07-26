@@ -1,7 +1,15 @@
-import { useQuery, keepPreviousData } from "@tanstack/react-query";
-import { Activity, AlertTriangle, PhoneCall, ScrollText } from "lucide-react";
+import { useQuery, keepPreviousData, useMutation } from "@tanstack/react-query";
+import {
+  Activity,
+  AlertTriangle,
+  Download,
+  PhoneCall,
+  ScrollText,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import { Fragment, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
 import {
   api,
@@ -13,8 +21,11 @@ import {
 import { useAuth } from "../auth/AuthContext";
 import EmptyState from "../components/EmptyState";
 import ErrorState from "../components/ErrorState";
+import Pager from "../components/Pager";
 import { RecordingBlock } from "../components/RecordingPlayer";
 import { TableSkeleton } from "../components/Skeleton";
+import { useToast } from "../components/Toast";
+import { apiError } from "../lib/errors";
 
 type Tab = "system" | "activity" | "calls";
 const PAGE = 50;
@@ -24,6 +35,22 @@ const SINCE_OPTS: { label: string; value: number | undefined }[] = [
   { label: "Last 7 days", value: 24 * 7 },
   { label: "Last 30 days", value: 24 * 30 },
   { label: "All time", value: undefined },
+];
+
+/** Friendly alias over logger_name prefixes — see _SOURCE_PREFIXES in api/log_views.py. */
+const SOURCE_OPTS = [
+  { label: "All sources", value: "" },
+  { label: "API", value: "api" },
+  { label: "Voice relay", value: "relay" },
+  { label: "Worker", value: "worker" },
+  { label: "Provider", value: "provider" },
+];
+
+const ERROR_CATEGORIES = [
+  "TEMPORARY_EXTERNAL_FAILURE", "PERMANENT_EXTERNAL_FAILURE", "RATE_LIMITED",
+  "VALIDATION_ERROR", "AUTHENTICATION_FAILURE", "AUTHORIZATION_FAILURE",
+  "TENANT_ISOLATION_FAILURE", "POLICY_DENIAL", "CONFLICT",
+  "UNKNOWN_EXTERNAL_OUTCOME", "DATA_INTEGRITY_FAILURE", "SECURITY_FAILURE", "INTERNAL_BUG",
 ];
 
 const LEVEL_CLASS: Record<string, string> = {
@@ -47,7 +74,17 @@ const STATUS_CLASS: Record<string, string> = {
 
 export default function Logs() {
   const { user } = useAuth();
-  const [tab, setTab] = useState<Tab>("system");
+  const toast = useToast();
+  // Seed from the URL (Phase 3 remediation S13). CallDetail links here with
+  // `?correlation_id=…` to trace one call across Django, the relay and Celery — but this
+  // page used a plain useState("") and never looked, so every one of those links landed on
+  // an unfiltered list. A link that silently ignores its own parameter is worse than no
+  // link: the operator believes they are looking at one call's trace.
+  const [searchParams] = useSearchParams();
+  const [tab, setTab] = useState<Tab>(() => {
+    const t = searchParams.get("tab");
+    return t === "activity" || t === "calls" ? (t as Tab) : "system";
+  });
   const [q, setQ] = useState("");
   const [level, setLevel] = useState("");
   const [since, setSince] = useState<number | undefined>(24 * 7);
@@ -56,19 +93,97 @@ export default function Logs() {
   const [scopeAll, setScopeAll] = useState(!!user?.is_staff);
   const [offset, setOffset] = useState(0);
 
+  // ── advanced filters (Phase 3, P3-06) ──
+  // Open the advanced panel when the URL pre-filled one of its fields, so the operator can
+  // see WHY the list is filtered rather than wondering where the rest of the rows went.
+  const [showAdvanced, setShowAdvanced] = useState(
+    () => !!(searchParams.get("correlation_id") || searchParams.get("lead_id") ||
+             searchParams.get("call_id") || searchParams.get("tenant_id")),
+  );
+  const [correlationId, setCorrelationId] = useState(() => searchParams.get("correlation_id") ?? "");
+  const [errorCategory, setErrorCategory] = useState("");
+  const [source, setSource] = useState("");
+  const [action, setAction] = useState("");
+  const [provider, setProvider] = useState("");
+  const [direction, setDirection] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  // P3-06 names ten filters. These four worked server-side and had no control at all (S13),
+  // which put them out of an operator's reach — and the requirement is about what the page
+  // can do, not what the API accepts.
+  const [tenantId, setTenantId] = useState(() => searchParams.get("tenant_id") ?? "");
+  const [leadId, setLeadId] = useState(() => searchParams.get("lead_id") ?? "");
+  const [callId, setCallId] = useState(() => searchParams.get("call_id") ?? "");
+  const [userFilter, setUserFilter] = useState(() => searchParams.get("user") ?? "");
+
   // Reset paging whenever a filter or tab changes.
   const resetTo = (fn: () => void) => {
     fn();
     setOffset(0);
   };
 
+  const clearAdvanced = () =>
+    resetTo(() => {
+      setCorrelationId("");
+      setErrorCategory("");
+      setSource("");
+      setAction("");
+      setProvider("");
+      setDirection("");
+      setFrom("");
+      setTo("");
+      setTenantId("");
+      setLeadId("");
+      setCallId("");
+      setUserFilter("");
+    });
+
+  const advanced: LogQuery = {
+    ...(correlationId.trim() ? { correlation_id: correlationId.trim() } : {}),
+    ...(errorCategory ? { error_category: errorCategory } : {}),
+    ...(source ? { source } : {}),
+    ...(action.trim() ? { action: action.trim() } : {}),
+    ...(provider ? { provider } : {}),
+    ...(direction ? { direction } : {}),
+    ...(from ? { from } : {}),
+    ...(to ? { to } : {}),
+    ...(tenantId.trim() ? { tenant_id: Number(tenantId) } : {}),
+    // Lead/call/user resolve differently per table, so send them only where the server can
+    // honour them (S13). SystemLog has no lead or call column — those rows are reached by
+    // correlation ID — and only AuditLog has an actor. Sending a param the view ignores is
+    // what produced the original defect: a control that looks like it filters and does not.
+    ...(tab !== "system" && leadId.trim() ? { lead_id: Number(leadId) } : {}),
+    ...(tab !== "system" && callId.trim() ? { call_id: Number(callId) } : {}),
+    ...(tab === "activity" && userFilter.trim() ? { actor: userFilter.trim() } : {}),
+  };
+  const activeAdvanced = Object.entries(advanced);
+
   const base: LogQuery = {
     q: q.trim() || undefined,
     since_hours: since,
     limit: PAGE,
     offset,
+    ...advanced,
     ...(user?.is_staff && scopeAll ? { scope: "all" as const } : {}),
   };
+
+  const exportCsv = useMutation({
+    mutationFn: () => api.exportLogs(tab, { ...base, limit: undefined, offset: undefined }),
+    onSuccess: ({ blob, truncated }) => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${tab}-logs.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      // The server caps very large exports; saying so beats silently handing over a
+      // partial file the operator will treat as complete.
+      if (truncated)
+        toast.info("Export was capped at the row limit — narrow the date range for the rest.");
+      else toast.success("Export downloaded.");
+    },
+    onError: (e) => toast.error(apiError(e, "Couldn’t export these logs")),
+  });
 
   const tabs: { key: Tab; label: string; icon: typeof Activity }[] = [
     { key: "system", label: "System", icon: AlertTriangle },
@@ -148,7 +263,198 @@ export default function Logs() {
             All tenants
           </label>
         )}
+
+        <div className="ml-auto flex items-center gap-2">
+          <button
+            className="btn-outline btn-sm"
+            onClick={() => setShowAdvanced((v) => !v)}
+            aria-expanded={showAdvanced}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            More filters
+            {activeAdvanced.length > 0 && (
+              <span className="chip tabular-nums">{activeAdvanced.length}</span>
+            )}
+          </button>
+          <button
+            className="btn-outline btn-sm"
+            onClick={() => exportCsv.mutate()}
+            disabled={exportCsv.isPending}
+            title="Download the current view as CSV (redacted; never includes tracebacks)"
+          >
+            <Download className={`h-3.5 w-3.5 ${exportCsv.isPending ? "animate-spin" : ""}`} />
+            {exportCsv.isPending ? "Exporting…" : "Export CSV"}
+          </button>
+        </div>
       </div>
+
+      {showAdvanced && (
+        <div className="card space-y-3 p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              className="input max-w-xs"
+              placeholder="Correlation ID…"
+              aria-label="Correlation ID"
+              value={correlationId}
+              onChange={(e) => resetTo(() => setCorrelationId(e.target.value))}
+            />
+            {/* The four P3-06 filters that had no control (S13). Entity ids rather than
+                pickers: an operator arrives here from a lead or call page with an id in
+                hand, and these are also the fields the deep links pre-fill. */}
+            {user?.is_staff && (
+              <input
+                className="input w-auto"
+                type="number"
+                min={1}
+                placeholder="Tenant ID"
+                aria-label="Tenant ID"
+                value={tenantId}
+                onChange={(e) => resetTo(() => setTenantId(e.target.value))}
+              />
+            )}
+            {tab !== "system" && (
+              <>
+                <input
+                  className="input w-auto"
+                  type="number"
+                  min={1}
+                  placeholder="Lead ID"
+                  aria-label="Lead ID"
+                  value={leadId}
+                  onChange={(e) => resetTo(() => setLeadId(e.target.value))}
+                />
+                <input
+                  className="input w-auto"
+                  type="number"
+                  min={1}
+                  placeholder="Call ID"
+                  aria-label="Call ID"
+                  value={callId}
+                  onChange={(e) => resetTo(() => setCallId(e.target.value))}
+                />
+              </>
+            )}
+            {tab === "activity" && (
+              <input
+                className="input w-auto max-w-[14rem]"
+                placeholder="User email…"
+                aria-label="User"
+                value={userFilter}
+                onChange={(e) => resetTo(() => setUserFilter(e.target.value))}
+              />
+            )}
+            {tab === "system" && (
+              <span className="text-xs text-muted">
+                System rows carry no lead or call column — use the correlation ID to follow one
+                call across Django, the relay and Celery.
+              </span>
+            )}
+            {tab === "system" && (
+              <>
+                <select
+                  className="select w-auto"
+                  value={source}
+                  onChange={(e) => resetTo(() => setSource(e.target.value))}
+                >
+                  {SOURCE_OPTS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  className="select w-auto max-w-[16rem]"
+                  value={errorCategory}
+                  onChange={(e) => resetTo(() => setErrorCategory(e.target.value))}
+                >
+                  <option value="">All error categories</option>
+                  {ERROR_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c.replace(/_/g, " ").toLowerCase()}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
+            {tab === "activity" && (
+              <input
+                className="input max-w-xs"
+                placeholder="Action prefix, e.g. webhook."
+                value={action}
+                onChange={(e) => resetTo(() => setAction(e.target.value))}
+              />
+            )}
+            {tab === "calls" && (
+              <>
+                <select
+                  className="select w-auto"
+                  value={provider}
+                  onChange={(e) => resetTo(() => setProvider(e.target.value))}
+                >
+                  <option value="">All providers</option>
+                  <option value="twilio">Twilio</option>
+                  <option value="telnyx">Telnyx</option>
+                  <option value="retell">Retell</option>
+                </select>
+                <select
+                  className="select w-auto"
+                  value={direction}
+                  onChange={(e) => resetTo(() => setDirection(e.target.value))}
+                >
+                  <option value="">Any direction</option>
+                  <option value="outbound">Outbound</option>
+                  <option value="inbound">Inbound</option>
+                </select>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-end gap-2">
+            <div>
+              <label className="label" htmlFor="from">
+                From
+              </label>
+              <input
+                id="from"
+                type="date"
+                className="input w-auto"
+                value={from}
+                onChange={(e) => resetTo(() => setFrom(e.target.value))}
+              />
+            </div>
+            <div>
+              <label className="label" htmlFor="to">
+                To
+              </label>
+              <input
+                id="to"
+                type="date"
+                className="input w-auto"
+                value={to}
+                onChange={(e) => resetTo(() => setTo(e.target.value))}
+              />
+            </div>
+            {activeAdvanced.length > 0 && (
+              <button className="btn-ghost btn-sm" onClick={clearAdvanced}>
+                <X className="h-3.5 w-3.5" /> Clear
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeAdvanced.length > 0 && !showAdvanced && (
+        <div className="flex flex-wrap items-center gap-2">
+          {activeAdvanced.map(([k, v]) => (
+            <span key={k} className="chip">
+              {k.replace(/_/g, " ")}: <span className="text-ink">{String(v)}</span>
+            </span>
+          ))}
+          <button className="btn-ghost btn-sm" onClick={clearAdvanced}>
+            <X className="h-3.5 w-3.5" /> Clear
+          </button>
+        </div>
+      )}
 
       {tab === "system" && (
         <SystemTable params={{ ...base, level: level || undefined }} staff={!!user?.is_staff} offset={offset} setOffset={setOffset} />
@@ -159,32 +465,19 @@ export default function Logs() {
   );
 }
 
-function Pager({
-  count,
-  limit,
-  offset,
-  setOffset,
-}: {
-  count: number;
-  limit: number;
-  offset: number;
-  setOffset: (n: number) => void;
-}) {
-  const from = count === 0 ? 0 : offset + 1;
-  const to = Math.min(offset + limit, count);
+/** Copy a correlation id, and offer the one action worth taking with it. */
+function TraceCell({ id, callId }: { id: string; callId?: number }) {
+  if (!id) return <span className="text-xs text-faint">—</span>;
   return (
-    <div className="flex items-center justify-between px-1 py-2 text-xs text-muted">
-      <span className="tabular-nums">
-        {from}–{to} of {count}
+    <div className="flex items-center gap-1.5">
+      <span className="font-mono text-[11px] text-muted" title={id}>
+        {id.slice(0, 8)}…
       </span>
-      <div className="flex gap-2">
-        <button className="btn-outline btn-sm" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>
-          Prev
-        </button>
-        <button className="btn-outline btn-sm" disabled={to >= count} onClick={() => setOffset(offset + limit)}>
-          Next
-        </button>
-      </div>
+      {callId && (
+        <Link to={`/calls/${callId}`} className="text-[11px] text-accent hover:text-accent-hover">
+          trace
+        </Link>
+      )}
     </div>
   );
 }
@@ -229,6 +522,7 @@ function SystemTable({
               <th className="w-24">Level</th>
               <th>Message</th>
               <th className="w-40">Source</th>
+              <th className="w-28">Trace</th>
               {staff && <th className="w-32">Tenant</th>}
               <th className="w-44">Time</th>
             </tr>
@@ -252,13 +546,21 @@ function SystemTable({
                   <td className="text-xs text-muted">
                     <span className="font-mono">{r.logger_name || r.module}</span>
                     {r.line ? <span className="text-faint">:{r.line}</span> : null}
+                    {r.error_category && (
+                      <div className="text-[11px] text-warning">
+                        {r.error_category.replace(/_/g, " ").toLowerCase()}
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    <TraceCell id={r.correlation_id} />
                   </td>
                   {staff && <td className="text-xs text-muted">{r.tenant?.name ?? "—"}</td>}
                   <td className="whitespace-nowrap text-xs text-faint tabular-nums">{fmt(r.created_at)}</td>
                 </tr>
                 {open === r.id && r.traceback && (
                   <tr>
-                    <td colSpan={staff ? 5 : 4} className="bg-raised/40">
+                    <td colSpan={staff ? 6 : 5} className="bg-raised/40">
                       <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words text-xs text-muted">{r.traceback}</pre>
                     </td>
                   </tr>
@@ -293,6 +595,7 @@ function ActivityTable({ params, offset, setOffset }: { params: LogQuery; offset
               <th className="w-48">Action</th>
               <th>Actor</th>
               <th className="w-48">Target</th>
+              <th className="w-28">Trace</th>
               <th className="w-32">Tenant</th>
               <th className="w-44">Time</th>
             </tr>
@@ -308,6 +611,9 @@ function ActivityTable({ params, offset, setOffset }: { params: LogQuery; offset
                   {r.ip ? <span className="text-faint"> · {r.ip}</span> : null}
                 </td>
                 <td className="text-xs text-muted">{r.target_type ? `${r.target_type}#${r.target_id}` : "—"}</td>
+                <td>
+                  <TraceCell id={r.correlation_id} />
+                </td>
                 <td className="text-xs text-muted">{r.tenant?.name ?? "—"}</td>
                 <td className="whitespace-nowrap text-xs text-faint tabular-nums">{fmt(r.created_at)}</td>
               </tr>
@@ -344,6 +650,7 @@ function CallsTable({ params, offset, setOffset }: { params: LogQuery; offset: n
               <th className="w-28">Status</th>
               <th className="w-28">Disposition</th>
               <th className="w-20">Dur.</th>
+              <th className="w-28">Trace</th>
               <th className="w-40">Time</th>
               <th className="w-28">Recording</th>
             </tr>
@@ -363,6 +670,9 @@ function CallsTable({ params, offset, setOffset }: { params: LogQuery; offset: n
                   </td>
                   <td className="text-xs text-muted">{r.disposition || "—"}</td>
                   <td className="text-xs tabular-nums text-muted">{r.duration_seconds ? `${r.duration_seconds}s` : "—"}</td>
+                  <td>
+                    <TraceCell id={r.correlation_id} callId={r.id} />
+                  </td>
                   <td className="whitespace-nowrap text-xs text-faint tabular-nums">{fmt(r.created_at)}</td>
                   <td>
                     {r.has_recording ? (
@@ -376,7 +686,7 @@ function CallsTable({ params, offset, setOffset }: { params: LogQuery; offset: n
                 </tr>
                 {open === r.id && (
                   <tr>
-                    <td colSpan={7} className="bg-raised/30">
+                    <td colSpan={8} className="bg-raised/30">
                       <div className="flex flex-col gap-2 p-1">
                         <RecordingBlock call={r} />
                         {r.lead && (

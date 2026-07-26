@@ -80,8 +80,8 @@ urlpatterns = [
     path("admin/suppressions", admin_views.suppressions_list, name="admin-suppressions"),
     path("admin/suppressions/check", admin_views.suppressions_check, name="admin-suppressions-check"),
     path("admin/suppressions/<int:pk>", admin_views.suppression_delete, name="admin-suppression-delete"),
-    # Shared idempotency ledger (Phase 3, P3-01) — makes "all six protected operation types
-    # are visible in the audit trail" checkable without Django admin.
+    # Shared idempotency ledger (Phase 3, P3-01) — makes "all protected operation types are
+    # visible in the audit trail" checkable without Django admin.
     path("admin/idempotency", admin_views.idempotency_list, name="admin-idempotency"),
     path("admin/idempotency/<int:pk>", admin_views.idempotency_detail, name="admin-idempotency-detail"),
 

@@ -195,6 +195,68 @@ def _script_context(script: dict | None) -> str:
                 lines.append(f"  - {o}")
     for tp in (script.get("talking_points") or [])[:6]:
         lines.append(f"- Talking point: {tp}")
+    plan_block = _question_plan_context(script.get("question_plan"))
+    if plan_block:
+        lines.append("")
+        lines.append(plan_block)
+    return "\n".join(lines)
+
+
+def _question_plan_context(plan: dict | None, asked_keys=None) -> str:
+    """Render the tenant's custom question plan (Phase 4, P4-12).
+
+    Distinct from the free-text `questions` list above, which is advisory prose the model may
+    weave in as it likes. These are the tenant's OWN questions: each has a key the model must
+    quote back through `record_question_answer`, a type that decides what counts as a valid
+    answer, and a required flag that decides whether the call can close without it.
+
+    Already-known questions are listed as explicitly skipped rather than omitted — telling the
+    model "you already know their budget" is what stops it asking anyway out of habit, and it
+    reads far better to a caller than silence on a topic they raised last week.
+    """
+    if not plan or not plan.get("to_ask"):
+        return ""
+    asked = set(asked_keys or ())
+    remaining = [q for q in plan["to_ask"] if q.get("key") not in asked]
+    if not remaining:
+        return ("## Your questions — ALL DONE\n"
+                "You've collected everything on the list. Do not ask any more of them; "
+                "move the conversation towards the next step.")
+
+    lines = [
+        "## Questions you must work into this call",
+        "Ask these ONE AT A TIME and only when the conversation makes room — never rattle "
+        "through them as a list. The moment they answer one, call `record_question_answer` "
+        "with that question's `key` and a verbatim quote of what they said.",
+    ]
+    for q in remaining:
+        bits = [f"  - key `{q.get('key')}`: \"{q.get('text')}\""]
+        marks = []
+        if q.get("required"):
+            marks.append("REQUIRED — don't finish the call without it if you reasonably can")
+        answer_type = q.get("answer_type") or ""
+        if answer_type not in ("", "short_text", "long_text"):
+            marks.append(f"expects a {answer_type.replace('_', ' ')}")
+        options = q.get("options") or []
+        if options:
+            labels = [str(o.get("label") or o.get("value") or o) for o in options[:6]]
+            marks.append("options: " + ", ".join(labels))
+        if marks:
+            bits.append(f"    ({'; '.join(marks)})")
+        lines.append("\n".join(bits))
+
+    skipped = [s for s in (plan.get("skipped") or []) if s.get("reason") == "already_known"]
+    if skipped:
+        lines.append("")
+        lines.append("Already answered previously — do NOT ask these again:")
+        for s in skipped[:8]:
+            value = str(s.get("known_value") or "").strip()
+            lines.append(f"  - {s.get('key')}" + (f": {value}" if value else ""))
+
+    lines.append("")
+    lines.append("If they'd rather not answer one, save it with status 'refused' and never "
+                 "raise it again. If they genuinely don't know, use 'unknown'. Never invent "
+                 "an answer, and never push an optional question on someone who sounds busy.")
     return "\n".join(lines)
 
 
@@ -369,9 +431,10 @@ def system_prompt(lead: Lead | None, tenant=None, script: dict | None = None,
     return base + "\n" + "\n".join(ctx)
 
 
-def _resolve_call_script(session, lead) -> dict:
+def _resolve_call_script(session, lead, tenant=None) -> dict:
     """The Q&A script to drive this call: the snapshot on the active CallLog (set at dial
     time), else the lead's editable draft, else none. Never raises."""
+    script: dict = {}
     try:
         prefix = getattr(session, "provider", "") or settings.VOICE.get("PROVIDER", "twilio")
         sid = getattr(session, "call_sid", "")
@@ -381,12 +444,31 @@ def _resolve_call_script(session, lead) -> dict:
                   .filter(retell_call_id=f"{prefix}:{sid}")
                   .only("script").first())
             if cl and cl.script:
-                return cl.script
-        if lead and getattr(lead, "call_script", None):
-            return lead.call_script
+                script = dict(cl.script)
+        if not script and lead and getattr(lead, "call_script", None):
+            script = dict(lead.call_script)
     except Exception:
         logger.exception("call-script resolution failed")
-    return {}
+        return {}
+
+    # P4-12: only the three OUTBOUND dial paths call script.script_for_dial, so an inbound
+    # call has no dial-time snapshot and the lead's saved draft never carries a plan (it is
+    # persisted before the plan is attached). Without this, `ask_on_inbound` and every
+    # direction="inbound" question set are configuration that can never fire. Built here
+    # rather than at dial time because inbound has no dial time.
+    if lead is not None and not script.get("question_plan"):
+        try:
+            from voice import script as _script
+
+            plan = _script.question_plan_for(
+                lead, tenant=tenant,
+                direction=getattr(session, "direction", "") or "outbound")
+            if plan:
+                script["question_plan"] = plan
+        except Exception:
+            logger.exception("inbound question plan build failed for lead %s",
+                             getattr(lead, "id", "?"))
+    return script
 
 
 def _append_turn(session, role, text):
@@ -414,9 +496,13 @@ def init_session(session):
             pass
     tenant = tenancy.resolve_tenant(getattr(session, "tenant_id", None))
     lead = tools.get_lead(session)
-    script = _resolve_call_script(session, lead)
+    script = _resolve_call_script(session, lead, tenant)
     if hasattr(session, "script"):
         session.script = script
+    # P4-13: answers and facts need a CallLog to point at, and inbound calls had none until
+    # hangup — so every inbound answer was collected and then dropped on the floor. No-ops when
+    # a dial-time row already exists, so outbound keeps its row, usage record and call_type.
+    tools.ensure_session_call_log(session, lead, tenant, script)
     # A/B attribution: pick the tenant's active prompt ONCE so this call is attributable to that
     # exact version (postcall stamps it onto the CallLog). None → TenantConfig/bundled prompt.
     ap = select_active_prompt(tenant)

@@ -90,6 +90,10 @@ def probe_django_api() -> ProbeResult:
             "environment": getattr(settings, "ENVIRONMENT", ""),
             "git_sha": getattr(settings, "RELEASE", ""),
             "build_time": getattr(settings, "BUILD_TIME", ""),
+            # Distinct from git_sha and build_time (S11) — P3-04 asks for four separate
+            # facts, and three of them used to be the same string.
+            "release_version": getattr(settings, "RELEASE_VERSION", ""),
+            "started_at": getattr(settings, "STARTED_AT", ""),
         },
     )
 
@@ -219,7 +223,16 @@ def probe_object_storage() -> ProbeResult:
     from django.core.files.base import ContentFile
     from django.core.files.storage import default_storage
 
-    backend = type(default_storage).__name__
+    bucket = getattr(settings, "RECORDINGS_S3_BUCKET", "")
+    meta = {
+        "backend": "s3" if bucket else "filesystem",
+        # The bucket NAME is operational context an operator needs (staging vs production is
+        # the difference between a drill and deleting real recordings). It is not a secret;
+        # the credentials are, and those never appear here.
+        "bucket": bucket or "",
+        "retention_days": getattr(settings, "RECORDING_RETENTION_DAYS", None),
+        "signed_urls": bool(getattr(settings, "RECORDINGS_S3_SIGNED_URLS", False)),
+    }
     name = None
     started = time.monotonic()
     try:
@@ -229,13 +242,11 @@ def probe_object_storage() -> ProbeResult:
             got = fh.read()
         ms = int((time.monotonic() - started) * 1000)
         if got != payload:
-            return ProbeResult("object_storage", UNAVAILABLE, "read-back mismatch", ms,
-                               meta={"backend": backend})
-        return ProbeResult("object_storage", HEALTHY, "ok", ms, meta={"backend": backend})
+            return ProbeResult("object_storage", UNAVAILABLE, "read-back mismatch", ms, meta=meta)
+        return ProbeResult("object_storage", HEALTHY, "ok", ms, meta=meta)
     except Exception as exc:
         ms = int((time.monotonic() - started) * 1000)
-        return ProbeResult("object_storage", UNAVAILABLE, _safe_detail(exc), ms,
-                           meta={"backend": backend})
+        return ProbeResult("object_storage", UNAVAILABLE, _safe_detail(exc), ms, meta=meta)
     finally:
         if name:
             try:
@@ -244,13 +255,39 @@ def probe_object_storage() -> ProbeResult:
                 logger.warning("health: could not delete storage probe object")
 
 
-def _tenant_provider_counts(field_name: str) -> dict:
-    """How many tenants have this provider configured. Counts only — never credentials."""
+# Providers that are configured PER TENANT. Retell is platform-level only (settings.RETELL),
+# so it has no per-tenant count and correctly reports none.
+_PER_TENANT_PROVIDERS = ("twilio", "telnyx")
+
+
+def _tenant_provider_counts(provider: str) -> dict:
+    """How many tenants have this provider configured. Counts only — never credentials.
+
+    Phase 3 remediation S10. This used to run `.filter(twilio_configured=True)`, but that
+    name is a @property, not a field: every call raised FieldError straight into a bare
+    `except`, so `meta.tenants_configured` silently never appeared on any telephony row —
+    and an always-absent count is indistinguishable from a count of zero.
+
+    Evaluated in PYTHON rather than rewritten as a SQL predicate over the underlying
+    columns, because those columns are `EncryptedTextField`. Fernet ciphertext is
+    non-deterministic, so `.exclude(twilio_account_sid="")` compares against a freshly
+    encrypted empty string and cannot match — a WHERE clause over encrypted credentials is
+    not merely awkward here, it is incorrect. The cost is loading TenantConfig rows, which
+    is bounded by tenant count and sits behind the 15-second health cache.
+    """
+    if provider not in _PER_TENANT_PROVIDERS:
+        return {}
     try:
         from tenants.models import TenantConfig
 
-        return {"tenants_configured": TenantConfig.objects.filter(**{field_name: True}).count()}
+        attr = f"{provider}_configured"
+        n = sum(1 for cfg in TenantConfig.objects.all().iterator()
+                if getattr(cfg, attr, False))
+        return {"tenants_configured": n}
     except Exception:
+        # Decryption can fail wholesale on a misconfigured key. Report no count rather than
+        # taking the whole health page down over a drill-down detail.
+        logger.exception("health: tenant provider count failed for %s", provider)
         return {}
 
 
@@ -264,7 +301,7 @@ def probe_telephony(provider: str) -> ProbeResult:
     component = f"telephony_{provider}"
     conf = getattr(settings, provider.upper(), {}) or {}
     platform_configured = any(bool(v) for v in conf.values()) if isinstance(conf, dict) else bool(conf)
-    counts = _tenant_provider_counts(f"{provider}_configured")
+    counts = _tenant_provider_counts(provider)
     tenants = counts.get("tenants_configured", 0)
 
     if not platform_configured and not tenants:
@@ -344,20 +381,36 @@ def _required_components() -> set[str]:
 
 
 def run_all() -> list[ProbeResult]:
-    """Every probe, each independently guarded — one exploding probe must not blank the page."""
+    """Every probe, each independently guarded — one exploding probe must not blank the page.
+
+    Each entry is (component, callable). Phase 3 remediation S10: a crashing probe used to be
+    reported under the literal component name "unknown_probe", which the dashboard does not
+    have a row for — so the component silently DISAPPEARED from the page instead of showing
+    as unavailable, and because the rollup only inspects named required components, the
+    overall verdict could still read Healthy. Naming the component up front means a probe
+    that explodes lands in its own row, which is the whole point of a four-state model.
+    """
     probes = [
-        probe_django_api, probe_postgres, probe_redis, probe_celery_worker,
-        probe_celery_beat, probe_relay, probe_object_storage,
-        lambda: probe_telephony("twilio"), lambda: probe_telephony("telnyx"),
-        probe_openai, probe_google_calendar,
+        ("django_api", probe_django_api),
+        ("postgres", probe_postgres),
+        ("redis", probe_redis),
+        ("celery_worker", probe_celery_worker),
+        ("celery_beat", probe_celery_beat),
+        ("relay", probe_relay),
+        ("object_storage", probe_object_storage),
+        ("telephony_twilio", lambda: probe_telephony("twilio")),
+        ("telephony_telnyx", lambda: probe_telephony("telnyx")),
+        ("telephony_retell", lambda: probe_telephony("retell")),
+        ("openai", probe_openai),
+        ("google_calendar", probe_google_calendar),
     ]
     out = []
-    for p in probes:
+    for component, p in probes:
         try:
             out.append(p())
         except Exception as exc:  # noqa: BLE001
-            logger.exception("health probe crashed")
-            out.append(ProbeResult("unknown_probe", UNAVAILABLE, _safe_detail(exc)))
+            logger.exception("health probe crashed: %s", component)
+            out.append(ProbeResult(component, UNAVAILABLE, _safe_detail(exc)))
     return out
 
 

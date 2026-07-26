@@ -143,6 +143,26 @@ class TenantConfig(models.Model):
     google_client_id = models.CharField(max_length=255, blank=True)
     google_client_secret = EncryptedTextField(blank=True, default="")
 
+    # ── Phase 4 (P4-20): what happens when required questions are still unanswered at
+    # booking time. Default ALLOW_MISSING deliberately preserves today's behaviour — the
+    # agent has always been able to book without qualification data, and silently switching
+    # tenants to a stricter policy would start refusing bookings they currently get.
+    class RequiredQuestionPolicy(models.TextChoices):
+        ALLOW_MISSING = "allow_missing", "Book anyway"
+        BOOK_AND_NOTIFY = "book_and_notify", "Book, and flag it to the representative"
+        SCHEDULE_FOLLOWUP = "schedule_followup", "Book, and schedule a follow-up to collect them"
+        ASSIGN_TO_HUMAN = "assign_to_human", "Book, and assign completion to a person"
+        REQUIRE_ANSWERS = "require_answers", "Don't book until they're answered"
+
+    required_question_policy = models.CharField(
+        max_length=24, choices=RequiredQuestionPolicy.choices,
+        default=RequiredQuestionPolicy.ALLOW_MISSING,
+    )
+    #: Lets a supervisor book past REQUIRE_ANSWERS in a specific case. Without this the
+    #: strict policy has no escape hatch, and a caller ready to book would be turned away
+    #: because of a field nobody can fill in on the phone.
+    allow_required_override = models.BooleanField(default=True)
+
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
@@ -340,6 +360,10 @@ class AuditLog(models.Model):
     target_id = models.CharField(max_length=40, blank=True)
     ip = models.GenericIPAddressField(null=True, blank=True)
     metadata = models.JSONField(default=dict, blank=True)
+    # Phase 3, P3-06. Without this the audit trail cannot be joined to SystemLog or CallLog,
+    # and "follow one call across Django, the relay and Celery" is unimplementable — an audit
+    # row is often the only evidence that a tool call happened at all.
+    correlation_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
     class Meta:
@@ -375,6 +399,10 @@ class SystemLog(models.Model):
     # Correlation id (Phase 2, 2K): ties a persisted log row to the request/task trail. Written by
     # tenants.log_handler.DBLogHandler; forward-only — historical rows simply carry "".
     correlation_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    # api.errors.ErrorCategory, from a logging `extra` (Phase 3, P3-06). A stored column so
+    # the Logs page can filter by failure KIND; deriving it by regex over `message` would be
+    # unindexable and would break the moment a message is reworded.
+    error_category = models.CharField(max_length=40, blank=True, default="", db_index=True)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
     class Meta:

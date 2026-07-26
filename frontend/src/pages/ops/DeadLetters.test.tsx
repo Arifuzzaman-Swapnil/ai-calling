@@ -66,6 +66,64 @@ beforeEach(() => {
   });
 });
 
+describe("DeadLetters — every P3-05 filter reaches the API (S12)", () => {
+  // Three of the five named filters worked server-side and had NO control on this page, so
+  // an operator could not use them. The requirement is about what the dashboard can do.
+
+  const lastQuery = () => {
+    const calls = vi.mocked(api.deadLetters).mock.calls;
+    return calls[calls.length - 1][0];
+  };
+
+  it("sends tenant_id", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<DeadLetters />);
+    await screen.findAllByText("crm.tasks.send_sms_task");
+
+    await user.type(screen.getByLabelText(/tenant id/i), "7");
+    await waitFor(() => expect(lastQuery()).toMatchObject({ tenant_id: "7" }));
+  });
+
+  it("sends a date range", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<DeadLetters />);
+    await screen.findAllByText("crm.tasks.send_sms_task");
+
+    await user.type(screen.getByLabelText(/from date/i), "2026-07-01");
+    await user.type(screen.getByLabelText(/to date/i), "2026-07-27");
+    await waitFor(() =>
+      expect(lastQuery()).toMatchObject({ from: "2026-07-01", to: "2026-07-27" }),
+    );
+  });
+
+  it("sends error_category, populated from the facet the page never read", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<DeadLetters />);
+    await screen.findAllByText("crm.tasks.send_sms_task");
+
+    await user.selectOptions(
+      screen.getByLabelText(/error category/i),
+      "TEMPORARY_EXTERNAL_FAILURE",
+    );
+    await waitFor(() =>
+      expect(lastQuery()).toMatchObject({ error_category: "TEMPORARY_EXTERNAL_FAILURE" }),
+    );
+  });
+
+  it("clearing filters drops them from the query rather than sending empty strings", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<DeadLetters />);
+    // The task name appears in both the facet dropdown and the rows — wait for all of them.
+    await screen.findAllByText("crm.tasks.send_sms_task");
+
+    await user.type(screen.getByLabelText(/tenant id/i), "7");
+    await waitFor(() => expect(lastQuery()).toMatchObject({ tenant_id: "7" }));
+
+    await user.click(screen.getByRole("button", { name: /clear filters/i }));
+    await waitFor(() => expect(lastQuery()).not.toHaveProperty("tenant_id"));
+  });
+});
+
 describe("DeadLetters — bulk actions are gated", () => {
   it("fires no request until the typed confirmation matches, then sends exactly the selected ids", async () => {
     const user = userEvent.setup();
